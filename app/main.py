@@ -68,6 +68,7 @@ class ChatResponse(BaseModel):
     conversation_id: str | None = None
     urgency_level: str = "NORMAL"
     provider_error: str | None = None
+    empty_response: bool = False
 
 
 class EmbedRequest(BaseModel):

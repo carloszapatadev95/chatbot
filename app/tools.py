@@ -130,9 +130,61 @@ TOOLS_SCHEMA: list[dict] = [
                     "required": ["action", "appointment_id"],
                 },
             },
-        ]
-    }
+        ],
+    },
 ]
+
+
+# ---------------------------------------------------------------------------
+# Cache efímero de slots mostrados al cliente (in-memory, TTL 10 min)
+# ---------------------------------------------------------------------------
+# Lo usa el parser de selección "1/2/3" en agent.process() para mapear la
+# respuesta corta del cliente al slot concreto y disparar create_appointment
+# sin depender de otra ronda con el LLM (que puede alucinar IDs/horas).
+#
+# Estructura: {conversation_id: {"slots": [...], "service_id": ..., "staff_id": ..., "tenant_id": ..., "ts": float}}
+
+_SLOT_CACHE: dict[str, dict] = {}
+_SLOT_CACHE_TTL = 600  # 10 min
+
+
+def _now_ts() -> float:
+    return time.time()
+
+
+def store_slots(
+    conversation_id: str | None,
+    tenant_id: str,
+    service_id: str,
+    staff_id: str | None,
+    slots: list[dict],
+) -> None:
+    if not conversation_id:
+        return
+    _SLOT_CACHE[conversation_id] = {
+        "slots": slots,
+        "service_id": service_id,
+        "staff_id": staff_id,
+        "tenant_id": tenant_id,
+        "ts": _now_ts(),
+    }
+    # Limpieza básica de entradas expiradas
+    for cid, entry in list(_SLOT_CACHE.items()):
+        if _now_ts() - entry["ts"] > _SLOT_CACHE_TTL:
+            _SLOT_CACHE.pop(cid, None)
+
+
+def get_stored_slots(conversation_id: str | None) -> dict | None:
+    if not conversation_id:
+        return None
+    entry = _SLOT_CACHE.get(conversation_id)
+    if not entry:
+        return None
+    if _now_ts() - entry["ts"] > _SLOT_CACHE_TTL:
+        _SLOT_CACHE.pop(conversation_id, None)
+        return None
+    return entry
+
 
 
 async def execute_tool(
@@ -194,7 +246,21 @@ async def _check_availability(
         payload["staff_id"] = args["staff_id"]
 
     resp = await client.post(f"/tenants/{tenant_id}/availability", json=payload)
-    return resp.json() if resp.status_code == 200 else {"error": resp.text}
+    if resp.status_code != 200:
+        return {"error": resp.text}
+
+    data = resp.json()
+    slots = data.get("slots") or []
+    # Maintener el slot original (staff_id + start_time) para create_appointment
+    # y agregar un índice legible para que el modelo presente
+    # "1. 9:00am", "2. 10:00am", etc.
+    numbered = []
+    for idx, slot in enumerate(slots, start=1):
+        entry = dict(slot)
+        entry["index"] = idx
+        numbered.append(entry)
+
+    return {"date": data.get("date"), "slots": numbered}
 
 
 async def _create_appointment(

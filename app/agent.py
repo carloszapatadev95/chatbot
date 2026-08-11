@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -10,11 +11,29 @@ import httpx
 from .config import Settings
 from .embeddings import generate_embedding
 from .providers import provider_factory, NotImplementedProviderException
-from .tools import TOOLS_SCHEMA, execute_tool
+from .tools import TOOLS_SCHEMA, execute_tool, store_slots, get_stored_slots
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ITERATIONS = 5
+
+# Patrones de selección de slot por número ("1", "el 1", "primera", "primero",
+# "opción 2", "la 3"). Si la lista corta del cliente coincide y hay slots
+# cacheados para la conversación, el agente dispara create_appointment
+# directamente, sin pasar por el LLM (evita alucinación de hora/ID).
+_SLOT_SELECTION_RE = re.compile(
+    r"^\s*(?:el|la|los|las|opción|opcion| opción|op|n°|n°|numero|número|turno)?\s*"
+    r"(?P<n>\d{1,2})\s*(?:am|pm|a\.m|p\.m|horas?|hs?|turno|cita)?\s*$",
+    re.IGNORECASE,
+)
+_ORDINAL_MAP = {
+    "primera": 1, "primer": 1, "primero": 1, "primera opción": 1, "primera opcion": 1,
+    "segunda": 2, "segundo": 2,
+    "tercera": 3, "tercer": 3, "tercero": 3,
+    "cuarta": 4, "cuarto": 4,
+    "quinta": 5, "quinto": 5,
+    "sexta": 6, "sexto": 6,
+}
 
 # Keywords para detectar el rubro del negocio según el mensaje del cliente.
 # Solo el rubro DENTAL recibe tools de agendado (get_services_and_staff,
@@ -86,6 +105,216 @@ def _tools_for_rubro(rubro: str) -> list[dict]:
     return []
 
 
+def _detect_slot_selection(message: str) -> int | None:
+    """Si el mensaje del cliente es una selección corta como '1', 'el 2',
+    'primera', 'tercera', devuelve el índice (1-based) del slot elegido.
+    Si no es una selección, devuelve None.
+    """
+    if not message:
+        return None
+    text = message.strip().lower()
+    if not text:
+        return None
+    # Ordinales en español: permiten prefijo de artículo solo sin texto extra
+    # ("la primera", "el segundo") pero NO "el primer viernes del mes".
+    for word, idx in _ORDINAL_MAP.items():
+        if text == word:
+            return idx
+        for art in ("el", "la", "los", "las", "un", "una", "unos", "unas"):
+            if text == f"{art} {word}":
+                return idx
+    # Número puro con decoradores (el 1, opción 2, etc.)
+    m = _SLOT_SELECTION_RE.match(text)
+    if m:
+        try:
+            n = int(m.group("n"))
+            if 1 <= n <= 20:
+                return n
+        except ValueError:
+            return None
+    return None
+
+
+def _is_confirmed_appointment_text(text: str) -> bool:
+    """True solo si el texto contiene tokens EXPLÍCITOS de confirmación de cita.
+    Evita falsos positivos con frases genéricas como 'agendar', 'hola', etc.
+    """
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    # Tokens que IMPLICAN confirmación real (cita creada o agendada)
+    strong = ("id de cita", "numero de cita", "número de cita", "quedó agendada",
+              "quedo agendada", "cita quedó", "cita confirmada", "cita fue agendada",
+              "turno confirmado", "turno agendado")
+    for tok in strong:
+        if tok in t:
+            return True
+    # Check emoji + palabra 'cita'/'turno'
+    if any(emoji in t for emoji in ("✅", "✔️", "🎉")) and re.search(r"\b(cita|turno)\b", t):
+        return True
+    return False
+
+
+def _looks_like_tool_call_text(text: str) -> bool:
+    """True si el modelo filtró notación interna de tool_call como texto
+    (p.ej. "tool_call function get_services_and_staff() {}" o el mismo
+    contenido envuelto en un bloque de código markdown ```...```). Es una
+    alucinación de formato, no un mensaje para el cliente."""
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    # El modelo a veces envuelve la notación en bloques de código markdown
+    # (```tool_call\nfunction create_appointment(...) {}```), que ocultaban
+    # el prefijo "tool_call" al guard startswith(). Quitar backticks y
+    # espacios/caracteres de bloque antes de evaluar.
+    t = re.sub(r"`+", "", t).strip()
+    if not t:
+        return False
+    if "tool_call" in t:
+        return True
+    return bool(re.search(r"function\s+\w+\s*\(", t))
+
+
+def _missing_required_args(tool_name: str, tool_args: dict) -> list[str]:
+    """Devuelve la lista de argumentos OBLIGATORIOS del schema que faltan en el
+    tool call. Si está vacía, el call es válido y puede ejecutarse."""
+    for group in TOOLS_SCHEMA:
+        for fn in group.get("function_declarations", []):
+            if fn.get("name") == tool_name:
+                required = fn.get("parameters", {}).get("required", [])
+                return [k for k in required if not (tool_args or {}).get(k)]
+    return []
+
+
+def _parse_dt_utc(value: Any) -> datetime | None:
+    """Convierte un valor datetime/ISO a datetime aware en UTC (o None si no
+    parsea). Necesario para comparar datetime_start del modelo contra los
+    start_time de los slots cacheados (ambos en UTC, pero el modelo puede
+    mandar naive, con offset, etc.)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _datetime_start_matches_stored_slots(datetime_start: Any, stored: dict | None) -> bool:
+    """True si datetime_start coincide EXACTAMENTE con el start_time de alguno
+    de los slots cacheados de check_availability para esta conversación.
+
+    Anti-alucinación de slots: el modelo (en la ruta LLM, no el atajo 1/2/3)
+    puede inventar una hora que la grilla nunca devolvió y llamar
+    create_appointment con ella. Si hay slots cacheados, la hora DEBE ser una
+    de las reales; si no coincide, el call se descarta.
+    """
+    if not datetime_start or not stored:
+        return False
+    target = _parse_dt_utc(datetime_start)
+    if target is None:
+        return False
+    for slot in stored.get("slots") or []:
+        slot_start = _parse_dt_utc(slot.get("start_time"))
+        if slot_start is not None and slot_start == target:
+            return True
+    return False
+
+
+def _is_booking_promise_text(text: str) -> bool:
+    """True si el modelo PROMETE agendar una cita (p.ej. "voy a verificar y
+    agendar tu cita") pero no llama create_appointment. Son promesas de acción
+    futura, no confirmaciones: el cliente aún no tiene la cita.
+    """
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    promises = (
+        "voy a agendar", "vamos a agendar", "te agendo", "agendo tu cita",
+        "voy a verificar", "verifico y agendo", "verifico y te agendo",
+        "verificaré", "voy a reservar", "te reservo", "reservo tu cita",
+        "agendaremos", "te confirmaré", "confirmo tu cita",
+        "listo para agendar", "preparo tu cita", "te agendo en",
+    )
+    for tok in promises:
+        if tok in t:
+            return True
+    return False
+
+
+async def _try_direct_book(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    context: list[dict] | None,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Si el cliente responde con un número/ordinal y hay slots cacheados,
+    dispara create_appointment directamente (sin pasar por el LLM) usando
+    el slot seleccionado. Devuelve None si no aplica el atajo.
+    """
+    idx = _detect_slot_selection(message)
+    if idx is None:
+        return None
+    stored = get_stored_slots(conversation_id)
+    if not stored:
+        return None
+    # Validar que el cache corresponda al mismo tenant
+    if stored.get("tenant_id") != tenant_id:
+        return None
+    slots = stored.get("slots") or []
+    if idx < 1 or idx > len(slots):
+        # Fuera de rango: dejar que el LLM responda (informará rango válido)
+        return None
+    slot = slots[idx - 1]
+    service_id = stored.get("service_id")
+    staff_id = slot.get("staff_id") or stored.get("staff_id")
+    datetime_start = slot.get("start_time")
+    if not service_id or not staff_id or not datetime_start:
+        return None
+    # Intentar inferir el nombre del cliente del historial de contexto:
+    # el webhook de Laravel crea el customer con nombre (parsed_from_message),
+    # y los primeros mensajes suelen incluirlo. Si no, usar placeholder.
+    name = ""
+    for item in reversed(context or []):
+        if item.get("role") in ("user", "customer"):
+            content = str(item.get("content", ""))
+            # Heurística simple: "me llamo X", "soy X", "mi nombre es X"
+            m = re.search(
+                r"(?:me llamo|soy|mi nombre es|nombre es|me llaman)\s+([A-Za-zÀ-ÿ]{2,40})",
+                content, re.IGNORECASE,
+            )
+            if m:
+                name = m.group(1).title()
+                break
+    if not name:
+        name = "Cliente WhatsApp"
+    logger.info(
+        "Direct book from slot selection: idx=%d, slot=%s, service=%s, staff=%s, name=%s",
+        idx, datetime_start, service_id, staff_id, name,
+    )
+    result = await execute_tool(
+        "create_appointment",
+        {
+            "customer_phone": customer_phone or "",
+            "customer_name": name,
+            "service_id": service_id,
+            "staff_id": staff_id,
+            "datetime_start": datetime_start,
+        },
+        tenant_id,
+        http_client,
+        customer_phone,
+    )
+    return result
+
+
 def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str:
     if config.get("system_prompt_override"):
         return config["system_prompt_override"]
@@ -127,12 +356,21 @@ def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str
         "Cuando el cliente pida una hora en hora local, conviértela a UTC antes de elegir el slot y de "
         "enviar datetime_start (ej: 5:00 pm en America/Caracas = 17:00:00-04:00 = 21:00:00 UTC).\n"
         "12. Una vez que el cliente haya confirmado servicio+staff+fecha+hora, crea la cita directo, "
-        "sin pedir datos de nuevo. Usa customer_phone del contexto si el cliente no lo repite.\n\n"
+        "sin pedir datos de nuevo. Usa customer_phone del contexto si el cliente no lo repite.\n"
+        "13. Cuando muestres horarios disponibles, PRESÉNTALOS NUMERADOS: "
+        "'1. 9:00 am', '2. 10:00 am', '3. 11:00 am'. "
+        "Asocia cada número al slot correspondiente de check_availability y usa ese "
+        "datetime_start EXACTO en create_appointment. "
+        "Cuando el cliente responda '1', '2', 'primera', etc., no le pidas "
+        "confirmar la hora de nuevo: llama create_appointment con el slot elegido.\n\n"
         "EJEMPLO agendar cita:\n"
         "1. get_services_and_staff() -> {services:[{id:\"11111111-1111-1111-1111-111111111102\",name:\"Limpieza Dental\"}], staff:[{id:\"22222222-2222-2222-2222-222222222202\",name:\"Dra. Lopez\"}]}\n"
         "2. check_availability({service_id:\"11111111-1111-1111-1111-111111111102\",date:\"2026-08-03\",staff_id:\"22222222-2222-2222-2222-222222222202\"})\n"
-        "3. create_appointment({customer_phone:\"584245791021\",customer_name:\"Carlos\",service_id:\"11111111-1111-1111-1111-111111111102\",staff_id:\"22222222-2222-2222-2222-222222222202\",datetime_start:\"2026-08-03T15:00:00\"})\n"
-        "4. Si devuelve ID: confirma la cita al cliente."
+        "   -> {slots:[{index:1,staff_id:\"...\",start_time:\"2026-08-03T15:00:00+00:00\"},{index:2,...}]}\n"
+        "   Presenta al cliente: '1. 9:00 am, 2. 10:00 am, 3. 11:00 am'.\n"
+        "3. Si el cliente responde '1', llama create_appointment con "
+        "datetime_start=\"2026-08-03T15:00:00+00:00\" (el start_time del slot 1, en UTC).\n"
+        "4. Si create_appointment devuelve ID: confirma la cita al cliente."
     ) + (
         f"\n\nDatos conocidos del cliente: teléfono {customer_phone}. "
         "Usa este teléfono en create_appointment (customer_phone) cuando el cliente no lo repita."
@@ -156,6 +394,62 @@ async def process(
     rubro = _detect_rubro(message, context)
     tools = _tools_for_rubro(rubro)
     logger.info("Rubro detectado: %s (tools=%d)", rubro, len(tools))
+
+    # Atajo de selección "1/2/3": si el cliente responde con un número/ordinal
+    # y tenemos slots cacheados para la conversación, disparamos
+    # create_appointment directamente (sin pasar por el LLM) para evitar
+    # alucinación de hora/ID y reducir latencia.
+    try:
+        direct = await _try_direct_book(
+            message=message,
+            tenant_id=tenant_id,
+            customer_phone=customer_phone,
+            context=context,
+            conversation_id=conversation_id,
+            http_client=http_client,
+        )
+    except Exception:
+        logger.warning("Direct book attempt failed", exc_info=True)
+        direct = None
+
+    if direct is not None:
+        tool_result = direct.get("result") or {}
+        tool_error = direct.get("error")
+        appt_id = tool_result.get("id") if isinstance(tool_result, dict) else None
+        if tool_error:
+            logger.warning("Direct book tool error: %s", tool_error)
+            reply = (
+                "No pude agendar la cita en ese horario. Puede que ya esté "
+                "ocupado o que falte un dato. Escribe de nuevo qué día y hora "
+                "preferís y reviso disponibilidad."
+            )
+        else:
+            # Confirmación concreta con el slot real seleccionado
+            stored = get_stored_slots(conversation_id) or {}
+            slot_idx = _detect_slot_selection(message) or 0
+            slots = stored.get("slots") or []
+            slot = slots[slot_idx - 1] if 0 < slot_idx <= len(slots) else {}
+            start_time = slot.get("start_time", "")
+            # tomar parte HH:MM de ISO start_time para mensaje amable
+            time_str = start_time[11:16] if len(start_time) >= 16 else start_time
+            reply = (
+                f"¡Listo! ✅ Tu cita quedó agendada para las {time_str} (UTC). "
+                f"ID de cita: {appt_id}. Estado: Pendiente de pago. "
+                "¿Necesitas algo más?"
+            )
+        return {
+            "reply": reply,
+            "tool_calls": [{
+                "tool": "create_appointment",
+                "arguments": {},
+                "result": tool_result,
+                "duration_ms": direct.get("duration_ms", 0),
+            }],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "provider_error": None,
+        }
 
     provider_name = (config.get("provider_name") or "gemini").lower()
     model_name = config.get("llm_model_name") or config.get("model_name") or settings.gemini_model
@@ -258,7 +552,50 @@ async def process(
 
         # Filtrar tool calls mal formados: qwen2.5:3b (y modelos chicos en gral)
         # a veces devuelve {"name": "", "arguments": {}} — ignorar esos.
-        valid_calls = [tc for tc in (response.tool_calls or []) if tc.get("name")]
+        # También ignoramos llamadas a tools que exigen argumentos obligatorios
+        # (create_appointment, check_availability, reschedule_or_cancel) cuando
+        # vienen con parámetros vacíos o faltantes (evita cancelar/agendar citas
+        # fantasma). get_services_and_staff sí es válida con args vacíos.
+        #
+        # ANTI-ALUCINACIÓN DE SLOTS: si hay slots cacheados (grilla real que
+        # devolvió check_availability en esta conversación), create_appointment
+        # SOLO puede usar un datetime_start que exista en esa grilla. Si el
+        # modelo inventa una hora (bug 10-ago-2026: cita a 5:45pm con slots
+        # reales hasta 4:45pm), se rechaza la tool call y se fuerza una
+        # iteración correctiva inyectando los slots reales en el historial.
+        stored_slots = get_stored_slots(conversation_id)
+        slot_guard_rejected = False
+        valid_calls = []
+        for tc in (response.tool_calls or []):
+            name = tc.get("name")
+            args = tc.get("arguments") or {}
+            if not name or _missing_required_args(name, args):
+                continue
+            if (
+                name == "create_appointment"
+                and stored_slots
+                and stored_slots.get("tenant_id") == tenant_id
+                and not _datetime_start_matches_stored_slots(args.get("datetime_start"), stored_slots)
+            ):
+                logger.warning(
+                    "SLOT-GUARD: create_appointment con datetime_start=%r no está en los slots cacheados. Rechazado.",
+                    args.get("datetime_start"),
+                )
+                slot_guard_rejected = True
+                continue
+            valid_calls.append(tc)
+
+        if slot_guard_rejected:
+            slots_txt = ", ".join(
+                s.get("start_time", "") for s in (stored_slots.get("slots") or [])
+            )
+            history.append({"role": "user", "content": (
+                f"Importante: la hora de la cita que intentaste NO está disponible. "
+                f"Los únicos datetime_start válidos (los que devolvió check_availability) son: {slots_txt}. "
+                "Usa create_appointment SOLO con uno de esos datetime_start exactos."
+            )})
+            continue
+
         if valid_calls:
             history.append({
                 "role": "model",
@@ -279,6 +616,20 @@ async def process(
                 logger.info("Tool call: %s(%s)", tool_name, tool_args)
 
                 result = await execute_tool(tool_name, tool_args, tenant_id, http_client, customer_phone)
+
+                # Cachea los slots devueltos por check_availability para que
+                # el atajo "1/2/3" del siguiente mensaje pueda disparar
+                # create_appointment sin depender del LLM.
+                if tool_name == "check_availability":
+                    cr = result.get("result") or {}
+                    if isinstance(cr, dict) and cr.get("slots"):
+                        store_slots(
+                            conversation_id=conversation_id,
+                            tenant_id=tenant_id,
+                            service_id=tool_args.get("service_id", ""),
+                            staff_id=tool_args.get("staff_id"),
+                            slots=cr["slots"],
+                        )
 
                 tool_calls_trace.append({
                     "tool": tool_name,
@@ -326,8 +677,19 @@ async def process(
 
         # Respuesta vacía del modelo (big-pickle/DeepSeek en thinking mode a veces
         # devuelve texto vacío): reintenta una vez pidiendo explícitamente un texto.
-        if not final_text and not valid_calls:
-            empty_reply_count += 1
+        # También descarta respuestas que filtran notación interna de tool_call
+        # como texto ("tool_call function get_services_and_staff() {}"), que son
+        # alucinaciones del modelo, no mensajes para el cliente.
+        if (not final_text or _looks_like_tool_call_text(final_text)) and not valid_calls:
+            if not final_text:
+                empty_reply_count += 1
+            else:
+                logger.warning("Model leaked tool_call notation as text, retrying. text=%r", final_text[:120])
+                history.append({"role": "user", "content": (
+                    "No respondas con notación interna (tool_call, function, JSON). "
+                    "Responde al cliente con un mensaje de texto natural en español."
+                )})
+                continue
             if empty_reply_count >= 2:
                 logger.warning("Model returned empty text twice. Giving up.")
                 break
@@ -338,13 +700,15 @@ async def process(
             )})
             continue
 
-        # Anti-alucinación: el modelo a veces confirma una cita sin llamar
-        # create_appointment (inventando el ID). Si detectamos confirmación
-        # de cita sin que la tool haya devuelto un ID real, forzamos una
-        # iteración correctiva para que llame create_appointment.
-        if (not appointment_created
-                and re.search(r"(confirm|agend|reserv|cread).{0,20}(cita|turno)|cita.{0,15}(confirm|agend|reserv)|ID de cita|id cita|número de cita", final_text, re.IGNORECASE)):
-            logger.warning("Hallucinated appointment confirmation detected. Forcing create_appointment.")
+        # Anti-alucinación (estricto): el modelo a veces confirma una cita
+        # sin llamar create_appointment (inventando el ID), o la PROMETE
+        # ("voy a agendar") sin ejecutarla. En ambos casos forzamos una
+        # iteración correctiva SÓLO si detectamos tokens EXPLÍCITOS y aún no
+        # se creó la cita.
+        if not appointment_created and (
+            _is_confirmed_appointment_text(final_text) or _is_booking_promise_text(final_text)
+        ):
+            logger.warning("Hallucinated/promised appointment confirmation detected. Forcing create_appointment.")
             history.append({"role": "user", "content": (
                 "Importante: NO has creado la cita todavía. La cita SOLO existe si "
                 "llamas a create_appointment y esta tool devuelve un ID. Usa la tool "
@@ -357,6 +721,25 @@ async def process(
         break
 
     assistant_embedding = None
+    empty_response = not bool((final_text or "").strip())
+
+    # --- ANTI-ALUCINACIÓN FINAL: nunca devolver confirmación de cita sin haberla creado ---
+    is_promise_or_confirm = (
+        _is_confirmed_appointment_text(final_text) or _is_booking_promise_text(final_text)
+    )
+    if not appointment_created and is_promise_or_confirm:
+        logger.warning(
+            "Final reply still hallucinates appointment confirmation/promise. "
+            "appointment_created=False, replacing with honest fallback. text=%r",
+            final_text[:100]
+        )
+        final_text = (
+            "No pude confirmar tu cita en el sistema todavía. "
+            "Por favor reintenta indicándome servicio, profesional, fecha y hora "
+            "para que la agenda de inmediato."
+        )
+        empty_response = False
+
     if final_text:
         try:
             assistant_embedding = await generate_embedding(
@@ -366,9 +749,10 @@ async def process(
             logger.warning("Failed to generate assistant embedding")
 
     return {
-        "reply": final_text or "Lo siento, no pude procesar tu mensaje.",
+        "reply": final_text or "Disculpa, no te escuché bien. ¿Podés repetir? Por ejemplo: 'quiero agendar una cita' o '¿qué horarios tienen?'.",
         "tool_calls": tool_calls_trace,
         "assistant_embedding": assistant_embedding,
         "conversation_id": conversation_id,
         "urgency_level": urgency_level,
+        "empty_response": empty_response,
     }

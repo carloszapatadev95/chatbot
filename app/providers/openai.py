@@ -8,11 +8,67 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 from .base import LLMProvider, ProviderResponse
 
 logger = logging.getLogger(__name__)
+
+# Longitud máxima del fallback reasoning_content. WhatsApp rechaza textos
+# > 4096 chars; además el razonamiento de un modelo thinking es ruido para el
+# cliente. Limitamos a un fragmento hablado corto.
+_MAX_REASONING_FALLBACK_CHARS = 500
+
+# Marcas de ruido interno que no deben filtrarse al cliente (notación de
+# tool_call, bloques JSON, instrucciones de sistema). Incluye los backticks
+# de bloques de código markdown: el modelo a veces envuelve el tool_call en
+# ```...```, y sin ````  `` `  ```` como marca de ruido la línea "tool_call"
+# del interior pasaría al cliente.
+_NOISE_PATTERNS = (
+    "tool_call",
+    "function(",
+    "function_call",
+    "```",
+    "arguments:",
+    "\"name\"",
+    "\"arguments\"",
+    "\"tool_calls\"",
+)
+
+
+def _extract_client_text_from_reasoning(reasoning: str) -> str:
+    """Convierte `reasoning_content` en texto apto para el cliente.
+
+    El razonamiento crudo de big-pickle/DeepSeek no es una respuesta: mezcla
+    planificación interna, fragmentos de tool_call y JSON. Extraemos la última
+    porción que parezca lenguaje natural hablado y la truncamos.
+
+    Devuelve "" si no encuentra texto limpio (el caller reintentará).
+    """
+    if not reasoning or not reasoning.strip():
+        return ""
+    # Tomamos la última parte, que suele contener el texto dirigido al usuario.
+    lines = [ln.strip() for ln in reasoning.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    for i in range(len(lines) - 1, -1, -1):
+        line = lines[i].lower()
+        if any(p in line for p in _NOISE_PATTERNS):
+            continue
+        candidate = lines[i]
+        break
+    else:
+        return ""
+    # Quitar prefijos tipo "respuesta:", "asistente:", "cita:" para no
+    # mostrar etiquetas de estructura al cliente.
+    cleaned = re.sub(r"^\s*(?:respuesta|asistente|agent|assistant|bot|modelo|cita|turno|slot|usuario|cliente)\s*[:\-]\s*", "", candidate, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > _MAX_REASONING_FALLBACK_CHARS:
+        cleaned = cleaned[: _MAX_REASONING_FALLBACK_CHARS - 3].rsplit(" ", 1)[0] + "..."
+    return cleaned
 
 
 class OpenAIProvider(LLMProvider):
@@ -143,6 +199,14 @@ class OpenAIProvider(LLMProvider):
             if choice.message.content:
                 text = choice.message.content
             reasoning_content = getattr(choice.message, "reasoning_content", None) or None
+            # Modelos de razonamiento (big-pickle/OpenCode Zen/DeepSeek) gastan
+            # los tokens en `reasoning_content` y a veces dejan `content` vacío.
+            # El razonamiento NO es apto para el cliente (es thinking interno,
+            # puede incluir notación tool_call/JSON y superar 4096 chars, lo que
+            # WhatsApp rechaza con HTTP 400). Solo usamos la parte final que
+            # parezca una respuesta hablada, truncada a un límite corto.
+            if not text.strip() and reasoning_content:
+                text = _extract_client_text_from_reasoning(reasoning_content)
             for tc in (choice.message.tool_calls or []):
                 import json as _json
                 try:
