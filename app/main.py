@@ -52,6 +52,7 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     context: list[ChatContextItem] = []
     reminder_pending: bool = False
+    reminder_appointment_id: str | None = None
 
 
 class ToolCallTrace(BaseModel):
@@ -69,6 +70,7 @@ class ChatResponse(BaseModel):
     urgency_level: str = "NORMAL"
     provider_error: str | None = None
     empty_response: bool = False
+    reminder_action: str | None = None
 
 
 class EmbedRequest(BaseModel):
@@ -253,6 +255,7 @@ async def post_chat(
                 config=config,
                 settings=settings,
                 http_client=http_client,
+                reminder_appointment_id=request.reminder_appointment_id,
             )
 
             try:

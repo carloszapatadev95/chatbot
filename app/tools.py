@@ -305,10 +305,7 @@ async def _reschedule_or_cancel(
         payload = {"new_datetime_start": args["new_datetime_start"]}
         resp = await client.patch(f"/appointments/{appt_id}", json=payload)
     elif action == "CANCEL":
-        payload = {}
-        if args.get("reason"):
-            payload["reason"] = args["reason"]
-        resp = await client.delete(f"/appointments/{appt_id}", json=payload)
+        resp = await client.delete(f"/appointments/{appt_id}")
     else:
         raise ValueError(f"Invalid action: {action}")
 

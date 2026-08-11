@@ -135,6 +135,55 @@ def _detect_slot_selection(message: str) -> int | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# CASO-04 — intención de respuesta al recordatorio (1/2/3)
+# ---------------------------------------------------------------------------
+_REMINDER_CANCEL_PHRASES = (
+    "no voy", "no puedo", "no podré", "no podre", "no asistiré", "no asistire",
+    "cancelar cita", "cancelar", "cancelo", "cancela", "anular", "eliminar cita",
+)
+_REMINDER_RESCHEDULE_PHRASES = (
+    "reprogramar", "reagendar", "cambiar la fecha", "cambiar fecha", "otra fecha",
+    "otro día", "otro dia", "otra hora", "modificar",
+)
+_REMINDER_CONFIRM_PHRASES = (
+    "confirmo", "confirmar", "confirmada", "confirmado", "si confirmo", "sí confirmo",
+    "si, confirmo", "sí, confirmo", "voy", "voy a ir", "asistiré", "asistire",
+    "si voy", "sí voy", "cuenta conmigo", "estoy seguro", "sí", "si",
+)
+
+
+def _detect_reminder_intent(message: str) -> str | None:
+    """Interpreta la respuesta del cliente al recordatorio 24h/2h.
+
+    Devuelve 'CONFIRM' | 'RESCHEDULE' | 'CANCEL' | None (ambiguo).
+    El orden importa: las frases de cancelación se revisan antes que las de
+    confirmación para que 'no voy' no clasifique como 'voy' (CONFIRM).
+    """
+    if not message:
+        return None
+    text = re.sub(r"[\s.,!¡?¿]+", " ", message.strip().lower())
+
+    # Selección numérica pura: "1", "1️⃣", "2️⃣", etc.
+    m = re.match(r"^(?P<n>\d{1,2})$", text)
+    if m:
+        return {"1": "CONFIRM", "2": "RESCHEDULE", "3": "CANCEL"}.get(m.group("n"))
+    emoji = re.match(r"^(?P<e>[1-3])\ufe0f?\u20e3$", text)
+    if emoji:
+        return {"1": "CONFIRM", "2": "RESCHEDULE", "3": "CANCEL"}.get(emoji.group("e"))
+
+    for phrase in _REMINDER_CANCEL_PHRASES:
+        if phrase in text:
+            return "CANCEL"
+    for phrase in _REMINDER_RESCHEDULE_PHRASES:
+        if phrase in text:
+            return "RESCHEDULE"
+    for phrase in _REMINDER_CONFIRM_PHRASES:
+        if phrase in text:
+            return "CONFIRM"
+    return None
+
+
 def _is_confirmed_appointment_text(text: str) -> bool:
     """True solo si el texto contiene tokens EXPLÍCITOS de confirmación de cita.
     Evita falsos positivos con frases genéricas como 'agendar', 'hola', etc.
@@ -173,6 +222,34 @@ def _looks_like_tool_call_text(text: str) -> bool:
     if "tool_call" in t:
         return True
     return bool(re.search(r"function\s+\w+\s*\(", t))
+
+
+def _is_reschedule_cancel_text(text: str) -> bool:
+    """True si el texto del modelo afirma que reprogramó o canceló una cita
+    (tokens de cancelación/reagendamiento). Se usa como guard CASO-04: si el
+    cliente respondió "2"/"3" al recordatorio y el modelo dice que ejecutó la
+    acción SIN llamar reschedule_or_cancel_appointment, es alucinación y hay
+    que forzar la tool."""
+    t = (text or "").lower()
+    if not t:
+        return False
+    cancel_tokens = (
+        "cancelada", "cancelado", "cancelamos", "cancelo", "cancelé", "queda cancelada",
+        "quedó cancelada", "quedó cancelada", "anulada", "anulada", "anulada",
+        "no vas a asistir", "quedan canceladas",
+    )
+    resched_tokens = (
+        "reprogramada", "reprogramado", "reprogramamos", "reagendada", "reagendado",
+        "reagendamos", "nueva fecha", "nuevo horario", "nueva hora", "quedó reprogramada",
+        "quedó reprogramada", "reprogramé", "reagendé",
+    )
+    for tok in cancel_tokens:
+        if tok in t:
+            return True
+    for tok in resched_tokens:
+        if tok in t:
+            return True
+    return False
 
 
 def _missing_required_args(tool_name: str, tool_args: dict) -> list[str]:
@@ -389,28 +466,83 @@ async def process(
     config: dict,
     settings: Settings,
     http_client: httpx.AsyncClient,
+    reminder_appointment_id: str | None = None,
 ) -> dict[str, Any]:
     system_prompt = _build_system_prompt(config, customer_phone)
+
+    # CASO-04: cuando el mensaje responde a un recordatorio 24h/2h, el agente
+    # interpreta la respuesta del cliente ("1/2/3" o variantes) en ese contexto
+    # y debe reportar reminder_action para que Laravel actualice confirmed_at.
+    reminder_intent = None
+    if reminder_pending:
+        reminder_intent = _detect_reminder_intent(message)
+        if reminder_intent == "CONFIRM":
+            return {
+                "reply": (
+                    "¡Perfecto! Tu cita ha sido confirmada con éxito. "
+                    "Nos vemos en tu cita. ¿Necesitas algo más?"
+                ),
+                "tool_calls": [],
+                "assistant_embedding": None,
+                "conversation_id": conversation_id,
+                "urgency_level": "NORMAL",
+                "provider_error": None,
+                "reminder_action": "CONFIRM",
+            }
+
     rubro = _detect_rubro(message, context)
     tools = _tools_for_rubro(rubro)
     logger.info("Rubro detectado: %s (tools=%d)", rubro, len(tools))
+
+    # CASO-04: si el cliente responde a un recordatorio con intención de
+    # reprogramar/cancelar, SIEMPRE habilitamos las tools completas (aunque el
+    # rubro sea generico, porque el cliente ya tiene una cita real y necesita
+    # la tool reschedule_or_cancel_appointment).
+    if reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"):
+        tools = TOOLS_SCHEMA
+        logger.info("Reminder RESCHEDULE/CANCEL: tools completas habilitadas (n=%d)", len(tools))
+
+    # CASO-04: para RESCHEDULE/CANCEL se delega al LLM (necesita la tool
+    # reschedule_or_cancel_appointment). Se inyecta el contexto del recordatorio
+    # en el system prompt para que el modelo sepa que el cliente responde a su
+    # recordatorio de la cita appointment_id y cómo actuar ante "2"/"3".
+    if reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"):
+        appt_note = (
+            f" (appointment_id={reminder_appointment_id})" if reminder_appointment_id else ""
+        )
+        system_prompt += (
+            "\n\nCONTEXTO DE RECORDATORIO: el cliente está respondiendo a un recordatorio "
+            f"de su cita{appt_note} con las opciones '1. confirmar / 2. reprogramar / "
+            "3. cancelar'. El cliente ha respondido una opción de REAGENDAMIENTO O "
+            "CANCELACIÓN. Para cumplirla DEBES llamar la tool "
+            "reschedule_or_cancel_appointment con el appointment_id indicado: "
+            "action='RESCHEDULE' si quiere reprogramar (pide la nueva fecha/hora primero "
+            "y luego llama la tool con new_datetime_start) o action='CANCEL' si quiere "
+            "cancelar. NUNCA respondas que la cita quedó reprogramada/cancelada sin "
+            "haber ejecutado la tool."
+        )
 
     # Atajo de selección "1/2/3": si el cliente responde con un número/ordinal
     # y tenemos slots cacheados para la conversación, disparamos
     # create_appointment directamente (sin pasar por el LLM) para evitar
     # alucinación de hora/ID y reducir latencia.
-    try:
-        direct = await _try_direct_book(
-            message=message,
-            tenant_id=tenant_id,
-            customer_phone=customer_phone,
-            context=context,
-            conversation_id=conversation_id,
-            http_client=http_client,
-        )
-    except Exception:
-        logger.warning("Direct book attempt failed", exc_info=True)
-        direct = None
+    # NOTA CASO-04: en contexto de recordatorio el "1/2/3" NO es selección de
+    # slot (es confirmación de asistencia), así que se omite el atajo para no
+    # agendar una cita nueva.
+    direct = None
+    if not reminder_pending:
+        try:
+            direct = await _try_direct_book(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                context=context,
+                conversation_id=conversation_id,
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("Direct book attempt failed", exc_info=True)
+            direct = None
 
     if direct is not None:
         tool_result = direct.get("result") or {}
@@ -475,6 +607,7 @@ async def process(
     tool_calls_trace: list[dict] = []
     urgency_level = "NORMAL"
     final_text = ""
+    reschedule_cancel_done = False
     provider_error: str | None = None
 
     history: list[dict] = []
@@ -537,6 +670,7 @@ async def process(
                 "conversation_id": conversation_id,
                 "urgency_level": urgency_level,
                 "provider_error": provider_error,
+                "reminder_action": reminder_intent if reminder_pending else None,
             }
 
         # Persistir respuesta en el historial para próximas iteraciones
@@ -658,6 +792,12 @@ async def process(
                     if not result.get("error") and isinstance(created, dict) and created.get("id"):
                         appointment_created = True
 
+                # CASO-04: trackear si la tool de reprogramar/cancelar se ejecutó
+                # con éxito, para no reportar reminder_action si el modelo solo
+                # dijo que lo hizo sin llamar la tool (anti-alucinación).
+                if tool_name == "reschedule_or_cancel_appointment" and not result.get("error"):
+                    reschedule_cancel_done = True
+
             # Anti-loop: si llama a la misma tool con los mismos args 2 veces seguidas,
             # forzar respuesta final (modelo está atrapado).
             sig = (tool_name, json.dumps(tool_args, sort_keys=True))
@@ -718,6 +858,29 @@ async def process(
             )})
             continue
 
+        # CASO-04 ANTI-ALUCINACIÓN: si el cliente respondió "2"/"3" al
+        # recordatorio y el modelo afirma que reprogramó/canceló la cita SIN
+        # haber ejecutado reschedule_or_cancel_appointment, forzamos iteración
+        # correctiva (igual que con create_appointment).
+        if (
+            reminder_pending
+            and reminder_intent in ("RESCHEDULE", "CANCEL")
+            and not reschedule_cancel_done
+            and _is_reschedule_cancel_text(final_text)
+        ):
+            logger.warning(
+                "Hallucinated reschedule/cancel in reminder flow. Forcing tool call. text=%r",
+                final_text[:100],
+            )
+            history.append({"role": "user", "content": (
+                "Importante: NO has reprogramado ni cancelado la cita todavía. La acción "
+                "SOLO es real si llamas a la tool reschedule_or_cancel_appointment y esta "
+                "devuelve éxito. Usa la tool AHORA con appointment_id y "
+                f"action='{reminder_intent}' (y new_datetime_start si es RESCHEDULE). "
+                "No respondas al cliente hasta ejecutar la tool."
+            )})
+            continue
+
         break
 
     assistant_embedding = None
@@ -740,6 +903,27 @@ async def process(
         )
         empty_response = False
 
+    # CASO-04 ANTI-ALUCINACIÓN FINAL: si el recordatorio era RESCHEDULE/CANCEL
+    # y el modelo sigue afirmando la acción sin ejecutar la tool, reemplazar con
+    # fallback honesto (y NO reportar reminder_action).
+    if (
+        reminder_pending
+        and reminder_intent in ("RESCHEDULE", "CANCEL")
+        and not reschedule_cancel_done
+        and _is_reschedule_cancel_text(final_text)
+    ):
+        logger.warning(
+            "Final reply still hallucinates reschedule/cancel in reminder flow. "
+            "Replacing with honest fallback. text=%r",
+            final_text[:100],
+        )
+        final_text = (
+            "No pude procesar la reprogramación/cancelación de tu cita en el "
+            "sistema. Por favor reintenta en unos minutos o escríbenos "
+            "'cancelar'/'reprogramar' de nuevo."
+        )
+        empty_response = False
+
     if final_text:
         try:
             assistant_embedding = await generate_embedding(
@@ -748,6 +932,15 @@ async def process(
         except Exception:
             logger.warning("Failed to generate assistant embedding")
 
+    # CASO-04: reportar la acción de recordatorio solo si se ejecutó realmente
+    # (CONFIRM se maneja arriba sin tools; RESCHEDULE/CANCEL exigen la tool OK).
+    reminder_action = None
+    if reminder_pending:
+        if reminder_intent == "CONFIRM":
+            reminder_action = "CONFIRM"
+        elif reschedule_cancel_done and reminder_intent in ("RESCHEDULE", "CANCEL"):
+            reminder_action = reminder_intent
+
     return {
         "reply": final_text or "Disculpa, no te escuché bien. ¿Podés repetir? Por ejemplo: 'quiero agendar una cita' o '¿qué horarios tienen?'.",
         "tool_calls": tool_calls_trace,
@@ -755,4 +948,5 @@ async def process(
         "conversation_id": conversation_id,
         "urgency_level": urgency_level,
         "empty_response": empty_response,
+        "reminder_action": reminder_action,
     }
