@@ -92,7 +92,12 @@ async def test_reminder_cancel_delegates_to_llm_with_appointment_id():
 
     with patch("app.agent.provider_factory", return_value=mock_provider):
         with patch("app.agent.execute_tool", new=AsyncMock(return_value={
-            "result": {"cancelled": True},
+            "result": {
+                "action": "CANCEL",
+                "done": True,
+                "appointment_id": "appt-rem-1",
+                "status": "CANCELLED",
+            },
             "duration_ms": 5,
             "error": None,
         })) as mock_exec:
@@ -141,7 +146,13 @@ async def test_reminder_reschedule_delegates_to_llm():
 
     with patch("app.agent.provider_factory", return_value=mock_provider):
         with patch("app.agent.execute_tool", new=AsyncMock(return_value={
-            "result": {"id": "appt-rem-1", "start_time": "2026-08-20T15:00:00+00:00"},
+            "result": {
+                "action": "RESCHEDULE",
+                "done": True,
+                "appointment_id": "appt-rem-1",
+                "new_start_time": "2026-08-20T15:00:00+00:00",
+                "status": "CONFIRMED",
+            },
             "duration_ms": 5,
             "error": None,
         })) as mock_exec:
@@ -244,7 +255,12 @@ async def test_reminder_cancel_hallucination_forced_to_tool():
 
     with patch("app.agent.provider_factory", return_value=mock_provider):
         with patch("app.agent.execute_tool", new=AsyncMock(return_value={
-            "result": {"cancelled": True},
+            "result": {
+                "action": "CANCEL",
+                "done": True,
+                "appointment_id": "appt-rem-1",
+                "status": "CANCELLED",
+            },
             "duration_ms": 5,
             "error": None,
         })) as mock_exec:

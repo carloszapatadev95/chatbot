@@ -11,7 +11,17 @@ import httpx
 from .config import Settings
 from .embeddings import generate_embedding
 from .providers import provider_factory, NotImplementedProviderException
-from .tools import TOOLS_SCHEMA, execute_tool, store_slots, get_stored_slots
+from .tools import (
+    TOOLS_SCHEMA,
+    execute_tool,
+    store_slots,
+    get_stored_slots,
+    store_appointments,
+    get_stored_appointments,
+    clear_stored_appointments,
+    store_manage,
+    get_manage_pending,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +194,113 @@ def _detect_reminder_intent(message: str) -> str | None:
     return None
 
 
+def _detect_manage_intent(message: str, context: list[dict] | None = None) -> str | None:
+    """Detecta en chat libre (no recordatorio) si el cliente quiere gestionar
+    sus citas existentes: verlas, reagendarlas o cancelarlas.
+
+    Devuelve 'LIST' | 'RESCHEDULE' | 'CANCEL' | None (sin intención clara).
+    Es sticky como _detect_rubro: si el mensaje actual es ambiguo pero el
+    contexto reciente hablaba de gestionar citas, lo respeta.
+    """
+    intent = _manage_intent_from_text(message)
+    if intent:
+        return intent
+
+    for item in reversed(context or []):
+        if item.get("role") in ("user", "customer"):
+            r = _manage_intent_from_text(str(item.get("content", "")))
+            if r:
+                return r
+    return None
+
+
+def _manage_intent_from_text(text: str) -> str | None:
+    if not text:
+        return None
+    t = re.sub(r"[\s.,!¡?¿]+", " ", text.strip().lower())
+
+    for phrase in _MANAGE_LIST_PHRASES:
+        if phrase in t:
+            return "LIST"
+    for phrase in _MANAGE_RESCHEDULE_PHRASES:
+        if phrase in t:
+            return "RESCHEDULE"
+    for phrase in _MANAGE_CANCEL_PHRASES:
+        if phrase in t:
+            return "CANCEL"
+    return None
+
+
+_MANAGE_LIST_PHRASES = (
+    "qué citas", "que citas", "mis citas", "citas que tengo", "ver mis citas",
+    "ver citas", "lista de citas", "qué turnos", "que turnos", "mis turnos",
+    "qué turno tengo", "que turno tengo", "ver mis turnos",
+)
+_MANAGE_RESCHEDULE_PHRASES = (
+    "reagenda", "reagendar", "reprograma", "reprogramar", "mover mi cita",
+    "mover la cita", "mover cita",
+    "cambiar la fecha", "cambiar fecha", "cambiar el día", "cambiar el dia",
+    "cambiar la hora", "otra fecha", "otro día", "otro dia", "otra hora",
+    "más temprano", "mas temprano", "adelantar mi cita", "adelantar cita",
+    "atrasar", "pasar mi cita",
+)
+_MANAGE_CANCEL_PHRASES = (
+    "cancelar mi cita", "cancelar la cita", "cancelar cita", "cancelar turno",
+    "cancelar mi turno", "cancela mi cita", "cancela la cita", "cancela mi turno",
+    "quiero cancelar", "anular mi cita", "anular la cita",
+    "no voy a poder", "no podré ir", "no podre ir", "no voy a ir",
+    "no asistiré", "no asistire", "no puedo asistir", "no podré asistir",
+    "no podre asistir",
+)
+
+# Confirmación / negación explícita en el flujo determinista de gestión de citas
+# (el agente pregunta "¿Confirmas que deseas cancelar...?" y el cliente responde).
+_CONFIRM_PHRASES = (
+    "sí", "si", "sí, confirmo", "si, confirmo", "confirmo", "confirmar",
+    "claro", "claro que sí", "claro que si", "ok", "okey", "oke", "vale",
+    "dale", "de acuerdo", "correcto", "está bien", "esta bien", "adelante",
+    "confirmado", "exacto", "por supuesto", "seguro", "sí, cancela", "si cancela",
+    "sí cancela", "cancela", "cancelar", "sí, cancélala", "si, cancélala",
+    "sí cancélala", "si cancélala", "sí, cancélalo", "si, cancélalo",
+    "sí cancélalo", "si cancélalo",
+)
+_NEGATION_PHRASES = (
+    "no", "no quiero", "no quiero cancelar", "no canceles", "no la canceles",
+    "mejor no", "no, gracias", "no gracias", "nunca", "no lo hagas",
+    "no lo quiero", "no, por favor", "no por favor", "no cambies nada",
+)
+
+
+def _detect_confirmation(text: str | None) -> bool:
+    """True si el mensaje es una confirmación corta (sí / confirmo / ok / dale...)."""
+    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
+    if not t:
+        return False
+    return t in _CONFIRM_PHRASES
+
+
+def _detect_negation(text: str | None) -> bool:
+    """True si el mensaje es una negación corta (no / no quiero / mejor no...)."""
+    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
+    if not t:
+        return False
+    return t in _NEGATION_PHRASES
+
+
+def _appointment_label(appt: dict) -> str:
+    """Texto amigable de una cita para mostrarlo en confirmaciones: servicio,
+    profesional y fecha/hora legibles."""
+    service = appt.get("service") or "el servicio"
+    staff = appt.get("staff_name") or "el profesional"
+    start = appt.get("start_time") or ""
+    try:
+        dt = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+        fecha = f"{dt.day:02d}/{dt.month:02d} a las {dt.hour:02d}:{dt.minute:02d}"
+    except Exception:
+        fecha = start or "fecha no disponible"
+    return f"{service} con {staff} ({fecha})"
+
+
 def _is_confirmed_appointment_text(text: str) -> bool:
     """True solo si el texto contiene tokens EXPLÍCITOS de confirmación de cita.
     Evita falsos positivos con frases genéricas como 'agendar', 'hola', etc.
@@ -191,14 +308,21 @@ def _is_confirmed_appointment_text(text: str) -> bool:
     t = (text or "").strip().lower()
     if not t:
         return False
-    # Tokens que IMPLICAN confirmación real (cita creada o agendada)
+    # Tokens que IMPLICAN confirmación real (cita creada o agendada). El token
+    # "cita quedó" es deliberadamente específico: "tu cita quedó CANCELADA" NO
+    # es una confirmación de agendado (bug latente: matcheaba por "cita quedó").
     strong = ("id de cita", "numero de cita", "número de cita", "quedó agendada",
-              "quedo agendada", "cita quedó", "cita confirmada", "cita fue agendada",
-              "turno confirmado", "turno agendado")
+              "quedo agendada", "cita quedó confirmada", "cita quedó agendada",
+              "cita confirmada", "cita fue agendada", "turno confirmado",
+              "turno agendado")
     for tok in strong:
         if tok in t:
             return True
-    # Check emoji + palabra 'cita'/'turno'
+    # Check emoji + palabra 'cita'/'turno'. NO aplica si el texto afirma una
+    # cancelación/reagendamiento (p.ej. "✅ tu cita fue cancelada" trae emoji
+    # + 'cita' pero no es una confirmación de agendado).
+    if _is_reschedule_cancel_text(t):
+        return False
     if any(emoji in t for emoji in ("✅", "✔️", "🎉")) and re.search(r"\b(cita|turno)\b", t):
         return True
     return False
@@ -225,23 +349,29 @@ def _looks_like_tool_call_text(text: str) -> bool:
 
 
 def _is_reschedule_cancel_text(text: str) -> bool:
-    """True si el texto del modelo afirma que reprogramó o canceló una cita
-    (tokens de cancelación/reagendamiento). Se usa como guard CASO-04: si el
-    cliente respondió "2"/"3" al recordatorio y el modelo dice que ejecutó la
-    acción SIN llamar reschedule_or_cancel_appointment, es alucinación y hay
-    que forzar la tool."""
+    """True si el texto del modelo AFIRMA que reprogramó o canceló una cita
+    (tokens de cancelación/reagendamiento en pasado/completado). Se usa como
+    guard CASO-04 y CRUD: si el modelo dice que ejecutó la acción SIN llamar
+    reschedule_or_cancel_appointment, es alucinación y hay que forzar la tool.
+
+    NOTA: las frases en futuro/pregunta ('¿qué nueva fecha prefieres?',
+    'vamos a reprogramar') NO disparan el guard; solo los tokens que afirman
+    una acción ya realizada.
+    """
     t = (text or "").lower()
     if not t:
         return False
     cancel_tokens = (
         "cancelada", "cancelado", "cancelamos", "cancelo", "cancelé", "queda cancelada",
-        "quedó cancelada", "quedó cancelada", "anulada", "anulada", "anulada",
-        "no vas a asistir", "quedan canceladas",
+        "quedó cancelada", "anulada", "anulamos", "anulé", "no vas a asistir",
+        "quedan canceladas", "se canceló", "se cancelo",
     )
     resched_tokens = (
         "reprogramada", "reprogramado", "reprogramamos", "reagendada", "reagendado",
-        "reagendamos", "nueva fecha", "nuevo horario", "nueva hora", "quedó reprogramada",
-        "quedó reprogramada", "reprogramé", "reagendé",
+        "reagendamos", "quedó reprogramada", "quedo reprogramada", "quedó reagendada",
+        "quedo reagendada", "reprogramé", "reprograme", "reagendé", "reagende",
+        "se reprogramó", "se reprogramo", "fue reprogramada", "fue reagendada",
+        "te reagendé", "te reprogramé",
     )
     for tok in cancel_tokens:
         if tok in t:
@@ -328,6 +458,7 @@ async def _try_direct_book(
     message: str,
     tenant_id: str,
     customer_phone: str | None,
+    customer_id: str | None,
     context: list[dict] | None,
     conversation_id: str | None,
     http_client: httpx.AsyncClient,
@@ -336,6 +467,11 @@ async def _try_direct_book(
     dispara create_appointment directamente (sin pasar por el LLM) usando
     el slot seleccionado. Devuelve None si no aplica el atajo.
     """
+    # No disparar el atajo de reserva cuando hay intención de gestión de citas
+    # activa (CANCEL/RESCHEDULE/LIST): ahí el "1/2/3" es selección de cita o de
+    # slot de REAGENDAMIENTO, no una reserva nueva.
+    if _detect_manage_intent(message, context):
+        return None
     idx = _detect_slot_selection(message)
     if idx is None:
         return None
@@ -388,8 +524,283 @@ async def _try_direct_book(
         tenant_id,
         http_client,
         customer_phone,
+        customer_id,
     )
     return result
+
+
+def _manage_reply(
+    reply: str,
+    conversation_id: str | None,
+    trace: list[dict] | None = None,
+) -> dict[str, Any]:
+    """Construye el dict de respuesta del atajo determinista de gestión de citas."""
+    return {
+        "reply": reply,
+        "tool_calls": trace or [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "provider_error": None,
+    }
+
+
+def _manage_tool_reply(result: dict, action: str, conversation_id: str | None) -> dict[str, Any]:
+    """Convierte el resultado normalizado de reschedule_or_cancel_appointment en
+    la respuesta final para el cliente. done es el ÚNICO flag de éxito."""
+    res = result.get("result") or {}
+    trace = [{
+        "tool": "reschedule_or_cancel_appointment",
+        "arguments": {"action": action},
+        "result": res,
+        "duration_ms": result.get("duration_ms", 0),
+    }]
+    if result.get("error") or not isinstance(res, dict) or res.get("done") is not True:
+        err = res.get("error") if isinstance(res, dict) else None
+        detail = (err or {}).get("detail") if isinstance(err, dict) else None
+        detail = detail or (
+            "La cita ya estaba cancelada o ya no está disponible."
+            if action == "CANCEL"
+            else "El nuevo horario no está disponible. La cita no fue reprogramada."
+        )
+        return _manage_reply(
+            f"No pude completar la acción sobre tu cita. {detail} "
+            "¿Quieres intentar con otro horario?",
+            conversation_id,
+            trace,
+        )
+    if action == "CANCEL":
+        return _manage_reply(
+            "Listo. Tu cita ha sido cancelada. Si cambias de opinión, "
+            "escríbenos para reagendarla. ¿Necesitas algo más?",
+            conversation_id,
+            trace,
+        )
+    new_start = res.get("new_start_time") or res.get("start_time") or ""
+    fecha = ""
+    try:
+        dt = datetime.fromisoformat(str(new_start).replace("Z", "+00:00"))
+        fecha = f"el {dt.day:02d}/{dt.month:02d} a las {dt.hour:02d}:{dt.minute:02d} (UTC)"
+    except Exception:
+        if new_start:
+            fecha = f"a las {new_start}"
+    return _manage_reply(
+        f"¡Listo! Tu cita fue reprogramada {fecha}. ¿Necesitas algo más?",
+        conversation_id,
+        trace,
+    )
+
+
+def _format_appointment_list(appointments: list[dict]) -> str:
+    """Lista numerada de citas para mostrar al cliente de forma determinista."""
+    if not appointments:
+        return "No tienes citas registradas."
+    lines = []
+    for i, a in enumerate(appointments, 1):
+        label = _appointment_label(a)
+        status = a.get("status") or ""
+        suffix = f" — {status}" if status else ""
+        lines.append(f"{i}. {label}{suffix}")
+    return "Estas son tus citas registradas:\n\n" + "\n".join(lines)
+
+
+async def _try_direct_manage(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    context: list[dict] | None,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> dict[str, Any] | None:
+    """Atajo determinista para el CRUD espontáneo de citas (CANCEL/RESCHEDULE/LIST).
+
+    El cliente pidió gestionar sus citas ("quiero cancelar mi cita") o respondió a
+    la lista numerada que mostró get_customer_appointments ("2", "primera", ...),
+    o a la confirmación de cancelación ("sí") o a la grilla de slots para reagendar
+    ("1", ...). Estos pasos NO dependen del LLM: listamos las citas directamente
+    (si hace falta), mapeamos el número a la cita/slot cacheado y ejecutamos la
+    tool correspondiente.
+
+    Devuelve None si el mensaje no aplica al atajo (el LLM lo procesa), respetando
+    que un REAGENDAMIENTO solo puede moverse a un slot que check_availability haya
+    devuelto (una cita ya creada en ese horario nunca aparece en la grilla y
+    Laravel devuelve 409 booking-conflict si el slot se ocupa en el interín).
+    """
+    intent = _detect_manage_intent(message, context)
+    if intent not in ("CANCEL", "RESCHEDULE", "LIST"):
+        return None
+
+    pending = get_manage_pending(conversation_id)
+    stored = get_stored_appointments(conversation_id)
+    if not stored or stored.get("tenant_id") != tenant_id:
+        # Primer turno del flujo: no hay citas cacheadas. Si el cliente quiere
+        # gestionar sus citas y tenemos customer_id, listamos directamente con
+        # get_customer_appointments (sin depender del LLM, que a veces responde
+        # sin llamar la tool o pierde el contexto de la lista numerada).
+        if customer_id and pending is None:
+            result = await execute_tool(
+                "get_customer_appointments",
+                {},
+                tenant_id, http_client, customer_phone, customer_id,
+            )
+            cr = result.get("result") or {}
+            if result.get("error") or not isinstance(cr, dict) or not isinstance(
+                cr.get("appointments"), list
+            ):
+                logger.warning(
+                    "Direct manage: no se pudo listar citas. error=%s",
+                    result.get("error"),
+                )
+                return None
+            appointments = cr["appointments"]
+            store_appointments(conversation_id, tenant_id, appointments)
+        else:
+            return None
+    else:
+        appointments = stored.get("appointments") or []
+
+    # --- Turno 0/1: el cliente pide gestionar citas o elige CUÁL gestionar ---
+    if not pending:
+        idx = _detect_slot_selection(message)
+
+        # El mensaje actual ES la petición de gestión (no trae un número):
+        # si aún no hay una cita elegida, presentamos la lista y preguntamos.
+        if idx is None or intent == "LIST":
+            if not appointments:
+                return _manage_reply(
+                    "No tienes citas registradas por el momento. "
+                    "¿Quieres que te ayude a agendar una cita nueva?",
+                    conversation_id,
+                )
+            if intent == "LIST":
+                return _manage_reply(
+                    _format_appointment_list(appointments),
+                    conversation_id,
+                )
+            if len(appointments) == 1:
+                # Un solo match: no hace falta elegir número, preguntamos por
+                # la siguiente información directamente.
+                appt = appointments[0]
+                if intent == "CANCEL":
+                    store_manage(conversation_id, {
+                        "type": "CANCEL_CONFIRM",
+                        "appointment_id": appt.get("id"),
+                        "label": _appointment_label(appt),
+                        "tenant_id": tenant_id,
+                    })
+                    return _manage_reply(
+                        f"Encontré tu cita de {_appointment_label(appt)}. "
+                        "¿Confirmas que deseas cancelarla? Responde sí para "
+                        "confirmar o no para mantenerla.",
+                        conversation_id,
+                    )
+                store_manage(conversation_id, {
+                    "type": "RESCHEDULE_DATE",
+                    "appointment_id": appt.get("id"),
+                    "service_id": appt.get("service_id"),
+                    "staff_id": appt.get("staff_id"),
+                    "label": _appointment_label(appt),
+                    "tenant_id": tenant_id,
+                })
+                return _manage_reply(
+                    f"Encontré tu cita de {_appointment_label(appt)}. "
+                    "¿Para qué fecha te gustaría moverla?",
+                    conversation_id,
+                )
+            # Varias citas → mostrar lista numerada y pedir el número.
+            verbo = "cancelar" if intent == "CANCEL" else "reagendar"
+            return _manage_reply(
+                f"{_format_appointment_list(appointments)}\n\n"
+                f"¿Cuál de estas citas deseas {verbo}? Indícame el número.",
+                conversation_id,
+            )
+
+        if idx < 1 or idx > len(appointments):
+            return None
+        appt = appointments[idx - 1]
+        appt_id = appt.get("id")
+        if not appt_id:
+            return None
+        label = _appointment_label(appt)
+        if intent == "CANCEL":
+            store_manage(conversation_id, {
+                "type": "CANCEL_CONFIRM",
+                "appointment_id": appt_id,
+                "label": label,
+                "tenant_id": tenant_id,
+            })
+            return _manage_reply(
+                f"¿Confirmas que deseas cancelar la cita de {label}? "
+                "Responde sí para confirmar o no para mantenerla.",
+                conversation_id,
+            )
+        # RESCHEDULE
+        store_manage(conversation_id, {
+            "type": "RESCHEDULE_DATE",
+            "appointment_id": appt_id,
+            "service_id": appt.get("service_id"),
+            "staff_id": appt.get("staff_id"),
+            "label": label,
+            "tenant_id": tenant_id,
+        })
+        return _manage_reply(
+            f"Perfecto, quieres reagendar la cita de {label}. "
+            "¿Para qué fecha te gustaría moverla?",
+            conversation_id,
+        )
+
+    # --- Turno de confirmación/negación o selección de slot ---
+    if pending.get("tenant_id") != tenant_id:
+        store_manage(conversation_id, None)
+        return None
+
+    if _detect_negation(message):
+        store_manage(conversation_id, None)
+        return _manage_reply(
+            "Entendido, no haré ningún cambio en tu cita. "
+            "¿Puedo ayudarte en algo más?",
+            conversation_id,
+        )
+
+    if pending.get("type") == "CANCEL_CONFIRM":
+        if not _detect_confirmation(message):
+            return None
+        result = await execute_tool(
+            "reschedule_or_cancel_appointment",
+            {"action": "CANCEL", "appointment_id": pending["appointment_id"]},
+            tenant_id, http_client, customer_phone, customer_id,
+        )
+        store_manage(conversation_id, None)
+        return _manage_tool_reply(result, "CANCEL", conversation_id)
+
+    if pending.get("type") == "RESCHEDULE_DATE":
+        # Si no es un número, es la fecha → lo procesa el LLM (check_availability).
+        idx = _detect_slot_selection(message)
+        if idx is None:
+            return None
+        slots = get_stored_slots(conversation_id) or {}
+        if slots.get("tenant_id") != tenant_id:
+            return None
+        slot_list = slots.get("slots") or []
+        if idx < 1 or idx > len(slot_list):
+            return None
+        new_start = slot_list[idx - 1].get("start_time")
+        if not new_start:
+            return None
+        result = await execute_tool(
+            "reschedule_or_cancel_appointment",
+            {
+                "action": "RESCHEDULE",
+                "appointment_id": pending["appointment_id"],
+                "new_datetime_start": new_start,
+            },
+            tenant_id, http_client, customer_phone, customer_id,
+        )
+        store_manage(conversation_id, None)
+        return _manage_tool_reply(result, "RESCHEDULE", conversation_id)
+
+    return None
 
 
 def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str:
@@ -439,7 +850,13 @@ def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str
         "Asocia cada número al slot correspondiente de check_availability y usa ese "
         "datetime_start EXACTO en create_appointment. "
         "Cuando el cliente responda '1', '2', 'primera', etc., no le pidas "
-        "confirmar la hora de nuevo: llama create_appointment con el slot elegido.\n\n"
+        "confirmar la hora de nuevo: llama create_appointment con el slot elegido.\n"
+        "14. Si el cliente pregunta por sus citas, quiere verlas, reagendarlas o "
+        "cancelarlas, usa get_customer_appointments para listarlas ANTES de llamar "
+        "reschedule_or_cancel_appointment (el appointment_id sale de ahí). Presenta "
+        "las citas numeradas con servicio, fecha, hora y estado. Para cancelar exige "
+        "confirmación explícita del cliente. Solo confirma la cancelación/reagendamiento "
+        "si la tool devuelve done:true; si devuelve error, muestra el detail y no inventes.\n\n"
         "EJEMPLO agendar cita:\n"
         "1. get_services_and_staff() -> {services:[{id:\"11111111-1111-1111-1111-111111111102\",name:\"Limpieza Dental\"}], staff:[{id:\"22222222-2222-2222-2222-222222222202\",name:\"Dra. Lopez\"}]}\n"
         "2. check_availability({service_id:\"11111111-1111-1111-1111-111111111102\",date:\"2026-08-03\",staff_id:\"22222222-2222-2222-2222-222222222202\"})\n"
@@ -494,6 +911,17 @@ async def process(
     tools = _tools_for_rubro(rubro)
     logger.info("Rubro detectado: %s (tools=%d)", rubro, len(tools))
 
+    # CRUD espontáneo: si el cliente quiere ver/reagendar/cancelar sus citas
+    # (fuera del flujo de recordatorio), habilitamos SIEMPRE las tools completas
+    # aunque el rubro sea generico/compraventa (el cliente ya tiene citas reales
+    # y necesita get_customer_appointments + reschedule_or_cancel_appointment).
+    manage_intent = None
+    if not reminder_pending:
+        manage_intent = _detect_manage_intent(message, context)
+        if manage_intent:
+            tools = TOOLS_SCHEMA
+            logger.info("Manage intent detectado: %s (tools completas n=%d)", manage_intent, len(tools))
+
     # CASO-04: si el cliente responde a un recordatorio con intención de
     # reprogramar/cancelar, SIEMPRE habilitamos las tools completas (aunque el
     # rubro sea generico, porque el cliente ya tiene una cita real y necesita
@@ -522,6 +950,50 @@ async def process(
             "haber ejecutado la tool."
         )
 
+    # CRUD espontáneo: cuando el cliente quiere ver/reagendar/cancelar sus citas,
+    # inyectamos el flujo de gestión en el system prompt para que el modelo liste
+    # las citas primero y actúe con appointment_id real (no inventado).
+    if manage_intent:
+        system_prompt += (
+            "\n\nCONTEXTO DE GESTIÓN DE CITAS: el cliente quiere gestionar sus citas "
+            f"existentes (intención: {manage_intent}). PARA CUALQUIER ACCIÓN DEBES "
+            "empezar llamando get_customer_appointments para listar las citas del "
+            "cliente. Presenta las citas numeradas con servicio, fecha, hora y estado. "
+            "Si la lista está vacía, dilo amablemente y pregunta si quiere agendar "
+            "una cita nueva. Luego, según lo que pida el cliente:\n"
+            "- CANCEL: pide confirmación EXPLÍCITA del cliente antes de cancelar "
+            "(ej: '¿Confirmas que deseas cancelar la cita de Depilación del viernes?'), "
+            "y solo tras su confirmación llama reschedule_or_cancel_appointment con "
+            "action='CANCEL' y el appointment_id exacto.\n"
+            "- RESCHEDULE: pregunta la nueva fecha, llama check_availability, presenta "
+            "los slots NUMERADOS y, cuando el cliente elija, llama "
+            "reschedule_or_cancel_appointment con action='RESCHEDULE', el appointment_id "
+            "exacto y new_datetime_start IGUAL al start_time del slot elegido.\n"
+            "La acción SOLO es real si la tool devuelve done:true. Si devuelve error, "
+            "muestra su detail y ofrece alternativas. NUNCA afirmes que cancelaste o "
+            "reagendaste sin haber ejecutado la tool."
+        )
+        # CRUD espontáneo — REAGENDAMIENTO EN CURSO: el cliente ya eligió la cita a
+        # mover y está dando la nueva fecha. Se inyecta el appointment_id/servicio/
+        # profesional exactos para que el LLM llame check_availability con los datos
+        # reales y NUNCA mueva la cita a un horario que la grilla no haya devuelto
+        # (un slot con otra cita ya creada nunca aparece en check_availability).
+        pending_manage = get_manage_pending(conversation_id)
+        if pending_manage and pending_manage.get("type") == "RESCHEDULE_DATE":
+            system_prompt += (
+                "\n\nCONTEXTO DE REAGENDAMIENTO EN CURSO: el cliente ya eligió la cita "
+                f"{pending_manage.get('label', '')} (appointment_id="
+                f"{pending_manage.get('appointment_id')}). Llama check_availability con "
+                f"service_id={pending_manage.get('service_id')} y staff_id="
+                f"{pending_manage.get('staff_id')} para la fecha que el cliente indique. "
+                "Presenta los slots NUMERADOS. La cita SOLO puede moverse a un slot que "
+                "check_availability haya devuelto: nunca inventes horas ni ofrezcas un "
+                "horario que ya tenga otra cita creada. Cuando el cliente elija un "
+                "número, llama reschedule_or_cancel_appointment con action='RESCHEDULE', "
+                f"appointment_id={pending_manage.get('appointment_id')} y new_datetime_start "
+                "IGUAL al start_time del slot elegido."
+            )
+
     # Atajo de selección "1/2/3": si el cliente responde con un número/ordinal
     # y tenemos slots cacheados para la conversación, disparamos
     # create_appointment directamente (sin pasar por el LLM) para evitar
@@ -529,6 +1001,30 @@ async def process(
     # NOTA CASO-04: en contexto de recordatorio el "1/2/3" NO es selección de
     # slot (es confirmación de asistencia), así que se omite el atajo para no
     # agendar una cita nueva.
+    #
+    # CRUD espontáneo: ANTES del atajo de reserva probamos el atajo determinista
+    # de gestión de citas (selección de cita / confirmación de cancelación /
+    # selección de slot de reagendamiento). Va primero porque un número en un
+    # flujo de CANCEL/RESCHEDULE NO es una reserva nueva.
+    direct_manage = None
+    if not reminder_pending:
+        try:
+            direct_manage = await _try_direct_manage(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                customer_id=customer_id,
+                context=context,
+                conversation_id=conversation_id,
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("Direct manage attempt failed", exc_info=True)
+            direct_manage = None
+
+    if direct_manage is not None:
+        return direct_manage
+
     direct = None
     if not reminder_pending:
         try:
@@ -536,6 +1032,7 @@ async def process(
                 message=message,
                 tenant_id=tenant_id,
                 customer_phone=customer_phone,
+                customer_id=customer_id,
                 context=context,
                 conversation_id=conversation_id,
                 http_client=http_client,
@@ -717,6 +1214,27 @@ async def process(
                 )
                 slot_guard_rejected = True
                 continue
+            # ANTI-ALUCINACIÓN DE SLOTS (reschedule): igual que con
+            # create_appointment, si hay slots cacheados en la conversación,
+            # reschedule_or_cancel_appointment SOLO puede mover la cita a un
+            # start_time que exista en esa grilla real. Si el modelo inventa
+            # una hora (o no pasó por check_availability), se rechaza la tool
+            # call y se fuerza iteración correctiva. Se aplica solo si hay
+            # cache; si no lo hay (p.ej. flujo de recordatorio sin check de
+            # disponibilidad previo), no se bloquea.
+            if (
+                name == "reschedule_or_cancel_appointment"
+                and args.get("action") == "RESCHEDULE"
+                and stored_slots
+                and stored_slots.get("tenant_id") == tenant_id
+                and not _datetime_start_matches_stored_slots(args.get("new_datetime_start"), stored_slots)
+            ):
+                logger.warning(
+                    "SLOT-GUARD: reschedule con new_datetime_start=%r no está en los slots cacheados. Rechazado.",
+                    args.get("new_datetime_start"),
+                )
+                slot_guard_rejected = True
+                continue
             valid_calls.append(tc)
 
         if slot_guard_rejected:
@@ -726,7 +1244,7 @@ async def process(
             history.append({"role": "user", "content": (
                 f"Importante: la hora de la cita que intentaste NO está disponible. "
                 f"Los únicos datetime_start válidos (los que devolvió check_availability) son: {slots_txt}. "
-                "Usa create_appointment SOLO con uno de esos datetime_start exactos."
+                "Usa create_appointment o reschedule_or_cancel_appointment SOLO con uno de esos datetime_start exactos."
             )})
             continue
 
@@ -749,7 +1267,9 @@ async def process(
 
                 logger.info("Tool call: %s(%s)", tool_name, tool_args)
 
-                result = await execute_tool(tool_name, tool_args, tenant_id, http_client, customer_phone)
+                result = await execute_tool(
+                    tool_name, tool_args, tenant_id, http_client, customer_phone, customer_id
+                )
 
                 # Cachea los slots devueltos por check_availability para que
                 # el atajo "1/2/3" del siguiente mensaje pueda disparar
@@ -764,6 +1284,17 @@ async def process(
                             staff_id=tool_args.get("staff_id"),
                             slots=cr["slots"],
                         )
+
+                # CRUD espontáneo: cachea las citas listadas para que el atajo
+                # determinista mapee la respuesta numerada del cliente ("2") a
+                # la cita concreta sin depender de otra ronda con el LLM.
+                if tool_name == "get_customer_appointments" and not get_manage_pending(conversation_id):
+                    cr = result.get("result") or {}
+                    if isinstance(cr, dict) and isinstance(cr.get("appointments"), list):
+                        appts = cr["appointments"]
+                        store_appointments(conversation_id, tenant_id, appts)
+                        if not appts:
+                            logger.info("get_customer_appointments: sin citas para el cliente")
 
                 tool_calls_trace.append({
                     "tool": tool_name,
@@ -792,11 +1323,22 @@ async def process(
                     if not result.get("error") and isinstance(created, dict) and created.get("id"):
                         appointment_created = True
 
-                # CASO-04: trackear si la tool de reprogramar/cancelar se ejecutó
-                # con éxito, para no reportar reminder_action si el modelo solo
-                # dijo que lo hizo sin llamar la tool (anti-alucinación).
-                if tool_name == "reschedule_or_cancel_appointment" and not result.get("error"):
-                    reschedule_cancel_done = True
+                # CASO-04 / CRUD: trackear si la tool de reprogramar/cancelar se
+                # ejecutó con éxito (done:true), para no reportar reminder_action
+                # ni confirmar al cliente si el modelo solo dijo que lo hizo sin
+                # llamar la tool o si esta devolvió error de negocio (anti-alucinación).
+                if tool_name == "reschedule_or_cancel_appointment":
+                    rr = result.get("result") or {}
+                    if (
+                        not result.get("error")
+                        and isinstance(rr, dict)
+                        and rr.get("done") is True
+                    ):
+                        reschedule_cancel_done = True
+                        # La gestión se completó: limpiar el estado y la lista
+                        # cacheada para no reutilizar citas/slots obsoletos.
+                        store_manage(conversation_id, None)
+                        clear_stored_appointments(conversation_id)
 
             # Anti-loop: si llama a la misma tool con los mismos args 2 veces seguidas,
             # forzar respuesta final (modelo está atrapado).
@@ -858,26 +1400,26 @@ async def process(
             )})
             continue
 
-        # CASO-04 ANTI-ALUCINACIÓN: si el cliente respondió "2"/"3" al
-        # recordatorio y el modelo afirma que reprogramó/canceló la cita SIN
-        # haber ejecutado reschedule_or_cancel_appointment, forzamos iteración
+        # CASO-04 / CRUD ANTI-ALUCINACIÓN: si el cliente respondió "2"/"3" al
+        # recordatorio (o pidió en chat libre reagendar/cancelar) y el modelo
+        # afirma que reprogramó/canceló la cita SIN haber ejecutado
+        # reschedule_or_cancel_appointment con éxito, forzamos iteración
         # correctiva (igual que con create_appointment).
+        manage_reschedule_cancel = manage_intent in ("RESCHEDULE", "CANCEL")
         if (
-            reminder_pending
-            and reminder_intent in ("RESCHEDULE", "CANCEL")
-            and not reschedule_cancel_done
-            and _is_reschedule_cancel_text(final_text)
-        ):
+            (reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"))
+            or manage_reschedule_cancel
+        ) and not reschedule_cancel_done and _is_reschedule_cancel_text(final_text):
             logger.warning(
-                "Hallucinated reschedule/cancel in reminder flow. Forcing tool call. text=%r",
+                "Hallucinated reschedule/cancel. Forcing tool call. text=%r",
                 final_text[:100],
             )
             history.append({"role": "user", "content": (
                 "Importante: NO has reprogramado ni cancelado la cita todavía. La acción "
                 "SOLO es real si llamas a la tool reschedule_or_cancel_appointment y esta "
-                "devuelve éxito. Usa la tool AHORA con appointment_id y "
-                f"action='{reminder_intent}' (y new_datetime_start si es RESCHEDULE). "
-                "No respondas al cliente hasta ejecutar la tool."
+                "devuelve done:true. Primero lista las citas con get_customer_appointments "
+                "si no conoces el appointment_id, y luego ejecuta la tool con el "
+                "appointment_id real. No respondas al cliente hasta ejecutar la tool."
             )})
             continue
 
@@ -903,17 +1445,16 @@ async def process(
         )
         empty_response = False
 
-    # CASO-04 ANTI-ALUCINACIÓN FINAL: si el recordatorio era RESCHEDULE/CANCEL
-    # y el modelo sigue afirmando la acción sin ejecutar la tool, reemplazar con
-    # fallback honesto (y NO reportar reminder_action).
+    # CASO-04 / CRUD ANTI-ALUCINACIÓN FINAL: si había intención de
+    # reagendar/cancelar (recordatorio o chat libre) y el modelo sigue afirmando
+    # la acción sin ejecutar la tool con éxito, reemplazar con fallback honesto
+    # (y NO reportar reminder_action).
     if (
-        reminder_pending
-        and reminder_intent in ("RESCHEDULE", "CANCEL")
-        and not reschedule_cancel_done
-        and _is_reschedule_cancel_text(final_text)
-    ):
+        (reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"))
+        or manage_intent in ("RESCHEDULE", "CANCEL")
+    ) and not reschedule_cancel_done and _is_reschedule_cancel_text(final_text):
         logger.warning(
-            "Final reply still hallucinates reschedule/cancel in reminder flow. "
+            "Final reply still hallucinates reschedule/cancel. "
             "Replacing with honest fallback. text=%r",
             final_text[:100],
         )

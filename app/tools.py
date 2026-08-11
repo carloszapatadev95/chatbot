@@ -104,8 +104,22 @@ TOOLS_SCHEMA: list[dict] = [
                 },
             },
             {
+                "name": "get_customer_appointments",
+                "description": "Obtiene las citas existentes del cliente (futuras por defecto). Usa esta tool cuando el cliente pregunte por sus citas, quiera ver qué turnos tiene, o quiera reagendar o cancelar una cita existente (primero lista sus citas para conocer el appointment_id).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "future_only": {
+                            "type": "boolean",
+                            "description": "Si es true, solo devuelve citas futuras (default true). Pásalo como false si el cliente pregunta por citas pasadas.",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            {
                 "name": "reschedule_or_cancel_appointment",
-                "description": "Reagenda o cancela una cita existente. Usa esta tool cuando el cliente quiera mover o cancelar una cita ya agendada.",
+                "description": "Reagenda o cancela una cita existente. Usa esta tool cuando el cliente quiera mover o cancelar una cita ya agendada. Para CANCEL exige confirmación explícita del cliente antes de ejecutarla.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -116,11 +130,11 @@ TOOLS_SCHEMA: list[dict] = [
                         },
                         "appointment_id": {
                             "type": "string",
-                            "description": "UUID de la cita a modificar",
+                            "description": "UUID de la cita a modificar (obtenido de get_customer_appointments o del recordatorio)",
                         },
                         "new_datetime_start": {
                             "type": "string",
-                            "description": "Nueva fecha/hora ISO 8601 (requerido si action=RESCHEDULE)",
+                            "description": "Nueva fecha/hora ISO 8601 (requerido si action=RESCHEDULE; debe ser un slot real devuelto por check_availability)",
                         },
                         "reason": {
                             "type": "string",
@@ -186,6 +200,85 @@ def get_stored_slots(conversation_id: str | None) -> dict | None:
     return entry
 
 
+# ---------------------------------------------------------------------------
+# CRUD espontáneo — cache de citas listadas + estado de la gestión en curso
+# ---------------------------------------------------------------------------
+# get_customer_appointments lista las citas del cliente numeradas; el atajo
+# determinista de agent._try_direct_manage mapea la respuesta corta del cliente
+# ("2", "primera", ...) a una cita concreta y avanza el flujo de CANCEL/RESCHEDULE
+# sin depender de otra ronda con el LLM (que pierde el contexto de la lista).
+#
+# Estructura:
+#   _APPOINTMENTS_CACHE[conversation_id] = {"appointments": [...], "tenant_id", "ts"}
+#   _MANAGE_CACHE[conversation_id] = {"pending": {...}, "ts"}
+#   pending: {"type": "CANCEL_CONFIRM"|"RESCHEDULE_DATE", "appointment_id", ...}
+
+_APPOINTMENTS_CACHE: dict[str, dict] = {}
+_APPOINTMENTS_CACHE_TTL = 600  # 10 min
+_MANAGE_CACHE: dict[str, dict] = {}
+_MANAGE_CACHE_TTL = 600  # 10 min
+
+
+def store_appointments(
+    conversation_id: str | None,
+    tenant_id: str,
+    appointments: list[dict],
+) -> None:
+    if not conversation_id:
+        return
+    _APPOINTMENTS_CACHE[conversation_id] = {
+        "appointments": appointments,
+        "tenant_id": tenant_id,
+        "ts": _now_ts(),
+    }
+    for cid, entry in list(_APPOINTMENTS_CACHE.items()):
+        if _now_ts() - entry["ts"] > _APPOINTMENTS_CACHE_TTL:
+            _APPOINTMENTS_CACHE.pop(cid, None)
+
+
+def get_stored_appointments(conversation_id: str | None) -> dict | None:
+    if not conversation_id:
+        return None
+    entry = _APPOINTMENTS_CACHE.get(conversation_id)
+    if not entry:
+        return None
+    if _now_ts() - entry["ts"] > _APPOINTMENTS_CACHE_TTL:
+        _APPOINTMENTS_CACHE.pop(conversation_id, None)
+        return None
+    return entry
+
+
+def clear_stored_appointments(conversation_id: str | None) -> None:
+    if conversation_id:
+        _APPOINTMENTS_CACHE.pop(conversation_id, None)
+
+
+def store_manage(conversation_id: str | None, pending: dict | None) -> None:
+    """Guarda (o limpia, si pending es None) el estado de la gestión de citas
+    en curso para la conversación."""
+    if not conversation_id:
+        return
+    if pending is None:
+        _MANAGE_CACHE.pop(conversation_id, None)
+        return
+    _MANAGE_CACHE[conversation_id] = {"pending": pending, "ts": _now_ts()}
+    for cid, entry in list(_MANAGE_CACHE.items()):
+        if _now_ts() - entry["ts"] > _MANAGE_CACHE_TTL:
+            _MANAGE_CACHE.pop(cid, None)
+
+
+def get_manage_pending(conversation_id: str | None) -> dict | None:
+    if not conversation_id:
+        return None
+    entry = _MANAGE_CACHE.get(conversation_id)
+    if not entry:
+        return None
+    if _now_ts() - entry["ts"] > _MANAGE_CACHE_TTL:
+        _MANAGE_CACHE.pop(conversation_id, None)
+        return None
+    return entry.get("pending")
+
+
 
 async def execute_tool(
     tool_name: str,
@@ -193,10 +286,13 @@ async def execute_tool(
     tenant_id: str,
     http_client: httpx.AsyncClient,
     customer_phone: str | None = None,
+    customer_id: str | None = None,
 ) -> dict[str, Any]:
     start = time.monotonic()
     try:
-        result = await _dispatch(tool_name, arguments, tenant_id, http_client, customer_phone)
+        result = await _dispatch(
+            tool_name, arguments, tenant_id, http_client, customer_phone, customer_id
+        )
         elapsed = int((time.monotonic() - start) * 1000)
         return {"result": result, "duration_ms": elapsed, "error": None}
     except Exception as e:
@@ -211,6 +307,7 @@ async def _dispatch(
     tenant_id: str,
     client: httpx.AsyncClient,
     customer_phone: str | None = None,
+    customer_id: str | None = None,
 ) -> dict[str, Any]:
     if tool_name == "get_services_and_staff":
         return await _get_services_and_staff(tenant_id, client, args.get("rubro"))
@@ -218,8 +315,10 @@ async def _dispatch(
         return await _check_availability(tenant_id, args, client)
     elif tool_name == "create_appointment":
         return await _create_appointment(tenant_id, args, client, customer_phone)
+    elif tool_name == "get_customer_appointments":
+        return await _get_customer_appointments(tenant_id, customer_id, client, args)
     elif tool_name == "reschedule_or_cancel_appointment":
-        return await _reschedule_or_cancel(tenant_id, args, client)
+        return await _reschedule_or_cancel(tenant_id, args, client, customer_id)
     else:
         raise ValueError(f"Unknown tool: {tool_name}")
 
@@ -295,20 +394,130 @@ async def _create_appointment(
     return resp.json() if resp.status_code in (200, 201) else {"error": resp.text}
 
 
+async def _get_customer_appointments(
+    tenant_id: str, customer_id: str | None, client: httpx.AsyncClient, args: dict
+) -> dict:
+    if not customer_id:
+        return {
+            "appointments": [],
+            "total": 0,
+            "error": {
+                "code": "missing_customer",
+                "detail": "No se conoce el customer_id de esta conversación. No es posible listar las citas del cliente.",
+            },
+        }
+
+    params = {}
+    # future_only es opt-in: sólo se envía "1" cuando se pide explícitamente.
+    # NO enviar "false" (Laravel rechaza 422 la cadena "false"; "0"/omitido =
+    # devuelve todas las citas, que es lo que queremos al gestionarlas).
+    if args.get("future_only"):
+        params["future_only"] = "1"
+
+    resp = await client.get(
+        f"/tenants/{tenant_id}/customers/{customer_id}/appointments", params=params
+    )
+    if resp.status_code != 200:
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+        return {
+            "appointments": [],
+            "total": 0,
+            "error": {
+                "code": _problem_code(body, resp.status_code, "LIST"),
+                "detail": body.get("detail") or f"Error {resp.status_code} al listar citas.",
+            },
+        }
+
+    data = resp.json() or {}
+    return {
+        "appointments": data.get("appointments") or [],
+        "total": data.get("total", 0),
+    }
+
+
+def _problem_code(body: dict, status: int, action: str) -> str:
+    """Deriva un código de error estable a partir del body problem+json que
+    devuelve Laravel (o del status HTTP como fallback)."""
+    type_uri = str(body.get("type") or "")
+    if "already-cancelled" in type_uri:
+        return "already_cancelled"
+    if "cancellation-window" in type_uri:
+        return "cancellation_window"
+    if "booking-conflict" in type_uri:
+        return "booking_conflict"
+    if "booking-rule-violation" in type_uri:
+        return "booking_conflict"
+    if "customer-not-found" in type_uri:
+        return "customer_not_found"
+    if "forbidden" in type_uri:
+        return "forbidden"
+    if status == 409:
+        return "already_cancelled" if action == "CANCEL" else "booking_conflict"
+    if status == 422:
+        return "cancellation_window" if action == "CANCEL" else "booking_conflict"
+    if status == 403:
+        return "forbidden"
+    if status == 404:
+        return "not_found"
+    return "unknown"
+
+
 async def _reschedule_or_cancel(
-    tenant_id: str, args: dict, client: httpx.AsyncClient
+    tenant_id: str, args: dict, client: httpx.AsyncClient, customer_id: str | None = None
 ) -> dict:
     action = args["action"]
     appt_id = args["appointment_id"]
 
+    # Ownership: Laravel valida que la cita pertenezca a este customer.
+    params = {"customer_id": customer_id} if customer_id else {}
+
     if action == "RESCHEDULE":
         payload = {"new_datetime_start": args["new_datetime_start"]}
-        resp = await client.patch(f"/appointments/{appt_id}", json=payload)
+        resp = await client.patch(f"/appointments/{appt_id}", json=payload, params=params)
     elif action == "CANCEL":
-        resp = await client.delete(f"/appointments/{appt_id}")
+        resp = await client.delete(f"/appointments/{appt_id}", params=params)
     else:
         raise ValueError(f"Invalid action: {action}")
 
     if resp.status_code == 204:
-        return {"cancelled": True}
-    return resp.json() if resp.status_code in (200, 201) else {"error": resp.text}
+        return {
+            "action": action,
+            "done": True,
+            "appointment_id": appt_id,
+            "status": "CANCELLED",
+        }
+
+    if resp.status_code in (200, 201):
+        try:
+            body = resp.json() or {}
+        except Exception:
+            body = {}
+        return {
+            "action": action,
+            "done": True,
+            "appointment_id": body.get("appointment_id") or body.get("id") or appt_id,
+            "new_start_time": body.get("start_time"),
+            "status": body.get("status", "CANCELLED" if action == "CANCEL" else "CONFIRMED"),
+        }
+
+    try:
+        body = resp.json() or {}
+    except Exception:
+        body = {}
+    return {
+        "action": action,
+        "done": False,
+        "appointment_id": appt_id,
+        "error": {
+            "code": _problem_code(body, resp.status_code, action),
+            "detail": body.get("detail")
+            or (
+                "La cita ya estaba cancelada."
+                if action == "CANCEL" and resp.status_code == 409
+                else "No se pudo completar la acción sobre la cita."
+            ),
+        },
+    }

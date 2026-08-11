@@ -1,0 +1,289 @@
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+
+from app.agent import (
+    _detect_confirmation,
+    _detect_negation,
+    _try_direct_manage,
+    _try_direct_book,
+)
+from app.tools import (
+    store_manage,
+    store_appointments,
+    get_manage_pending,
+    store_slots,
+)
+
+
+APPT_LIST = [
+    {
+        "id": "appt-1",
+        "service": "Consulta General",
+        "staff_name": "Dr. Pérez",
+        "start_time": "2026-08-12T10:00:00+00:00",
+    },
+    {
+        "id": "appt-2",
+        "service": "Revisión General",
+        "staff_name": "Mec. Torres",
+        "start_time": "2026-08-03T12:00:00+00:00",
+    },
+]
+
+
+def ctx_with_intent():
+    return [{"role": "user", "content": "Hola, quiero cancelar mi cita"}]
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_selects_appointment_for_cancel():
+    store_appointments("conv-m1", "tenant-1", APPT_LIST)
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    result = await _try_direct_manage(
+        message="2",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=ctx_with_intent(),
+        conversation_id="conv-m1",
+        http_client=mock_client,
+    )
+
+    assert result is not None
+    assert "¿Confirmas que deseas cancelar" in result["reply"]
+    assert "Revisión General" in result["reply"]
+    pending = get_manage_pending("conv-m1")
+    assert pending is not None
+    assert pending["type"] == "CANCEL_CONFIRM"
+    assert pending["appointment_id"] == "appt-2"
+    mock_client.post.assert_not_called()
+    store_manage("conv-m1", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_cancel_confirmation_executes_tool():
+    store_appointments("conv-m2", "tenant-1", APPT_LIST)
+    store_manage("conv-m2", {
+        "type": "CANCEL_CONFIRM",
+        "appointment_id": "appt-2",
+        "label": "Revisión General",
+        "tenant_id": "tenant-1",
+    })
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    done = {"action": "CANCEL", "done": True, "appointment_id": "appt-2", "status": "CANCELLED"}
+    with patch("app.agent.execute_tool", new=AsyncMock(return_value={"result": done, "duration_ms": 12})):
+        result = await _try_direct_manage(
+            message="sí",
+            tenant_id="tenant-1",
+            customer_phone="+525512345678",
+            customer_id="cust-1",
+            context=ctx_with_intent(),
+            conversation_id="conv-m2",
+            http_client=mock_client,
+        )
+
+    assert result is not None
+    assert "cancelada" in result["reply"].lower()
+    assert get_manage_pending("conv-m2") is None
+    store_manage("conv-m2", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_reschedule_selects_appointment_and_asks_date():
+    store_appointments("conv-m3", "tenant-1", APPT_LIST)
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    ctx = [{"role": "user", "content": "quiero reagendar mi cita"}]
+    result = await _try_direct_manage(
+        message="1",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=ctx,
+        conversation_id="conv-m3",
+        http_client=mock_client,
+    )
+
+    assert result is not None
+    assert "quiere" in result["reply"].lower()
+    assert "fecha" in result["reply"].lower()
+    pending = get_manage_pending("conv-m3")
+    assert pending is not None
+    assert pending["type"] == "RESCHEDULE_DATE"
+    assert pending["appointment_id"] == "appt-1"
+    assert pending["service_id"] is None  # no se pasan service_id si no vienen
+    store_manage("conv-m3", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_reschedule_slot_selection_executes_tool():
+    store_appointments("conv-m4", "tenant-1", APPT_LIST)
+    store_manage("conv-m4", {
+        "type": "RESCHEDULE_DATE",
+        "appointment_id": "appt-1",
+        "service_id": "svc-1",
+        "staff_id": "stf-1",
+        "label": "Consulta General",
+        "tenant_id": "tenant-1",
+    })
+    store_slots(
+        conversation_id="conv-m4",
+        tenant_id="tenant-1",
+        service_id="svc-1",
+        staff_id="stf-1",
+        slots=[
+            {"index": 1, "start_time": "2026-08-15T15:00:00+00:00"},
+            {"index": 2, "start_time": "2026-08-15T16:00:00+00:00"},
+        ],
+    )
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    done = {
+        "action": "RESCHEDULE", "done": True,
+        "appointment_id": "appt-1",
+        "new_start_time": "2026-08-15T15:00:00+00:00",
+        "status": "CONFIRMED",
+    }
+    with patch("app.agent.execute_tool", new=AsyncMock(return_value={"result": done, "duration_ms": 12})) as m:
+        ctx = [{"role": "user", "content": "quiero reagendar mi cita"}]
+        result = await _try_direct_manage(
+            message="1",
+            tenant_id="tenant-1",
+            customer_phone="+525512345678",
+            customer_id="cust-1",
+            context=ctx,
+            conversation_id="conv-m4",
+            http_client=mock_client,
+        )
+
+    assert result is not None
+    assert "reprogramada" in result["reply"].lower()
+    # La tool debe haberse llamado con el appointment_id y el slot real.
+    args = m.call_args[0]
+    assert args[0] == "reschedule_or_cancel_appointment"
+    assert args[1] == {
+        "action": "RESCHEDULE",
+        "appointment_id": "appt-1",
+        "new_datetime_start": "2026-08-15T15:00:00+00:00",
+    }
+    assert get_manage_pending("conv-m4") is None
+    store_manage("conv-m4", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_negation_keeps_appointment():
+    store_appointments("conv-m5", "tenant-1", APPT_LIST)
+    store_manage("conv-m5", {
+        "type": "CANCEL_CONFIRM",
+        "appointment_id": "appt-2",
+        "label": "Revisión General",
+        "tenant_id": "tenant-1",
+    })
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    result = await _try_direct_manage(
+        message="no",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=ctx_with_intent(),
+        conversation_id="conv-m5",
+        http_client=mock_client,
+    )
+
+    assert result is not None
+    assert "ningún cambio" in result["reply"]
+    assert get_manage_pending("conv-m5") is None
+    store_manage("conv-m5", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_reschedule_rejects_booked_slot_via_tool_error():
+    """Si la tool devuelve error (slot ya ocupado), el atajo NO confirma la
+    reprogramación: muestra el detail y no marca done."""
+    store_appointments("conv-m6", "tenant-1", APPT_LIST)
+    store_manage("conv-m6", {
+        "type": "RESCHEDULE_DATE",
+        "appointment_id": "appt-1",
+        "service_id": "svc-1",
+        "staff_id": "stf-1",
+        "label": "Consulta General",
+        "tenant_id": "tenant-1",
+    })
+    store_slots(
+        conversation_id="conv-m6",
+        tenant_id="tenant-1",
+        service_id="svc-1",
+        staff_id="stf-1",
+        slots=[{"index": 1, "start_time": "2026-08-15T15:00:00+00:00"}],
+    )
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    err = {
+        "action": "RESCHEDULE", "done": False, "appointment_id": "appt-1",
+        "error": {"code": "booking-conflict", "detail": "Ese horario ya está ocupado."},
+    }
+    with patch("app.agent.execute_tool", new=AsyncMock(return_value={"result": err, "duration_ms": 12})):
+        ctx = [{"role": "user", "content": "quiero reagendar mi cita"}]
+        result = await _try_direct_manage(
+            message="1",
+            tenant_id="tenant-1",
+            customer_phone="+525512345678",
+            customer_id="cust-1",
+            context=ctx,
+            conversation_id="conv-m6",
+            http_client=mock_client,
+        )
+
+    assert result is not None
+    assert "ocupado" in result["reply"]
+    assert "reprogramada" not in result["reply"].lower()
+    store_manage("conv-m6", None)
+
+
+@pytest.mark.parametrize("msg,expected", [
+    ("sí", True), ("si", True), ("confirmo", True), ("ok", True), ("dale", True),
+    ("claro que sí", True), ("sí, cancela", True), ("no", False), ("hola", False),
+    ("sí por favor", False), ("", False), ("quiero otra fecha", False),
+])
+def test_detect_confirmation(msg, expected):
+    assert _detect_confirmation(msg) is expected
+
+
+@pytest.mark.parametrize("msg,expected", [
+    ("no", True), ("no quiero", True), ("mejor no", True), ("no canceles", True),
+    ("sí", False), ("no puedo ir", False), ("", False),
+])
+def test_detect_negation(msg, expected):
+    assert _detect_negation(msg) is expected
+
+
+@pytest.mark.asyncio
+async def test_direct_book_skipped_when_manage_intent_active():
+    """En un flujo de gestión de citas el '1/2/3' NO dispara create_appointment."""
+    store_slots(
+        conversation_id="conv-b1",
+        tenant_id="tenant-1",
+        service_id="svc-1",
+        staff_id="stf-1",
+        slots=[{"index": 1, "staff_id": "stf-1", "start_time": "2026-08-03T15:00:00+00:00"}],
+    )
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    result = await _try_direct_book(
+        message="1",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=[{"role": "user", "content": "quiero cancelar mi cita"}],
+        conversation_id="conv-b1",
+        http_client=mock_client,
+    )
+    assert result is None
+    mock_client.post.assert_not_called()
