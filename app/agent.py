@@ -373,9 +373,10 @@ def _is_confirmed_appointment_text(text: str) -> bool:
 
 def _looks_like_tool_call_text(text: str) -> bool:
     """True si el modelo filtró notación interna de tool_call como texto
-    (p.ej. "tool_call function get_services_and_staff() {}" o el mismo
-    contenido envuelto en un bloque de código markdown ```...```). Es una
-    alucinación de formato, no un mensaje para el cliente."""
+    (p.ej. "tool_call function get_services_and_staff() {}", el mismo
+    contenido envuelto en un bloque de código markdown ```...```, o una
+    llamada desnuda tipo "get_customer_appointments(customer_phone: ...)"). Es
+    una alucinación de formato, no un mensaje para el cliente."""
     t = (text or "").strip().lower()
     if not t:
         return False
@@ -388,7 +389,25 @@ def _looks_like_tool_call_text(text: str) -> bool:
         return False
     if "tool_call" in t:
         return True
-    return bool(re.search(r"function\s+\w+\s*\(", t))
+    # notación function f(...) (con prefijo)
+    if re.search(r"function\s+\w+\s*\(", t):
+        return True
+    # llamada desnuda: <tool_name>(...) sin prefijo "function". Solo aplica a
+    # los nombres de tools reales (evita falsos positivos con paréntesis del
+    # habla natural tipo "gracias (que bien)").
+    tool_names = _known_tool_names()
+    return bool(re.search(rf"\b({'|'.join(tool_names)})\s*\(", t))
+
+
+def _known_tool_names() -> list[str]:
+    """Nombres de las function calls del agente (extraídos de TOOLS_SCHEMA)."""
+    names: list[str] = []
+    for group in TOOLS_SCHEMA:
+        for fn in group.get("function_declarations", []):
+            name = str(fn.get("name") or "").strip()
+            if name:
+                names.append(name)
+    return names
 
 
 def _is_reschedule_cancel_text(text: str) -> bool:

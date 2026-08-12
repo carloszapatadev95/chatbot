@@ -65,6 +65,13 @@ class TestToolCallTextLeak:
         "```tool_call\nfunction create_appointment(customer_name=\"x\") {}\n```",
         "```tool_call\nfunction get_services_and_staff() {}\n```",
         "```\ntool_call function get_services_and_staff() {}\n```",
+        # Llamada "desnuda" sin prefijo function/tool_call (leak real 11-ago-2026):
+        # el modelo escribió la invocación como texto de respuesta al cliente.
+        'get_customer_appointments(customer_phone: "584245791021")',
+        "get_customer_appointments(customer_phone: \"584245791021\")",
+        "Déjame consultar tus citas: get_customer_appointments()",
+        "check_availability(service_id: \"abc\", date: \"2026-08-12\")",
+        "create_appointment(customer_name: \"Carlos\", customer_phone: \"+5255\")",
     ])
     def test_detects_leak(self, text):
         assert _looks_like_tool_call_text(text) is True
@@ -76,6 +83,10 @@ class TestToolCallTextLeak:
         "  ",
         "```\nEsto es un bloque de código normal sin notación de tools\n```",
         "Te muestro los horarios disponibles: ```1. 9am\n2. 10am```",
+        "gracias (me sirvió mucho)",
+        "la cita es el lunes a las 9 (hora de la mañana)",
+        "get_customer_appointments sin paréntesis",
+        "Hola, esto es una prueba (texto con paréntesis)",
     ])
     def test_does_not_trigger_on_normal_text(self, text):
         assert _looks_like_tool_call_text(text) is False
