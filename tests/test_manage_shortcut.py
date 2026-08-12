@@ -489,6 +489,49 @@ def test_negation_with_pending_keeps_manage_flow():
     store_manage("conv-neg2", None)
 
 
+def test_explicit_booking_breaks_sticky_manage_intent():
+    """Un pedido de RESERVA ('quiero agendar', 'agendar una cita', 'qué
+    servicios tienen') NO retoma la gestión previa por sticky: no debe
+    re-listar las citas aunque el contexto haya hablado de verlas."""
+    ctx = [{"role": "user", "content": "quiero ver mis citas"}]
+    assert _detect_manage_intent(
+        "una cita quiero agendar que servicios tienes", ctx, "conv-book1"
+    ) is None
+    assert _detect_manage_intent(
+        "quiero agendar una cita", ctx, "conv-book1"
+    ) is None
+    assert _detect_manage_intent(
+        "agenda una cita para el viernes", ctx, "conv-book1"
+    ) is None
+    assert _detect_manage_intent(
+        "qué servicios tienen", ctx, "conv-book1"
+    ) is None
+    assert _detect_manage_intent(
+        "sacar una cita por favor", ctx, "conv-book1"
+    ) is None
+    store_manage("conv-book1", None)
+
+
+def test_explicit_manage_still_beats_booking():
+    """Una gestión explícita ('quiero cancelar mi cita') SÍ gana sobre una
+    intención de reserva: el sticky no debe ocultarla ni la reserva taparla."""
+    ctx = [{"role": "user", "content": "quiero agendar una cita"}]
+    assert _detect_manage_intent(
+        "quiero cancelar mi cita", ctx, "conv-book2"
+    ) == "CANCEL"
+    store_manage("conv-book2", None)
+
+
+def test_confirmation_shortcut_not_treated_as_booking_in_manage_detector():
+    """'sí'/'ok' (confirmación corta) NO son una reserva explícita para el
+    detector de gestión: siguen siendo candidatas al sticky de gestión."""
+    ctx = [{"role": "user", "content": "quiero cancelar mi cita"}]
+    assert _detect_manage_intent(
+        "sí", ctx, "conv-book3"
+    ) == "CANCEL"
+    store_manage("conv-book3", None)
+
+
 @pytest.mark.asyncio
 async def test_manage_shortcut_todas_pasadas_confirma_agendar_pasa_a_reserva():
     """El flujo completo: todas las citas pasadas → mensaje NO_FUTURE → 'sí' →

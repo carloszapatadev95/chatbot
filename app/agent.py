@@ -220,6 +220,11 @@ def _detect_manage_intent(
     pendiente que la espere (CANCEL_CONFIRM/RESCHEDULE_DATE) NO retoma la
     gestión por sticky: tras ver la lista de citas, "no" significa "no, ya no
     quiero verlas/gestionarlas", no una nueva petición de gestión.
+
+    EXCEPCIÓN 4: una petición explícita de RESERVA ("quiero agendar una cita",
+    "una cita quiero agendar que servicios tienes") NO es una continuación de
+    la gestión de citas: el sticky de LIST/CANCEL no debe re-listar las citas
+    cuando el cliente quiere agendar o preguntar por servicios.
     """
     intent = _manage_intent_from_text(message)
     pending_now = get_manage_pending(conversation_id) if conversation_id else None
@@ -235,6 +240,11 @@ def _detect_manage_intent(
     # Sin un flujo pendiente (una confirmación/negación esperada), un "no" es
     # un cambio de tema, no una continuación de la gestión de citas.
     if pending_now is None and _detect_negation(message):
+        return None
+
+    # Un pedido explícito de RESERVA no es gestión de citas existentes: no debe
+    # re-listar las citas por sticky aunque el contexto previo hablara de ellas.
+    if _has_explicit_booking_phrase(message):
         return None
 
     # Un saludo no retoma la gestión previa... PERO "ok"/"vale"/"sí" como
@@ -266,12 +276,31 @@ def _is_booking_request(text: str | None) -> bool:
     return any(p in t for p in _BOOKING_REQUEST_PHRASES)
 
 
+def _has_explicit_booking_phrase(text: str | None) -> bool:
+    """True si el mensaje pide RESERVAR o consultar servicios ("quiero agendar",
+    "una cita", "qué servicios tienen"...) pero SIN contar confirmaciones cortas
+    ("sí"/"ok") que responden a flujos pendientes (CANCEL_CONFIRM/etc.)."""
+    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
+    if not t:
+        return False
+    return any(p in t for p in _BOOKING_REQUEST_PHRASES) or any(
+        p in t for p in _SERVICE_QUERY_PHRASES
+    )
+
+
 _BOOKING_REQUEST_PHRASES = (
     "agendar una cita", "agenda una cita", "agendar cita", "agenda cita",
     "agendar un turno", "agenda un turno", "agendar", "agenda",
     "reservar", "reserva", "reservar una cita", "reserva una cita",
-    "una cita nueva", "cita nueva", "sacar cita", "sacar turno",
-    "pedir cita", "pedir turno", "quiero una cita", "agéndame", "agendame",
+    "una cita nueva", "cita nueva", "sacar cita", "sacar una cita", "sacar turno",
+    "pedir cita", "pedir una cita", "pedir turno", "quiero una cita", "agéndame", "agendame",
+)
+
+_SERVICE_QUERY_PHRASES = (
+    "qué servicios", "que servicios", "servicios tienen", "servicios ofrecen",
+    "que ofrecen", "qué ofrecen", "servicios tienes", "lista de servicios",
+    "catalogo de servicios", "catálogo de servicios", "que trabajan",
+    "a que se dedican", "a qué se dedican",
 )
 
 
