@@ -225,6 +225,12 @@ def _detect_manage_intent(
     "una cita quiero agendar que servicios tienes") NO es una continuación de
     la gestión de citas: el sticky de LIST/CANCEL no debe re-listar las citas
     cuando el cliente quiere agendar o preguntar por servicios.
+
+    EXCEPCIÓN 5: una respuesta con RUBRO ("taller", "dental", "estética",
+    "compraventa") responde al "dime el rubro" del flujo de RESERVA, NO a la
+    gestión de citas: aunque el contexto previo listara citas, no debe re-listar.
+    Se aplica solo sin un flujo de gestión pendiente (CANCEL_CONFIRM/
+    RESCHEDULE_DATE) que espere respuesta.
     """
     intent = _manage_intent_from_text(message)
     pending_now = get_manage_pending(conversation_id) if conversation_id else None
@@ -245,6 +251,12 @@ def _detect_manage_intent(
     # Un pedido explícito de RESERVA no es gestión de citas existentes: no debe
     # re-listar las citas por sticky aunque el contexto previo hablara de ellas.
     if _has_explicit_booking_phrase(message):
+        return None
+
+    # Una respuesta con rubro ("Taller", "Dental", ...) contesta al "dime el
+    # rubro" del flujo de reserva, no a la gestión de citas. Sin un flujo de
+    # gestión pendiente, no debe re-listar las citas por sticky.
+    if pending_now is None and _rubro_from_text(message) != "generico":
         return None
 
     # Un saludo no retoma la gestión previa... PERO "ok"/"vale"/"sí" como
@@ -1174,6 +1186,22 @@ async def process(
                 f"appointment_id={pending_manage.get('appointment_id')} y new_datetime_start "
                 "IGUAL al start_time del slot elegido."
             )
+
+    # Rubro en el mensaje actual: el cliente respondió al "dime el rubro" y quiere
+    # AGENDAR una cita NUEVA, no gestionar las que tiene. Aunque el historial
+    # reciente mencione citas (p.ej. "quiero ver mis citas" de un turno previo),
+    # el rubro cierra la gestión y abre el flujo de reserva: el LLM NO debe
+    # re-listar citas cuando el cliente acaba de indicar el rubro. Se omite si el
+    # mensaje actual además pide gestionar ("quiero ver mis citas del taller").
+    if not manage_intent and _rubro_from_text(message) != "generico":
+        system_prompt += (
+            "\n\nCONTEXTO DE RESERVA NUEVA: el cliente acaba de indicar el rubro "
+            "para AGENDAR una cita NUEVA. Ignora cualquier intención previa de "
+            "ver/reagendar/cancelar citas en el historial: la respuesta actual "
+            "cierra la gestión de citas y abre el flujo de RESERVA. Llama "
+            "get_services_and_staff y presenta los servicios de ese rubro al "
+            "cliente para empezar a agendar."
+        )
 
     # Atajo de selección "1/2/3": si el cliente responde con un número/ordinal
     # y tenemos slots cacheados para la conversación, disparamos

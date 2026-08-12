@@ -532,6 +532,48 @@ def test_confirmation_shortcut_not_treated_as_booking_in_manage_detector():
     store_manage("conv-book3", None)
 
 
+def test_rubro_answer_breaks_sticky_manage_intent():
+    """Una respuesta con RUBRO ("Taller", "dental", "estética", "compraventa")
+    contesta al 'dime el rubro' del flujo de reserva: no debe re-listar las
+    citas por sticky aunque el contexto previo listara citas."""
+    ctx = [{"role": "user", "content": "quiero ver mis citas"}]
+    assert _detect_manage_intent("Taller", ctx, "conv-rub1") is None
+    assert _detect_manage_intent("taller", ctx, "conv-rub1") is None
+    assert _detect_manage_intent("dental", ctx, "conv-rub1") is None
+    assert _detect_manage_intent("estética", ctx, "conv-rub1") is None
+    assert _detect_manage_intent("compraventa", ctx, "conv-rub1") is None
+    assert _detect_manage_intent("quiero una cita en el taller", ctx, "conv-rub1") is None
+    store_manage("conv-rub1", None)
+
+
+def test_rubro_with_pending_keeps_manage_flow():
+    """Un rubro como respuesta a un flujo de gestión PENDIENTE (CANCEL_CONFIRM)
+    NO rompe el sticky: el flujo de confirmación sigue su curso."""
+    store_manage("conv-rub2", {
+        "type": "CANCEL_CONFIRM",
+        "appointment_id": "appt-1",
+        "label": "Consulta General",
+        "tenant_id": "tenant-1",
+    })
+    assert _detect_manage_intent(
+        "taller", [{"role": "user", "content": "quiero cancelar mi cita"}], "conv-rub2"
+    ) == "CANCEL"
+    store_manage("conv-rub2", None)
+
+
+def test_explicit_manage_still_beats_rubro():
+    """Una gestión explícita ('quiero cancelar mi cita') gana sobre un rubro:
+    'cancelar mi cita en el taller' es gestión, no reserva."""
+    ctx = [{"role": "user", "content": "taller"}]
+    assert _detect_manage_intent(
+        "quiero cancelar mi cita", ctx, "conv-rub3"
+    ) == "CANCEL"
+    assert _detect_manage_intent(
+        "ver mis citas", ctx, "conv-rub3"
+    ) == "LIST"
+    store_manage("conv-rub3", None)
+
+
 @pytest.mark.asyncio
 async def test_manage_shortcut_todas_pasadas_confirma_agendar_pasa_a_reserva():
     """El flujo completo: todas las citas pasadas → mensaje NO_FUTURE → 'sí' →
