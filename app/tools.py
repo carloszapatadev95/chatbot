@@ -449,6 +449,9 @@ def _problem_code(body: dict, status: int, action: str) -> str:
     if "booking-conflict" in type_uri:
         return "booking_conflict"
     if "booking-rule-violation" in type_uri:
+        errors = body.get("errors") or {}
+        if errors.get("code") == "PAST_APPOINTMENT":
+            return "past_appointment"
         return "booking_conflict"
     if "customer-not-found" in type_uri:
         return "customer_not_found"

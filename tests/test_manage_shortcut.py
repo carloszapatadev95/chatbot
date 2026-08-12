@@ -9,6 +9,7 @@ from app.agent import (
     _detect_confirmation,
     _detect_manage_intent,
     _detect_negation,
+    _future_appointments,
     _is_greeting_or_smalltalk,
     _try_direct_manage,
     _try_direct_book,
@@ -47,7 +48,7 @@ async def test_manage_shortcut_selects_appointment_for_cancel():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
 
     result = await _try_direct_manage(
-        message="2",
+        message="1",
         tenant_id="tenant-1",
         customer_phone="+525512345678",
         customer_id="cust-1",
@@ -58,11 +59,11 @@ async def test_manage_shortcut_selects_appointment_for_cancel():
 
     assert result is not None
     assert "¿Confirmas que deseas cancelar" in result["reply"]
-    assert "Revisión General" in result["reply"]
+    assert "Consulta General" in result["reply"]
     pending = get_manage_pending("conv-m1")
     assert pending is not None
     assert pending["type"] == "CANCEL_CONFIRM"
-    assert pending["appointment_id"] == "appt-2"
+    assert pending["appointment_id"] == "appt-1"
     mock_client.post.assert_not_called()
     store_manage("conv-m1", None)
 
@@ -334,3 +335,90 @@ def test_confirmations_survive_greeting_filter():
 ])
 def test_is_greeting_or_smalltalk(msg, expected):
     assert _is_greeting_or_smalltalk(msg) is expected
+
+
+def test_future_appointments_filtra_citas_pasadas():
+    future = [
+        {"id": "a-f", "start_time": "2099-01-01T10:00:00+00:00"},
+        {"id": "a-f2", "start_time": "2099-06-01T15:00:00+00:00"},
+    ]
+    past = [
+        {"id": "a-p1", "start_time": "2020-01-01T10:00:00+00:00"},
+        {"id": "a-p2", "start_time": "2026-08-03T12:00:00+00:00"},
+    ]
+    assert [a["id"] for a in _future_appointments(future)] == ["a-f", "a-f2"]
+    assert [a["id"] for a in _future_appointments(past)] == []
+    assert [a["id"] for a in _future_appointments(future + past)] == ["a-f", "a-f2"]
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_solo_ofrece_citas_futuras_para_cancelar():
+    mixed = [
+        {"id": "appt-f1", "service": "Consulta General", "staff_name": "Dr. Pérez",
+         "start_time": "2026-08-12T10:00:00+00:00"},
+        {"id": "appt-f2", "service": "Limpieza", "staff_name": "Dra. López",
+         "start_time": "2026-08-20T09:00:00+00:00"},
+        {"id": "appt-p1", "service": "Revisión General", "staff_name": "Mec. Torres",
+         "start_time": "2026-08-03T12:00:00+00:00"},
+    ]
+    store_appointments("conv-m7", "tenant-1", mixed)
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    result = await _try_direct_manage(
+        message="quiero cancelar mi cita",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=[],
+        conversation_id="conv-m7",
+        http_client=mock_client,
+    )
+
+    assert result is not None
+    assert "1. Consulta General" in result["reply"]
+    assert "2. Limpieza" in result["reply"]
+    assert "Revisión General" not in result["reply"]
+    assert "3." not in result["reply"]
+    store_manage("conv-m7", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_no_ofrece_pasada_seleccionada_para_reagendar():
+    store_appointments("conv-m8", "tenant-1", APPT_LIST)
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    result = await _try_direct_manage(
+        message="2",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=[{"role": "user", "content": "quiero reagendar mi cita"}],
+        conversation_id="conv-m8",
+        http_client=mock_client,
+    )
+
+    assert result is None
+    assert get_manage_pending("conv-m8") is None
+    store_manage("conv-m8", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_todas_pasadas_responde_sin_futuras():
+    only_past = [{"id": "appt-9", "service": "Consulta", "staff_name": "Dr. Pérez",
+                  "start_time": "2026-08-03T12:00:00+00:00"}]
+    store_appointments("conv-m9", "tenant-1", only_past)
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    result = await _try_direct_manage(
+        message="quiero cancelar mi cita",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=[],
+        conversation_id="conv-m9",
+        http_client=mock_client,
+    )
+
+    assert result is not None
+    assert "No tienes citas futuras" in result["reply"]
+    store_manage("conv-m9", None)

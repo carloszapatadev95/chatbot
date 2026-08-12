@@ -666,6 +666,19 @@ def _format_appointment_list(appointments: list[dict]) -> str:
     return "Estas son tus citas registradas:\n\n" + "\n".join(lines)
 
 
+def _future_appointments(appointments: list[dict]) -> list[dict]:
+    """Solo las citas que aún no han ocurrido (start_time en el futuro). Una
+    cita pasada no se puede reagendar (Laravel rechaza con PAST_APPOINTMENT)
+    ni tiene sentido ofrecerla para gestionar."""
+    now = datetime.now(timezone.utc)
+    result = []
+    for a in appointments:
+        start = _parse_dt_utc(a.get("start_time"))
+        if start is not None and start > now:
+            result.append(a)
+    return result
+
+
 async def _try_direct_manage(
     message: str,
     tenant_id: str,
@@ -726,10 +739,26 @@ async def _try_direct_manage(
     if not pending:
         idx = _detect_slot_selection(message)
 
+        # Para REAGENDAR/CANCELAR solo cuentan las citas FUTURAS: una cita ya
+        # ocurrida no se puede mover (Laravel rechaza con PAST_APPOINTMENT) ni
+        # tiene sentido ofrecerla. Para LIST se muestran todas (historial).
+        manageable = (
+            appointments
+            if intent == "LIST"
+            else _future_appointments(appointments)
+        )
+        if intent != "LIST" and not manageable:
+            verbo_pasado = "reagendar" if intent == "RESCHEDULE" else "cancelar"
+            return _manage_reply(
+                f"No tienes citas futuras para {verbo_pasado}. "
+                "¿Quieres que te ayude a agendar una cita nueva?",
+                conversation_id,
+            )
+
         # El mensaje actual ES la petición de gestión (no trae un número):
         # si aún no hay una cita elegida, presentamos la lista y preguntamos.
         if idx is None or intent == "LIST":
-            if not appointments:
+            if not manageable:
                 return _manage_reply(
                     "No tienes citas registradas por el momento. "
                     "¿Quieres que te ayude a agendar una cita nueva?",
@@ -737,13 +766,13 @@ async def _try_direct_manage(
                 )
             if intent == "LIST":
                 return _manage_reply(
-                    _format_appointment_list(appointments),
+                    _format_appointment_list(manageable),
                     conversation_id,
                 )
-            if len(appointments) == 1:
+            if len(manageable) == 1:
                 # Un solo match: no hace falta elegir número, preguntamos por
                 # la siguiente información directamente.
-                appt = appointments[0]
+                appt = manageable[0]
                 if intent == "CANCEL":
                     store_manage(conversation_id, {
                         "type": "CANCEL_CONFIRM",
@@ -773,14 +802,14 @@ async def _try_direct_manage(
             # Varias citas → mostrar lista numerada y pedir el número.
             verbo = "cancelar" if intent == "CANCEL" else "reagendar"
             return _manage_reply(
-                f"{_format_appointment_list(appointments)}\n\n"
+                f"{_format_appointment_list(manageable)}\n\n"
                 f"¿Cuál de estas citas deseas {verbo}? Indícame el número.",
                 conversation_id,
             )
 
-        if idx < 1 or idx > len(appointments):
+        if idx < 1 or idx > len(manageable):
             return None
-        appt = appointments[idx - 1]
+        appt = manageable[idx - 1]
         appt_id = appt.get("id")
         if not appt_id:
             return None
@@ -1022,7 +1051,11 @@ async def process(
             "empezar llamando get_customer_appointments para listar las citas del "
             "cliente. Presenta las citas numeradas con servicio, fecha, hora y estado. "
             "Si la lista está vacía, dilo amablemente y pregunta si quiere agendar "
-            "una cita nueva. Luego, según lo que pida el cliente:\n"
+            "una cita nueva. IMPORTANTE: las citas cuya fecha ya pasó NO se pueden "
+            "reagendar ni cancelar (el sistema las rechaza). Solo ofrece reagendar/"
+            "cancelar citas FUTURAS; si el cliente pide gestionar una cita pasada, "
+            "explícale que ya ocurrió y ofrécele agendar una cita nueva. "
+            "Luego, según lo que pida el cliente:\n"
             "- CANCEL: pide confirmación EXPLÍCITA del cliente antes de cancelar "
             "(ej: '¿Confirmas que deseas cancelar la cita de Depilación del viernes?'), "
             "y solo tras su confirmación llama reschedule_or_cancel_appointment con "

@@ -332,6 +332,33 @@ async def test_execute_tool_cancel_window_422():
 
 
 @pytest.mark.asyncio
+async def test_execute_tool_reschedule_past_appointment_422():
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    err_resp = MagicMock()
+    err_resp.status_code = 422
+    err_resp.json.return_value = {
+        "type": "https://chatbot-whashat.com/problem/booking-rule-violation",
+        "detail": "No se puede reagendar una cita que ya pasó.",
+        "errors": {"code": "PAST_APPOINTMENT"},
+    }
+    mock_client.patch = AsyncMock(return_value=err_resp)
+
+    result = await execute_tool(
+        "reschedule_or_cancel_appointment",
+        {"action": "RESCHEDULE", "appointment_id": "appt-123", "new_datetime_start": "2026-08-20T15:00:00+00:00"},
+        "test-tenant",
+        mock_client,
+    )
+
+    assert result["error"] is None
+    rr = result["result"]
+    assert rr["done"] is False
+    assert rr["error"]["code"] == "past_appointment"
+    assert "ya pasó" in rr["error"]["detail"]
+
+
+@pytest.mark.asyncio
 async def test_execute_unknown_tool():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
     result = await execute_tool("unknown_tool", {}, "test", mock_client)
