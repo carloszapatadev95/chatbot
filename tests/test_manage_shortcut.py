@@ -7,7 +7,9 @@ import pytest
 
 from app.agent import (
     _detect_confirmation,
+    _detect_manage_intent,
     _detect_negation,
+    _is_greeting_or_smalltalk,
     _try_direct_manage,
     _try_direct_book,
 )
@@ -287,3 +289,48 @@ async def test_direct_book_skipped_when_manage_intent_active():
     )
     assert result is None
     mock_client.post.assert_not_called()
+
+
+def test_greeting_breaks_sticky_manage_intent():
+    """'hola' tras una gestión previa NO debe re-listar las citas."""
+    assert _detect_manage_intent(
+        "hola", [{"role": "user", "content": "quiero cancelar mi cita"}]
+    ) is None
+    assert _detect_manage_intent(
+        "buenas, que tal", [{"role": "user", "content": "quiero reagendar"}]
+    ) is None
+    assert _detect_manage_intent(
+        "gracias", [{"role": "user", "content": "quiero ver mis citas"}]
+    ) is None
+
+
+def test_greeting_with_manage_phrase_still_detected():
+    """'hola quiero cancelar' es gestión (frase explícita), no un saludo."""
+    assert _detect_manage_intent(
+        "hola quiero cancelar mi cita", []
+    ) == "CANCEL"
+    assert _detect_manage_intent(
+        "hola, puedo reagendar mi cita?", []
+    ) == "RESCHEDULE"
+
+
+def test_confirmations_survive_greeting_filter():
+    """'ok'/'sí' como respuesta a confirmación no se tratan como saludo."""
+    assert _detect_manage_intent(
+        "ok", [{"role": "user", "content": "quiero cancelar mi cita"}]
+    ) == "CANCEL"
+    assert _detect_manage_intent(
+        "sí", [{"role": "user", "content": "quiero cancelar mi cita"}]
+    ) == "CANCEL"
+    assert _detect_manage_intent(
+        "1", [{"role": "user", "content": "quiero reagendar"}]
+    ) == "RESCHEDULE"
+
+
+@pytest.mark.parametrize("msg,expected", [
+    ("hola", True), ("hola!", True), ("buenas tardes", True), ("que tal", True),
+    ("gracias", True), ("ok", True), ("", False), ("quiero cancelar mi cita", False),
+    ("2", False), ("sí", False),
+])
+def test_is_greeting_or_smalltalk(msg, expected):
+    assert _is_greeting_or_smalltalk(msg) is expected

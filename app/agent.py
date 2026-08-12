@@ -201,10 +201,24 @@ def _detect_manage_intent(message: str, context: list[dict] | None = None) -> st
     Devuelve 'LIST' | 'RESCHEDULE' | 'CANCEL' | None (sin intención clara).
     Es sticky como _detect_rubro: si el mensaje actual es ambiguo pero el
     contexto reciente hablaba de gestionar citas, lo respeta.
+
+    EXCEPCIÓN: un saludo/small-talk ("hola", "buenas", "ok gracias") NO se
+    contamina con la intención sticky. Si el cliente saluda tras una gestión
+    previa, no debe re-listar sus citas: eso es un cambio de tema, no una
+    continuación de la gestión.
     """
     intent = _manage_intent_from_text(message)
     if intent:
         return intent
+
+    # Un saludo no retoma la gestión previa... PERO "ok"/"vale"/"sí" como
+    # respuesta al flujo de confirmación/slot NO deben perderse.
+    if _is_greeting_or_smalltalk(message) and not (
+        _detect_confirmation(message)
+        or _detect_negation(message)
+        or _detect_slot_selection(message)
+    ):
+        return None
 
     for item in reversed(context or []):
         if item.get("role") in ("user", "customer"):
@@ -212,6 +226,35 @@ def _detect_manage_intent(message: str, context: list[dict] | None = None) -> st
             if r:
                 return r
     return None
+
+
+def _is_greeting_or_smalltalk(text: str) -> bool:
+    """True si el mensaje es solo un saludo o cortesía genérica (no gestión)."""
+    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
+    if not t:
+        return False
+    tokens = set(t.split())
+    if tokens <= _GREETING_SMALLTALK_TOKENS:
+        return True
+    if t in _GREETING_SMALLTALK_PHRASES:
+        return True
+    return False
+
+
+_GREETING_SMALLTALK_TOKENS = {
+    "hola", "holi", "hola", "buenas", "buenos", "días", "dias", "tardes",
+    "noches", "hey", "ey", "holaa", "holaaa", "qué", "que", "tal", "como",
+    "cómo", "estas", "estás", "esta", "está", "todo", "bien", "ok", "okey",
+    "oye", "oi", "saludos", "gracias", "muchas", "jaja", "jeje", "xd",
+}
+_GREETING_SMALLTALK_PHRASES = (
+    "hola", "holi", "buenas", "buenos días", "buenos dias", "buenas tardes",
+    "buenas noches", "qué tal", "que tal", "hola qué tal", "hola que tal",
+    "como estás", "como estas", "cómo estás", "cómo estas", "todo bien",
+    "hola buenas", "hey", "hola como estas", "hola cómo estás", "saludos",
+    "hola hola", "buen día", "buen dia", "gracias", "muchas gracias",
+    "ok", "okey", "vale", "ok gracias",
+)
 
 
 def _manage_intent_from_text(text: str) -> str | None:
