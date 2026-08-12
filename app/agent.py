@@ -215,6 +215,11 @@ def _detect_manage_intent(
     ¿Quieres que te ayude a agendar una cita nueva?" (pending NO_FUTURE), la
     respuesta del cliente NO retoma la gestión por sticky: si confirma o pide
     agendar una cita nueva, se cierra la gestión y pasa al flujo de reserva.
+
+    EXCEPCIÓN 3: una negación ("no", "no quiero", "mejor no") SIN un flujo
+    pendiente que la espere (CANCEL_CONFIRM/RESCHEDULE_DATE) NO retoma la
+    gestión por sticky: tras ver la lista de citas, "no" significa "no, ya no
+    quiero verlas/gestionarlas", no una nueva petición de gestión.
     """
     intent = _manage_intent_from_text(message)
     pending_now = get_manage_pending(conversation_id) if conversation_id else None
@@ -225,6 +230,11 @@ def _detect_manage_intent(
         return intent
 
     if pending_now and pending_now.get("type") == "NO_FUTURE":
+        return None
+
+    # Sin un flujo pendiente (una confirmación/negación esperada), un "no" es
+    # un cambio de tema, no una continuación de la gestión de citas.
+    if pending_now is None and _detect_negation(message):
         return None
 
     # Un saludo no retoma la gestión previa... PERO "ok"/"vale"/"sí" como

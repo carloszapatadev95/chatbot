@@ -459,6 +459,36 @@ def test_no_future_explicit_manage_restarts_flow():
     store_manage("conv-nf2", None)
 
 
+def test_negation_without_pending_breaks_sticky_manage_intent():
+    """'no' tras ver la lista de citas (LIST o multi-cita, sin pending) NO
+    retoma la gestión por sticky: significa 'no, ya no quiero verlas'."""
+    assert _detect_manage_intent(
+        "no", [{"role": "user", "content": "quiero ver mis citas"}], "conv-neg1"
+    ) is None
+    assert _detect_manage_intent(
+        "no quiero", [{"role": "user", "content": "quiero cancelar mi cita"}], "conv-neg1"
+    ) is None
+    assert _detect_manage_intent(
+        "mejor no", [{"role": "user", "content": "quiero reagendar"}], "conv-neg1"
+    ) is None
+    store_manage("conv-neg1", None)
+
+
+def test_negation_with_pending_keeps_manage_flow():
+    """'no' como respuesta a una confirmación pendiente (CANCEL_CONFIRM) SÍ es
+    parte del flujo de gestión: no se rompe el sticky."""
+    store_manage("conv-neg2", {
+        "type": "CANCEL_CONFIRM",
+        "appointment_id": "appt-1",
+        "label": "Consulta General",
+        "tenant_id": "tenant-1",
+    })
+    assert _detect_manage_intent(
+        "no", [{"role": "user", "content": "quiero cancelar mi cita"}], "conv-neg2"
+    ) == "CANCEL"
+    store_manage("conv-neg2", None)
+
+
 @pytest.mark.asyncio
 async def test_manage_shortcut_todas_pasadas_confirma_agendar_pasa_a_reserva():
     """El flujo completo: todas las citas pasadas → mensaje NO_FUTURE → 'sí' →
