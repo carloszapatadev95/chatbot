@@ -194,7 +194,11 @@ def _detect_reminder_intent(message: str) -> str | None:
     return None
 
 
-def _detect_manage_intent(message: str, context: list[dict] | None = None) -> str | None:
+def _detect_manage_intent(
+    message: str,
+    context: list[dict] | None = None,
+    conversation_id: str | None = None,
+) -> str | None:
     """Detecta en chat libre (no recordatorio) si el cliente quiere gestionar
     sus citas existentes: verlas, reagendarlas o cancelarlas.
 
@@ -202,14 +206,26 @@ def _detect_manage_intent(message: str, context: list[dict] | None = None) -> st
     Es sticky como _detect_rubro: si el mensaje actual es ambiguo pero el
     contexto reciente hablaba de gestionar citas, lo respeta.
 
-    EXCEPCIÓN: un saludo/small-talk ("hola", "buenas", "ok gracias") NO se
+    EXCEPCIÓN 1: un saludo/small-talk ("hola", "buenas", "ok gracias") NO se
     contamina con la intención sticky. Si el cliente saluda tras una gestión
     previa, no debe re-listar sus citas: eso es un cambio de tema, no una
     continuación de la gestión.
+
+    EXCEPCIÓN 2: tras "No tienes citas futuras para cancelar/reagendar.
+    ¿Quieres que te ayude a agendar una cita nueva?" (pending NO_FUTURE), la
+    respuesta del cliente NO retoma la gestión por sticky: si confirma o pide
+    agendar una cita nueva, se cierra la gestión y pasa al flujo de reserva.
     """
     intent = _manage_intent_from_text(message)
+    pending_now = get_manage_pending(conversation_id) if conversation_id else None
     if intent:
+        # Una gestión explícita nueva limpia el marcador NO_FUTURE previo.
+        if pending_now and pending_now.get("type") == "NO_FUTURE":
+            store_manage(conversation_id, None)
         return intent
+
+    if pending_now and pending_now.get("type") == "NO_FUTURE":
+        return None
 
     # Un saludo no retoma la gestión previa... PERO "ok"/"vale"/"sí" como
     # respuesta al flujo de confirmación/slot NO deben perderse.
@@ -226,6 +242,27 @@ def _detect_manage_intent(message: str, context: list[dict] | None = None) -> st
             if r:
                 return r
     return None
+
+
+def _is_booking_request(text: str | None) -> bool:
+    """True si el mensaje pide AGENDAR una cita NUEVA (transición tras 'no
+    hay citas futuras que gestionar'). Incluye confirmaciones cortas ("sí")
+    y frases explícitas de reserva ("sí agenda una cita", "quiero agendar"...)."""
+    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
+    if not t:
+        return False
+    if _detect_confirmation(text):
+        return True
+    return any(p in t for p in _BOOKING_REQUEST_PHRASES)
+
+
+_BOOKING_REQUEST_PHRASES = (
+    "agendar una cita", "agenda una cita", "agendar cita", "agenda cita",
+    "agendar un turno", "agenda un turno", "agendar", "agenda",
+    "reservar", "reserva", "reservar una cita", "reserva una cita",
+    "una cita nueva", "cita nueva", "sacar cita", "sacar turno",
+    "pedir cita", "pedir turno", "quiero una cita", "agéndame", "agendame",
+)
 
 
 def _is_greeting_or_smalltalk(text: str) -> bool:
@@ -532,7 +569,7 @@ async def _try_direct_book(
     # No disparar el atajo de reserva cuando hay intención de gestión de citas
     # activa (CANCEL/RESCHEDULE/LIST): ahí el "1/2/3" es selección de cita o de
     # slot de REAGENDAMIENTO, no una reserva nueva.
-    if _detect_manage_intent(message, context):
+    if _detect_manage_intent(message, context, conversation_id):
         return None
     idx = _detect_slot_selection(message)
     if idx is None:
@@ -702,8 +739,16 @@ async def _try_direct_manage(
     devuelto (una cita ya creada en ese horario nunca aparece en la grilla y
     Laravel devuelve 409 booking-conflict si el slot se ocupa en el interín).
     """
-    intent = _detect_manage_intent(message, context)
+    intent = _detect_manage_intent(message, context, conversation_id)
     if intent not in ("CANCEL", "RESCHEDULE", "LIST"):
+        # Tras "No tienes citas futuras para cancelar/reagendar. ¿Quieres que te
+        # ayude a agendar una cita nueva?" el pending es NO_FUTURE. Si el cliente
+        # confirma o pide agendar una cita nueva, cerramos la gestión y dejamos
+        # que el flujo de reserva (direct_book o LLM) continúe.
+        pending_now = get_manage_pending(conversation_id)
+        if pending_now and pending_now.get("type") == "NO_FUTURE":
+            if _detect_confirmation(message) or _is_booking_request(message):
+                store_manage(conversation_id, None)
         return None
 
     pending = get_manage_pending(conversation_id)
@@ -749,6 +794,7 @@ async def _try_direct_manage(
         )
         if intent != "LIST" and not manageable:
             verbo_pasado = "reagendar" if intent == "RESCHEDULE" else "cancelar"
+            store_manage(conversation_id, {"type": "NO_FUTURE"})
             return _manage_reply(
                 f"No tienes citas futuras para {verbo_pasado}. "
                 "¿Quieres que te ayude a agendar una cita nueva?",
@@ -759,6 +805,7 @@ async def _try_direct_manage(
         # si aún no hay una cita elegida, presentamos la lista y preguntamos.
         if idx is None or intent == "LIST":
             if not manageable:
+                store_manage(conversation_id, {"type": "NO_FUTURE"})
                 return _manage_reply(
                     "No tienes citas registradas por el momento. "
                     "¿Quieres que te ayude a agendar una cita nueva?",
@@ -1008,7 +1055,7 @@ async def process(
     # y necesita get_customer_appointments + reschedule_or_cancel_appointment).
     manage_intent = None
     if not reminder_pending:
-        manage_intent = _detect_manage_intent(message, context)
+        manage_intent = _detect_manage_intent(message, context, conversation_id)
         if manage_intent:
             tools = TOOLS_SCHEMA
             logger.info("Manage intent detectado: %s (tools completas n=%d)", manage_intent, len(tools))
@@ -1417,6 +1464,9 @@ async def process(
                     created = result.get("result") or {}
                     if not result.get("error") and isinstance(created, dict) and created.get("id"):
                         appointment_created = True
+                        # La reserva nueva invalida el marcador NO_FUTURE previo
+                        # ("no tienes citas futuras para gestionar").
+                        store_manage(conversation_id, None)
 
                 # CASO-04 / CRUD: trackear si la tool de reprogramar/cancelar se
                 # ejecutó con éxito (done:true), para no reportar reminder_action

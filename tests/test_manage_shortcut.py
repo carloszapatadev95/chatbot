@@ -10,6 +10,7 @@ from app.agent import (
     _detect_manage_intent,
     _detect_negation,
     _future_appointments,
+    _is_booking_request,
     _is_greeting_or_smalltalk,
     _try_direct_manage,
     _try_direct_book,
@@ -422,3 +423,74 @@ async def test_manage_shortcut_todas_pasadas_responde_sin_futuras():
     assert result is not None
     assert "No tienes citas futuras" in result["reply"]
     store_manage("conv-m9", None)
+
+
+@pytest.mark.parametrize("msg,expected", [
+    ("sí", True), ("si", True), ("sí, agenda una cita", True), ("si agenda una cita", True),
+    ("dale, agenda", True), ("quiero agendar una cita", True), ("agenda", True),
+    ("reserva", True), ("no", False), ("hola", False), ("2", False),
+    ("", False), ("quiero cancelar", False),
+])
+def test_is_booking_request(msg, expected):
+    assert _is_booking_request(msg) is expected
+
+
+def test_no_future_breaks_sticky_manage_intent():
+    """Tras 'no tienes citas futuras' (pending NO_FUTURE), 'sí' NO retoma la
+    gestión por sticky: es la confirmación de agendar una cita nueva."""
+    store_manage("conv-nf1", {"type": "NO_FUTURE"})
+    assert _detect_manage_intent(
+        "sí", [{"role": "user", "content": "quiero cancelar mi cita"}], "conv-nf1"
+    ) is None
+    assert _detect_manage_intent(
+        "si agenda una cita", [{"role": "user", "content": "quiero cancelar mi cita"}], "conv-nf1"
+    ) is None
+    store_manage("conv-nf1", None)
+
+
+def test_no_future_explicit_manage_restarts_flow():
+    """Tras NO_FUTURE, una gestión explícita nueva ('quiero cancelar') limpia el
+    marcador y retoma la gestión normalmente."""
+    store_manage("conv-nf2", {"type": "NO_FUTURE"})
+    assert _detect_manage_intent(
+        "quiero cancelar mi cita", [], "conv-nf2"
+    ) == "CANCEL"
+    assert get_manage_pending("conv-nf2") is None
+    store_manage("conv-nf2", None)
+
+
+@pytest.mark.asyncio
+async def test_manage_shortcut_todas_pasadas_confirma_agendar_pasa_a_reserva():
+    """El flujo completo: todas las citas pasadas → mensaje NO_FUTURE → 'sí' →
+    el atajo de gestión devuelve None (el flujo de reserva lo toma)."""
+    only_past = [{"id": "appt-10", "service": "Consulta", "staff_name": "Dr. Pérez",
+                  "start_time": "2026-08-03T12:00:00+00:00"}]
+    store_appointments("conv-nf3", "tenant-1", only_past)
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+
+    first = await _try_direct_manage(
+        message="quiero cancelar mi cita",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=[],
+        conversation_id="conv-nf3",
+        http_client=mock_client,
+    )
+    assert first is not None
+    assert "No tienes citas futuras" in first["reply"]
+    assert get_manage_pending("conv-nf3") is not None
+    assert get_manage_pending("conv-nf3")["type"] == "NO_FUTURE"
+
+    second = await _try_direct_manage(
+        message="sí",
+        tenant_id="tenant-1",
+        customer_phone="+525512345678",
+        customer_id="cust-1",
+        context=[{"role": "assistant", "content": first["reply"]}],
+        conversation_id="conv-nf3",
+        http_client=mock_client,
+    )
+    assert second is None
+    assert get_manage_pending("conv-nf3") is None
+    store_manage("conv-nf3", None)
