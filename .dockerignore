@@ -1,0 +1,29 @@
+# Dependencias / entornos
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Caches y artefactos de test
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# Datos sensibles y locales
+.env
+!.env.example
+
+# Git y CI
+.git/
+.gitignore
+.github/
+
+# Tooling / editores
+.idea/
+.vscode/
+*.swp
+.DS_Store
