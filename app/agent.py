@@ -31,6 +31,7 @@ from .tools import (
     store_services_cache,
     _as_int,
     _as_float,
+    _normalize_phone_digits,
     _datetime_start_matches_stored_slots,
     clear_pending_product,
     get_pending_product,
@@ -447,6 +448,92 @@ def _order_expiry_label(expires_at: str | None, tenant_tz: str) -> str:
         return str(expires_at)
 
 
+async def _orders_by_phone_reply(
+    tenant_id: str,
+    customer_phone: str | None,
+    conversation_id: str | None,
+    tenant_tz: str,
+    http_client: httpx.AsyncClient,
+) -> dict:
+    """Lista el historial de pedidos del cliente por su teléfono (sin ORD).
+
+    Usada cuando el cliente pregunta 'qué pedidos tengo'/'mis compras'/'dónde
+    está mi pedido' sin dar el código. Fail-closed: si no hay teléfono válido
+    NO se listan pedidos ajenos (misma política de order_forbidden)."""
+
+    def _resp(reply: str) -> dict:
+        return {
+            "reply": reply,
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    if not _normalize_phone_digits(customer_phone):
+        return _resp(
+            "No pude identificar tus pedidos desde este chat. Escríbenos por "
+            "WhatsApp desde el mismo número con el que hiciste la compra."
+        )
+
+    tool_result = await execute_tool(
+        "get_customer_orders",
+        {},
+        tenant_id,
+        http_client,
+        customer_phone,
+        None,
+        conversation_id,
+        tenant_tz=tenant_tz,
+    )
+    result = tool_result.get("result") or {}
+    error = tool_result.get("error") or result.get("error")
+
+    if error or not (isinstance(result, dict) and result.get("done")):
+        code = error.get("code") if isinstance(error, dict) else None
+        if code == "order_forbidden":
+            return _resp(
+                "No pude verificar a quién pertenece el número desde el que escribes. "
+                "Usa el mismo número de WhatsApp con el que hiciste la compra."
+            )
+        logger.warning("get_customer_orders failed: %s", error)
+        return _resp("No pude consultar tus pedidos. Intenta de nuevo en unos segundos.")
+
+    orders = result.get("orders") or []
+    if not orders:
+        return _resp("Aún no tienes pedidos en esta tienda. ¿Te ayudo a armar uno?")
+
+    if len(orders) == 1:
+        o = orders[0]
+        line = (
+            f"📦 {o.get('order_number')} — {_status_badge(o.get('status') or 'PENDING')}\n"
+            f"{_order_items_lines(o)}\n"
+            f"Total: ${_as_float(o.get('total'), 0.0):.2f} — Pago: {o.get('payment_method')}. "
+            f"{'Retiro en el local' if o.get('fulfillment_type') == 'PICKUP' else 'Envío a domicilio'}."
+        )
+        return _resp(f"Tienes 1 pedido:\n\n{line}\n\n¿Deseas consultarlo, modificarlo o cancelarlo?")
+
+    lines = []
+    for i, o in enumerate(orders[:10], 1):
+        items_txt = ", ".join(
+            f"{it.get('quantity')}× {it.get('product_name')}"
+            for it in (o.get("items") or [])[:3]
+        )
+        lines.append(
+            f"{i}. {o.get('order_number')} — {_status_badge(o.get('status') or 'PENDING')} — "
+            f"${_as_float(o.get('total'), 0.0):.2f} ({items_txt})"
+        )
+    return _resp(
+        f"Tus pedidos ({result.get('total', len(orders))}):\n\n"
+        + "\n".join(lines)
+        + "\n\nEnvíame el código (ORD-XXXX) de uno para verlo, modificarlo o cancelarlo."
+    )
+
+
 def _status_badge(status: str) -> str:
     return {
         "PENDING": "⏳ Pendiente de pago",
@@ -516,26 +603,15 @@ async def _try_direct_order_manage(
                 bool(_ORDER_MODIFY_RE.search(text)), has_anaphora, text[:80],
             )
         elif _ORDER_HISTORY_QUERY_RE.search(text):
-            # Consulta de historial SIN código y SIN cache → pedir el código.
+            # Consulta de historial SIN código → listar los pedidos del cliente
+            # por su propio número de WhatsApp (fail-closed: requiere phone).
             logger.info(
-                "Order history query without code (conv=%s) msg=%r",
-                conversation_id, text[:80],
+                "Order history query without code, listing by phone (conv=%s) msg=%r phone=%s",
+                conversation_id, text[:80], bool(_normalize_phone_digits(customer_phone)),
             )
-            return {
-                "reply": (
-                    "Para consultar tu pedido necesito el código de confirmación que te "
-                    "enviamos al finalizar la compra (formato ORD-XXXX, por ejemplo "
-                    "ORD-0001). ¿Lo tienes a mano?"
-                ),
-                "tool_calls": [],
-                "assistant_embedding": None,
-                "conversation_id": conversation_id,
-                "urgency_level": "NORMAL",
-                "empty_response": False,
-                "order_completed": False,
-                "booking_success": False,
-                "reminder_action": None,
-            }
+            return await _orders_by_phone_reply(
+                tenant_id, customer_phone, conversation_id, tenant_tz, http_client
+            )
         else:
             return None
 

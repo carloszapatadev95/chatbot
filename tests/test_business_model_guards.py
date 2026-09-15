@@ -38,6 +38,7 @@ ALL_NAMES = {
     "get_order",
     "modify_order",
     "cancel_order",
+    "get_customer_orders",
 }
 
 
@@ -60,7 +61,7 @@ def test_schemas_for_business_model_services_only_citas():
 
 def test_schemas_for_business_model_retail_only_ecommerce():
     names = _decl_names(schemas_for_business_model("retail"))
-    assert names == {"search_catalog", "add_to_cart", "checkout_order", "get_order", "modify_order", "cancel_order"}
+    assert names == {"search_catalog", "add_to_cart", "checkout_order", "get_order", "modify_order", "cancel_order", "get_customer_orders"}
     assert "create_appointment" not in names
 
 
@@ -308,7 +309,7 @@ async def test_retail_schema_only_passed_when_retail_model():
 
     tools = provider.calls[0]["tools"]
     names = _decl_names(tools)
-    assert names == {"search_catalog", "add_to_cart", "checkout_order", "get_order", "modify_order", "cancel_order"}
+    assert names == {"search_catalog", "add_to_cart", "checkout_order", "get_order", "modify_order", "cancel_order", "get_customer_orders"}
     assert "create_appointment" not in names
     system = provider.calls[0]["system_prompt"]
     assert "VENDEDOR" in system

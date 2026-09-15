@@ -98,21 +98,80 @@ async def test_order_manage_paid_rejects_cancel():
     ],
 )
 @pytest.mark.asyncio
-async def test_order_history_query_without_code_asks_for_ord(message):
-    """Frases de consulta de pedido SIN código ORD → pide el código amablemente,
-    NUNCA dice 'no tengo herramientas'."""
+async def test_order_history_query_without_code_lists_by_phone(message):
+    """Frases de consulta de pedido SIN código ORD → lista los pedidos del
+    cliente por su teléfono (sin obligar a escribir el ORD)."""
     mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json={
+            "orders": [
+                {
+                    "order_number": "ORD-0001",
+                    "status": "PENDING",
+                    "total": 60.0,
+                    "currency": "USD",
+                    "payment_method": "EFECTIVO",
+                    "fulfillment_type": "PICKUP",
+                    "items_count": 1,
+                    "items": [{"product_name": "Ventilador", "quantity": 1, "unit_price": 60.0}],
+                }
+            ],
+            "total": 1,
+        },
+    )
     res = await _try_direct_order_manage(
         message, "t-1", "123", "conv-1", "retail", "UTC", mock_client
     )
     assert res is not None
-    assert "ORD-XXXX" in res["reply"] or "ORD-" in res["reply"]
-    # PROHIBIDO decir que no tiene herramientas
-    assert "no dispones" not in res["reply"].lower()
-    assert "no tengo herramientas" not in res["reply"].lower()
-    assert "sin herramientas" not in res["reply"].lower()
-    assert "no cuento con" not in res["reply"].lower()
-    assert "no dispongo" not in res["reply"].lower()
+    assert "ORD-0001" in res["reply"]
+    assert "Ventilador" in res["reply"]
+    # Ya no pide el código: se resuelve por el teléfono del remitente.
+    assert "necesito el código" not in res["reply"]
+    mock_client.get.assert_awaited()
+
+@pytest.mark.asyncio
+async def test_order_history_query_lists_orders_sorted_by_tails():
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json={
+            "orders": [
+                {"order_number": "ORD-0002", "status": "PENDING", "total": 80.0, "currency": "USD", "payment_method": "ZELLE", "fulfillment_type": "PICKUP", "items_count": 2, "items": [{"product_name": "Aceite", "quantity": 2, "unit_price": 40.0}]},
+                {"order_number": "ORD-0001", "status": "PAID", "total": 17.0, "currency": "USD", "payment_method": "EFECTIVO", "fulfillment_type": "DELIVERY", "items_count": 1, "items": [{"product_name": "Plancha", "quantity": 1, "unit_price": 17.0}]},
+            ],
+            "total": 2,
+        },
+    )
+    res = await _try_direct_order_manage(
+        "cuáles son mis pedidos", "t-1", "123", "conv-1", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "ORD-0002" in res["reply"]
+    assert "ORD-0001" in res["reply"]
+    assert "Tus pedidos (2)" in res["reply"] or "Tus pedidos" in res["reply"]
+
+@pytest.mark.asyncio
+async def test_order_history_query_no_orders_returns_empty_state():
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200, json={"orders": [], "total": 0}
+    )
+    res = await _try_direct_order_manage(
+        "qué pedido tengo", "t-1", "123", "conv-1", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "Aún no tienes pedidos" in res["reply"]
+
+@pytest.mark.asyncio
+async def test_order_history_query_without_phone_fail_closed_never_calls_api():
+    mock_client = AsyncMock()
+    res = await _try_direct_order_manage(
+        "qué pedido tengo", "t-1", None, "conv-1", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "mismo número" in res["reply"]
+    mock_client.get.assert_not_awaited()
     # No debe haber hecho HTTP (no hay código para consultar)
     mock_client.get.assert_not_awaited()
 
@@ -344,16 +403,125 @@ async def test_order_manage_paid_order_remembered_then_cancel_rejected():
 
 
 @pytest.mark.asyncio
-async def test_order_manage_history_query_without_code_no_cache_asks_for_ord():
-    """Consulta de historial sin código ni cache → pide el código amablemente."""
+async def test_order_manage_history_query_without_code_no_cache_lists_by_phone():
+    """Consulta de historial sin código ni cache → lista por el teléfono
+    (ya no pide el código ORD)."""
     from app.tools import clear_last_order_code
     conv = "conv-no-cache-history"
     clear_last_order_code(conv)
     mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json={"orders": [{"order_number": "ORD-0007", "status": "PENDING", "total": 9.0, "currency": "USD", "payment_method": "EFECTIVO", "fulfillment_type": "PICKUP", "items_count": 1, "items": [{"product_name": "Filtro", "quantity": 1, "unit_price": 9.0}]}], "total": 1},
+    )
     res = await _try_direct_order_manage(
         "qué pedido tengo", "t-1", "123", conv, "retail", "UTC", mock_client
     )
     assert res is not None
-    assert "ORD-" in res["reply"]
-    mock_client.get.assert_not_awaited()
+    assert "ORD-0007" in res["reply"]
+    mock_client.get.assert_awaited()
     clear_last_order_code(conv)
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed de ownership: sin teléfono del remitente NADIE puede consultar
+# modificar ni cancelar un pedido (bug: ORD-0017 filtrado a otro comprador).
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_order_manage_without_phone_rejects_query_never_calls_api():
+    mock_client = AsyncMock()
+    res = await _try_direct_order_manage(
+        "estado del ORD-0001", "t-1", None, "conv-none", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "pertenece a otro cliente" in res["reply"]
+    mock_client.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_order_manage_without_phone_rejects_cancel_never_calls_api():
+    mock_client = AsyncMock()
+    res = await _try_direct_order_manage(
+        "cancela el ORD-0001", "t-1", None, "conv-none", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "pertenece a otro cliente" in res["reply"]
+    mock_client.get.assert_not_awaited()
+    mock_client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_order_manage_with_empty_phone_rejects():
+    mock_client = AsyncMock()
+    res = await _try_direct_order_manage(
+        "muéstrame el ORD-0001", "t-1", "", "conv-none", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "pertenece a otro cliente" in res["reply"]
+    mock_client.get.assert_not_awaited()
+
+
+def test_require_customer_phone_fail_closed():
+    from app.tools import _require_customer_phone
+    assert _require_customer_phone(None, "consultar") is not None
+    assert _require_customer_phone("", "consultar") is not None
+    assert _require_customer_phone("   ", "consultar") is not None
+    assert _require_customer_phone("+58-424-579-10-21", "consultar") is None
+    assert _require_customer_phone("584245791021", "consultar") is None
+
+
+@pytest.mark.asyncio
+async def test_execute_get_order_without_phone_fail_closed():
+    from app.tools import execute_tool
+    mock_client = AsyncMock()
+    res = await execute_tool(
+        "get_order",
+        {"order_number": "ORD-0001"},
+        "t-1",
+        mock_client,
+        None,
+        None,
+        "conv-none",
+    )
+    result = res.get("result") or {}
+    assert result.get("error")
+    assert result["error"]["code"] == "order_forbidden"
+    mock_client.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_modify_order_without_phone_fail_closed():
+    from app.tools import execute_tool
+    mock_client = AsyncMock()
+    res = await execute_tool(
+        "modify_order",
+        {"order_number": "ORD-0001", "add_items": [{"product_id": "p1", "quantity": 1}]},
+        "t-1",
+        mock_client,
+        None,
+        None,
+        "conv-none",
+    )
+    result = res.get("result") or {}
+    assert result.get("error")
+    assert result["error"]["code"] == "order_forbidden"
+    mock_client.patch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_execute_cancel_order_without_phone_fail_closed():
+    from app.tools import execute_tool
+    mock_client = AsyncMock()
+    res = await execute_tool(
+        "cancel_order",
+        {"order_number": "ORD-0001"},
+        "t-1",
+        mock_client,
+        None,
+        None,
+        "conv-none",
+    )
+    result = res.get("result") or {}
+    assert result.get("error")
+    assert result["error"]["code"] == "order_forbidden"
+    mock_client.post.assert_not_awaited()

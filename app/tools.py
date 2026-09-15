@@ -347,6 +347,25 @@ TOOLS_SCHEMA: list[dict] = [
                     "required": ["order_number"],
                 },
             },
+            {
+                "name": "get_customer_orders",
+                "description": (
+                    "Listar el HISTORIAL de pedidos del cliente actual (los que hizo "
+                    "desde este mismo número de WhatsApp) SIN necesidad de código "
+                    "ORD-XXXX. Úsala cuando el cliente pregunte 'qué pedidos tengo', "
+                    "'mis compras', 'dónde está mi pedido' o similar sin dar el código. "
+                    "Solo devuelve los pedidos del cliente identificado por su teléfono."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": "Máximo de pedidos a listar (últimos primero). Default 10.",
+                        },
+                    },
+                },
+            },
         ],
     },
 ]
@@ -368,6 +387,7 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
         "get_order",
         "modify_order",
         "cancel_order",
+        "get_customer_orders",
     ],
     "hybrid": [
         "get_services_and_staff",
@@ -381,6 +401,7 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
         "get_order",
         "modify_order",
         "cancel_order",
+        "get_customer_orders",
     ],
 }
 
@@ -1081,6 +1102,10 @@ async def _dispatch(
         return await _modify_order(tenant_id, args, client, customer_phone)
     elif tool_name == "cancel_order":
         return await _cancel_order(tenant_id, args, client, customer_phone)
+    elif tool_name == "get_customer_orders":
+        return await _get_customer_orders(
+            tenant_id, args, client, conversation_id, customer_phone
+        )
     else:
         raise ValueError(f"Unknown tool: {tool_name}")
 
@@ -1634,6 +1659,21 @@ def _owner_payload(customer_phone: str | None) -> dict[str, Any]:
     return {"customer_phone": phone} if phone else {}
 
 
+def _require_customer_phone(customer_phone: str | None, action: str) -> dict | None:
+    """Fail-closed de ownership: si no hay teléfono del remitente, el pedido
+    no se consulta ni se modifica. Antes esto era fail-open y un ORD-XXXX se
+    filtraba a un remitente sin identidad."""
+    if not _normalize_phone_digits(customer_phone):
+        return {
+            "done": False,
+            "error": {
+                "code": "order_forbidden",
+                "detail": f"No se puede {action} el pedido sin identificar al cliente.",
+            },
+        }
+    return None
+
+
 def _normalize_phone_digits(phone: str | None) -> str:
     return "".join(ch for ch in (phone or "") if ch.isdigit())
 
@@ -1704,6 +1744,10 @@ async def _get_order(
             },
         }
 
+    denied = _require_customer_phone(customer_phone, "consultar")
+    if denied:
+        return denied
+
     params = _owner_payload(customer_phone)
     try:
         resp = await client.get(
@@ -1763,6 +1807,10 @@ async def _modify_order(
             },
         }
 
+    denied = _require_customer_phone(customer_phone, "modificar")
+    if denied:
+        return denied
+
     payload = {**_owner_payload(customer_phone)}
     if add_items:
         payload["add_items"] = add_items
@@ -1804,6 +1852,10 @@ async def _cancel_order(
             },
         }
 
+    denied = _require_customer_phone(customer_phone, "cancelar")
+    if denied:
+        return denied
+
     payload = _owner_payload(customer_phone)
     reason = str(args.get("reason") or "").strip()
     if reason:
@@ -1826,3 +1878,62 @@ async def _cancel_order(
         return {"done": True, "order": _order_summary(data)}
 
     return _order_problem_response(resp, "order_cancel_error")
+
+
+async def _get_customer_orders(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None,
+) -> dict:
+    """Lista el historial de pedidos del cliente identificado por su teléfono.
+
+    Fail-closed: sin teléfono válido NADIE puede listar pedidos ajenos (misma
+    política que _require_customer_phone de las tools ORD)."""
+    denied = _require_customer_phone(customer_phone, "listar")
+    if denied:
+        return denied
+
+    limit = max(1, min(_as_int(args.get("limit"), 10), 50))
+    params: dict[str, Any] = _owner_payload(customer_phone)
+    params["limit"] = limit
+
+    try:
+        resp = await client.get(
+            f"/tenants/{tenant_id}/customers/me/orders",
+            params=params,
+            timeout=20.0,
+        )
+    except httpx.TimeoutException:
+        return {"done": False, "error": {"code": "orders_timeout", "detail": "La consulta tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("get_customer_orders request error: %s", exc)
+        return {"done": False, "error": {"code": "orders_unreachable", "detail": "No se pudo consultar el historial."}}
+
+    if resp.status_code != 200:
+        return _order_problem_response(resp, "orders_list_error")
+
+    data = _safe_json(resp)
+    orders = data.get("orders") or [] if isinstance(data, dict) else []
+    summary = [
+        {
+            "order_number": o.get("order_number"),
+            "status": o.get("status"),
+            "total": _as_float(o.get("total"), 0.0),
+            "currency": o.get("currency") or "USD",
+            "payment_method": o.get("payment_method"),
+            "fulfillment_type": o.get("fulfillment_type"),
+            "items_count": o.get("items_count"),
+            "items": [
+                {
+                    "product_name": it.get("product_name"),
+                    "quantity": it.get("quantity"),
+                    "unit_price": _as_float(it.get("unit_price"), 0.0),
+                }
+                for it in (o.get("items") or [])
+            ],
+        }
+        for o in orders
+    ]
+    return {"done": True, "orders": summary, "total": data.get("total", len(summary))}
