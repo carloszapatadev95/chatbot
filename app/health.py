@@ -34,12 +34,35 @@ async def check_health(settings: Settings) -> dict:
 
     if settings.gemini_api_key:
         try:
-            import google.generativeai as genai
+            import httpx
 
-            genai.configure(api_key=settings.gemini_api_key)
-            for _ in genai.list_models():
-                pass
-            components["gemini"] = "ok"
+            from .key_resolver import KeyResolver
+
+            async with httpx.AsyncClient(timeout=15) as client:
+                resolver = KeyResolver(settings.laravel_api_url, settings.agent_api_token)
+                key_info = await resolver.resolve(1, client)
+                api_key = (key_info or {}).get("api_key") or settings.gemini_api_key
+
+                resp = await client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:generateContent",
+                    params={"key": api_key},
+                    headers={"x-goog-api-client": "whashat-health"},
+                    json={
+                        "contents": [{"role": "user", "parts": [{"text": "ping."}]}],
+                        "generationConfig": {"maxOutputTokens": 1},
+                    },
+                )
+
+            if resp.status_code == 200:
+                components["gemini"] = "ok"
+            elif resp.status_code == 429:
+                components["gemini"] = "quota"
+            elif resp.status_code in (401, 403):
+                components["gemini"] = "auth"
+            elif resp.status_code == 404:
+                components["gemini"] = "model"
+            else:
+                components["gemini"] = "down"
         except Exception:
             logger.warning("Health check gemini failed (key present but API unreachable)")
             components["gemini"] = "down"

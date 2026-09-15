@@ -11,7 +11,7 @@ pydantic-settings>=2.5.0
 google-generativeai==0.7.0
 
 # --- Multi-provider LLM (ADR-09) ---
-anthropic==0.18.0
+anthropic>=0.40.0
 openai==1.12.0
 cohere==4.38.0
 ollama>=0.4.0
@@ -23,7 +23,14 @@ pgvector==0.2.5
 sqlalchemy==2.0.29
 
 # --- HTTP client (para llamar Laravel Tools API) ---
-httpx==0.27.0
+# httpx>=0.28 eliminó el kwarg `proxies` de AsyncClient (ahora `proxy=`), y el
+# SDK openai 1.12.0 aún lo pasa → TypeError en todos los providers openai-compat.
+# Pin <0.28 para mantener compatibilidad con la SDK instalada.
+httpx>=0.27.0,<0.28
+# anyio>=4.10: lo exige anthropic 1.x (depende de httpx2); httpx<0.28 pide >=3.8.
+# schemathesis==3.27.0 pide anyio<4 y NO es instalable junto a anthropic 1.x:
+# se ejecuta en un venv aparte si se necesita (contract tests manuales).
+anyio>=4.10,<5
 
 # --- Google Calendar API v3 ---
 google-api-python-client==2.122.0
@@ -36,4 +43,4 @@ python-dotenv==1.0.1
 # --- Tests ---
 pytest==8.1.1
 pytest-asyncio==0.23.6
-schemathesis==3.27.0
+# schemathesis==3.27.0 (incompatible con anthropic 1.x/anyio4; usar venv aparte)

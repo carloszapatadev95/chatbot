@@ -3,6 +3,11 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
+# Logging global a nivel INFO: sin esto, los logs custom del agente (app.*)
+# caen en el lastResort de Python que solo imprime WARNING+, por lo que
+# "Tool call: ..." y demás trazas INFO se perdían en `docker compose logs agent`.
+logging.basicConfig(level=logging.INFO)
+
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -53,6 +58,15 @@ class ChatRequest(BaseModel):
     context: list[ChatContextItem] = []
     reminder_pending: bool = False
     reminder_appointment_id: str | None = None
+    business_model: str | None = Field(
+        default=None,
+        max_length=20,
+        description=(
+            "Modelo de negocio del tenant ('services' | 'retail' | 'hybrid'). "
+            "El agente filtra sus tools según este valor. Si se omite, se lee "
+            "de la columna tenants.business_model (fallback 'services')."
+        ),
+    )
 
 
 class ToolCallTrace(BaseModel):
@@ -71,6 +85,7 @@ class ChatResponse(BaseModel):
     provider_error: str | None = None
     empty_response: bool = False
     reminder_action: str | None = None
+    booking_success: bool = False
 
 
 class EmbedRequest(BaseModel):
@@ -182,13 +197,24 @@ async def post_chat(
             # locales (ej: "5:00 pm") a UTC al elegir slots.
             tz_cur = await conn.execute(
                 """
-                SELECT config->'business_profile'->>'timezone' AS tz
+                SELECT config->'business_profile'->>'timezone' AS tz,
+                       business_model AS business_model
                 FROM tenants WHERE id = %s
                 """,
                 (request.tenant_id,),
             )
             tz_row = await tz_cur.fetchone()
             config["tenant_timezone"] = (tz_row or {}).get("tz") or "UTC"
+
+            # Fresh Start: resultado de negocio del tenant (services/retail/hybrid).
+            # Autoridad 1: business_model que envía Laravel (AgentClient, ya
+            # resuelto desde tenants.business_model). Autoridad 2: BD. Fallback
+            # 'services' (defensivo, la migración default).
+            config["business_model"] = (
+                (request.business_model or "").strip()
+                or ((tz_row or {}).get("business_model") or "")
+                or "services"
+            )
 
             # Phase 4 (Multi-Provider LLM ADR-09): resolver provider/model/key
             # desde el JOIN. El provider_name/model_name del JOIN son la fuente
@@ -197,8 +223,12 @@ async def post_chat(
             provider_id = config.get("llm_provider_id")
             if provider_id is not None:
                 config["provider_name"] = config.get("provider_name_join") or "gemini"
-                config["model_name"] = config.get("llm_model_name") or config.get("model_name") or "gemini-2.5-flash"
-                config["provider_config"] = config.get("provider_config_join") or config.get("provider_config") or {}
+                config["model_name"] = config.get("llm_model_name") or config.get("model_name") or "gemini-3.6-flash"
+                # psycopg devuelve las columnas JSONB como str: decodificar a dict.
+                from .agent import _normalize_provider_config
+                config["provider_config"] = _normalize_provider_config(
+                    config.get("provider_config_join") or config.get("provider_config") or {}
+                )
                 # Resolver API key via endpoint interno Laravel (cacheado 5 min).
                 resolver = KeyResolver(settings.laravel_api_url, settings.agent_api_token)
                 key_info = await resolver.resolve(provider_id, http_client)

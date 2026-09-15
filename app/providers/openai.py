@@ -8,6 +8,11 @@ from __future__ import annotations
 
 import json
 import logging
+
+# Preferencia IPv6 para api.groq.com (su egress IPv4 está bloqueado; ver
+# caveat Groq en AGENTS.md). Aplica a la SDK openai (httpx) que usa este
+# provider. Debe importarse antes de cualquier conexión.
+from app import net_ipv6  # noqa: F401
 import re
 from typing import Any
 

@@ -11,48 +11,57 @@ import httpx
 logger = logging.getLogger(__name__)
 
 
-def _has_timezone(value: str) -> bool:
-    """True si el ISO ya trae offset de zona horaria (ej: +00:00 o Z)."""
-    return value.endswith(("Z", "+00:00", "-00:00")) or bool(
-        re.search(r"[+-]\d{2}:?\d{2}$", value)
-    )
-
+# ---------------------------------------------------------------------------
+# TOOLS_SCHEMA MAESTRO
+# ---------------------------------------------------------------------------
+# Un único catálogo de 8 tools: 5 de AGENDA (citas) + 3 de E-COMMERCE (venta).
+# El lang (o agente) NO dedica rubro por keywords: `schemas_for_business_model`
+# filtra qué tools se exponen al LLM según `business_model` del tenant
+# ('services' → solo citas, 'retail' → solo e-commerce, 'hybrid' → todas).
+# Los guards anti-alucinación viven en agent.py: un tool call solo se ejecuta
+# si sus datos provienen de resultados REALES (slots de check_availability,
+# productos/precios de search_catalog).
 
 TOOLS_SCHEMA: list[dict] = [
     {
         "function_declarations": [
+            # ------------------------- MUNDO AGENDA -------------------------
             {
                 "name": "get_services_and_staff",
-                "description": "Obtiene el catálogo de servicios activos y el personal (staff) del tenant. Usa esta tool cuando el cliente pregunte por servicios disponibles, precios, duración o personal del negocio.",
+                "description": (
+                    "Obtiene los servicios y profesionales REALES del negocio "
+                    "(nombre, duración, precio y profesionales disponibles). "
+                    "Usa esta tool AL INICIO de cualquier flujo de reserva, o cuando "
+                    "el cliente pregunte por los servicios o quien atiende."
+                ),
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "rubro": {
-                            "type": "string",
-                            "enum": ["dental", "taller", "estetica", "compraventa"],
-                            "description": "Rubro del negocio: dental, taller, estetica o compraventa. Opcional: si se omite, se devuelve el catálogo del rubro detectado automáticamente.",
-                        },
-                    },
+                    "properties": {},
                     "required": [],
                 },
             },
             {
                 "name": "check_availability",
-                "description": "Verifica los huecos disponibles para un servicio en una fecha específica. Usa esta tool después de que el cliente indique qué servicio quiere y para qué fecha.",
+                "description": (
+                    "Obtiene los HORARIOS LIBRES REALES para un servicio en una fecha. "
+                    "Debes llamar ANTES de agendar (create_appointment) o reagendar "
+                    "(reschedule_or_cancel_appointment): el slot elegido DEBE salir "
+                    "del resultado real de esta tool."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "service_id": {
                             "type": "string",
-                            "description": "UUID del servicio (obtenido de get_services_and_staff)",
+                            "description": "ID del servicio devuelto por get_services_and_staff.",
                         },
                         "date": {
                             "type": "string",
-                            "description": "Fecha en formato YYYY-MM-DD",
+                            "description": "Fecha en formato YYYY-MM-DD en la zona horaria del negocio.",
                         },
                         "staff_id": {
                             "type": "string",
-                            "description": "UUID del staff (opcional, si el cliente prefiere un profesional específico)",
+                            "description": "ID opcional del profesional devuelto por get_services_and_staff.",
                         },
                     },
                     "required": ["service_id", "date"],
@@ -60,58 +69,60 @@ TOOLS_SCHEMA: list[dict] = [
             },
             {
                 "name": "create_appointment",
-                "description": "Crea una cita/agenda para el cliente. Usa esta tool cuando el cliente ya eligió servicio, fecha y hora. Necesita el nombre del cliente.",
+                "description": (
+                    "AGENDA una cita real en el sistema. SOLO es válido si datetime_start "
+                    "corresponde exactamente a un slot real devuelto por check_availability. "
+                    "Al confirmar, devuelve el id de la cita y el estado PENDING_PAYMENT/CONFIRMED."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "customer_phone": {
-                            "type": "string",
-                            "description": "Teléfono del cliente en formato internacional",
-                        },
                         "customer_name": {
                             "type": "string",
-                            "description": "Nombre completo del cliente",
+                            "description": "Nombre del cliente que agenda.",
                         },
                         "service_id": {
                             "type": "string",
-                            "description": "UUID del servicio",
+                            "description": "ID del servicio devuelto por get_services_and_staff.",
                         },
                         "staff_id": {
                             "type": "string",
-                            "description": "UUID del profesional",
+                            "description": "ID del profesional devuelto por get_services_and_staff.",
                         },
                         "datetime_start": {
                             "type": "string",
-                            "description": "Fecha y hora de inicio en formato ISO 8601",
+                            "description": "Inicio de la cita en ISO 8601, EXACTA a un slot real de check_availability.",
                         },
                         "notes": {
                             "type": "string",
-                            "description": "Notas adicionales de la cita",
+                            "description": "Notas opcionales del paciente.",
                         },
                         "urgency_level": {
                             "type": "string",
                             "enum": ["NORMAL", "HIGH", "EMERGENCY"],
-                            "description": "Nivel de urgencia (default NORMAL)",
+                            "description": "Nivel de urgencia, opcional (por defecto NORMAL).",
                         },
                     },
-                    "required": [
-                        "customer_phone",
-                        "customer_name",
-                        "service_id",
-                        "staff_id",
-                        "datetime_start",
-                    ],
+                    "required": ["customer_name", "service_id", "staff_id", "datetime_start"],
                 },
             },
             {
                 "name": "get_customer_appointments",
-                "description": "Obtiene las citas existentes del cliente (futuras por defecto). Usa esta tool cuando el cliente pregunte por sus citas, quiera ver qué turnos tiene, o quiera reagendar o cancelar una cita existente (primero lista sus citas para conocer el appointment_id).",
+                "description": (
+                    "Lista las citas del cliente en el sistema (historial o próximas). "
+                    "Usa esta tool cuando el cliente pregunte '¿cuándo tengo mi cita?', "
+                    "'ver mis citas', etc. El teléfono del cliente se toma del request."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "future_only": {
                             "type": "boolean",
-                            "description": "Si es true, solo devuelve citas futuras (default true). Pásalo como false si el cliente pregunta por citas pasadas.",
+                            "description": "Solo citas futuras (true) o todo el historial (false). Por defecto historial.",
+                        },
+                        "status": {
+                            "type": "string",
+                            "description": "Filtro opcional de estados (PENDING_PAYMENT, CONFIRMED, CANCELLED, ...) separados por coma.",
                         },
                     },
                     "required": [],
@@ -119,73 +130,483 @@ TOOLS_SCHEMA: list[dict] = [
             },
             {
                 "name": "reschedule_or_cancel_appointment",
-                "description": "Reagenda o cancela una cita existente. Usa esta tool cuando el cliente quiera mover o cancelar una cita ya agendada. Para CANCEL exige confirmación explícita del cliente antes de ejecutarla.",
+                "description": (
+                    "REAGENDA o CANCELA una cita existente del cliente. Para REAGENDAR, "
+                    "new_datetime_start DEBE ser un slot real de check_availability. "
+                    "Para CANCELAR basta con appointment_id y action=CANCEL."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "appointment_id": {
+                            "type": "string",
+                            "description": "ID de la cita (puede venir de get_customer_appointments).",
+                        },
                         "action": {
                             "type": "string",
                             "enum": ["RESCHEDULE", "CANCEL"],
-                            "description": "Acción a realizar",
-                        },
-                        "appointment_id": {
-                            "type": "string",
-                            "description": "UUID de la cita a modificar (obtenido de get_customer_appointments o del recordatorio)",
+                            "description": "RESCHEDULE para reagendar, CANCEL para cancelar.",
                         },
                         "new_datetime_start": {
                             "type": "string",
-                            "description": "Nueva fecha/hora ISO 8601 (requerido si action=RESCHEDULE; debe ser un slot real devuelto por check_availability)",
+                            "description": "OBLIGATORIO si action=RESCHEDULE: ISO 8601 de un slot real de check_availability.",
+                        },
+                        "new_staff_id": {
+                            "type": "string",
+                            "description": "Profesional opcional en REAGENDAR.",
                         },
                         "reason": {
                             "type": "string",
-                            "description": "Motivo del cambio o cancelación",
+                            "description": "Motivo de la cancelación (opcional).",
                         },
                     },
-                    "required": ["action", "appointment_id"],
+                    "required": ["appointment_id", "action"],
+                },
+            },
+            # ------------------------- MUNDO E-COMMERCE ---------------------
+            {
+                "name": "search_catalog",
+                "description": (
+                    "Busca productos en el catálogo del negocio (búsqueda semántica). "
+                    "Usa esta tool SIEMPRE que el cliente nombre, pregunte o pida "
+                    "cualquier producto, quiera saber su precio o existencia, o "
+                    "pregunte qué vende el negocio. Devuelve productos con id, nombre, "
+                    "precio y disponibilidad REALES.\n"
+                    "IMPORTANTE: si el cliente pregunta por el catálogo completo o "
+                    "'qué venden' (no por un producto concreto), OMITE query_text "
+                    "(déjalo vacío o no lo envíes) para recibir TODOS los productos "
+                    "activos. NO inventes términos parciales ('aceite', 'productos', "
+                    "'frenos') para listar todo: eso devuelve solo un subconjunto."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query_text": {
+                            "type": "string",
+                            "description": (
+                                "Opcional. Producto o categoría concreta que pide el "
+                                "cliente (ej. 'aceite 15w40', 'filtro'). Si se omite o "
+                                "queda vacío, devuelve TODOS los productos activos "
+                                "(request de catálogo completo)."
+                            ),
+                        },
+                        "category": {
+                            "type": "string",
+                            "description": "Categoría opcional para filtrar el catálogo.",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "add_to_cart",
+                "description": (
+                    "Agrega un producto al carrito de compras del cliente (en memoria). "
+                    "Usa esta tool SOLO con el product_id y el price EXACTOS que devolvió "
+                    "search_catalog. Nunca inventes ids ni precios. Devuelve el estado "
+                    "actual del carrito (items, total y monto)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "product_id": {
+                            "type": "string",
+                            "description": "ID exacto del producto devuelto por search_catalog.",
+                        },
+                        "product_name": {
+                            "type": "string",
+                            "description": "Nombre exacto del producto devuelto por search_catalog.",
+                        },
+                        "quantity": {
+                            "type": "integer",
+                            "description": "Cantidad deseada (mínimo 1).",
+                        },
+                        "price": {
+                            "type": "number",
+                            "description": "Precio EXACTO devuelto por search_catalog. NUNCA inventar.",
+                        },
+                        "notes": {
+                            "type": "string",
+                            "description": "Notas opcionales del producto (ej: sin cebolla, color, talla).",
+                        },
+                    },
+                    "required": ["product_id", "product_name", "quantity", "price"],
+                },
+            },
+            {
+                "name": "checkout_order",
+                "description": (
+                    "Finaliza el pedido del cliente: crea la orden en Laravel con los "
+                    "items del carrito, los datos del cliente y el método de pago. Usa "
+                    "esta tool cuando el cliente confirme que quiere finalizar/solicitar "
+                    "su pedido. Tras el éxito, la orden queda creada y el carrito se vacía."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "customer_name": {
+                            "type": "string",
+                            "description": "Nombre completo del cliente.",
+                        },
+                        "delivery_address": {
+                            "type": "string",
+                            "description": "Dirección de entrega del pedido. Usa 'PICKUP' si el cliente retira en el local.",
+                        },
+                        "payment_method": {
+                            "type": "string",
+                            "enum": ["PAGO_MOVIL", "ZELLE", "EFECTIVO"],
+                            "description": "Método de pago: PAGO_MOVIL, ZELLE o EFECTIVO.",
+                        },
+                    },
+                    "required": ["customer_name", "delivery_address", "payment_method"],
+                },
+            },
+            {
+                "name": "get_order",
+                "description": (
+                    "Consultar el estado y los detalles de UN pedido existente por su "
+                    "código ORD-XXXX (el cliente lo recibió en su confirmación al "
+                    "comprar, p.ej. ORD-0001). Devuelve estado (PENDIENTE/PAGADO/"
+                    "CANCELADO), items, total, pago, forma de entrega y vencimiento. "
+                    "Usa esta tool cuando el cliente pregunte por su pedido, su "
+                    "estado, seguimiento o 'qué pasó' con su compra."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_number": {
+                            "type": "string",
+                            "description": "Código del pedido (ORD-XXXX) tal como lo dio el cliente.",
+                        },
+                    },
+                    "required": ["order_number"],
+                },
+            },
+            {
+                "name": "modify_order",
+                "description": (
+                    "Modifica UN pedido que SIGUE PENDIENTE (PENDING, primeras 24h): "
+                    "agrega productos (add_items) o retira productos (remove_items). "
+                    "Solo los pedidos PENDING son modificables. Si el pedido ya fue "
+                    "PAGADO/BLOQUEADO/CANCELADO, la tool devuelve 409 order_not_modifiable "
+                    "y NO se cambia nada."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_number": {
+                            "type": "string",
+                            "description": "Código del pedido (ORD-XXXX).",
+                        },
+                        "add_items": {
+                            "type": "array",
+                            "description": "Productos a AGREGAR. product_id y price NUNCA inventados: salen del catálogo real de search_catalog.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "product_id": {
+                                        "type": "string",
+                                        "description": "ID exacto devuelto por search_catalog.",
+                                    },
+                                    "quantity": {"type": "integer", "description": "Cantidad a agregar (mínimo 1)."},
+                                    "notes": {"type": "string", "description": "Notas opcionales del producto."},
+                                },
+                                "required": ["product_id", "quantity"],
+                            },
+                        },
+                        "remove_items": {
+                            "type": "array",
+                            "description": "product_id de los productos a retirar del pedido.",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": ["order_number"],
+                },
+            },
+            {
+                "name": "cancel_order",
+                "description": (
+                    "Cancela UN pedido que SIGUE PENDIENTE (PENDING, primeras 24h): "
+                    "anula la orden y devuelve el inventario. SOLO los PENDING se "
+                    "pueden cancelar; un pedido PAGADO/LOCKED/CANCELADO devuelve 409 "
+                    "order_not_modifiable. Usa esta tool con el código ORD-XXXX que "
+                    "el cliente ve en su confirmación."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_number": {
+                            "type": "string",
+                            "description": "Código del pedido (ORD-XXXX).",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Motivo de la cancelación (opcional).",
+                        },
+                    },
+                    "required": ["order_number"],
                 },
             },
         ],
     },
 ]
 
+# Qué tools se exponen por modelo de negocio. La autoridad es `business_model`
+# del tenant (columna de la BD), NO el contenido del mensaje del cliente.
+BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
+    "services": [
+        "get_services_and_staff",
+        "check_availability",
+        "create_appointment",
+        "get_customer_appointments",
+        "reschedule_or_cancel_appointment",
+    ],
+    "retail": [
+        "search_catalog",
+        "add_to_cart",
+        "checkout_order",
+        "get_order",
+        "modify_order",
+        "cancel_order",
+    ],
+    "hybrid": [
+        "get_services_and_staff",
+        "check_availability",
+        "create_appointment",
+        "get_customer_appointments",
+        "reschedule_or_cancel_appointment",
+        "search_catalog",
+        "add_to_cart",
+        "checkout_order",
+        "get_order",
+        "modify_order",
+        "cancel_order",
+    ],
+}
+
+VALID_BUSINESS_MODELS = tuple(BUSINESS_MODEL_TOOLS.keys())
+
+
+def schemas_for_business_model(business_model: str | None) -> list[dict]:
+    """Devuelve el TOOLS_SCHEMA filtrado al modelo de negocio del tenant.
+
+    'services' → 5 tools de agenda; 'retail' → 3 tools de venta;
+    'hybrid' → las 8. Cualquier valor desconocido cae a 'services' (defensivo).
+    """
+    bm = (business_model or "services").lower()
+    names = BUSINESS_MODEL_TOOLS.get(bm, BUSINESS_MODEL_TOOLS["services"])
+    decls = [
+        fn
+        for fn in TOOLS_SCHEMA[0].get("function_declarations", [])
+        if fn.get("name") in names
+    ]
+    return [{"function_declarations": decls}]
+
 
 # ---------------------------------------------------------------------------
-# Cache efímero de slots mostrados al cliente (in-memory, TTL 10 min)
+# Cache de carrito (in-memory, TTL 30 min)
 # ---------------------------------------------------------------------------
-# Lo usa el parser de selección "1/2/3" en agent.process() para mapear la
-# respuesta corta del cliente al slot concreto y disparar create_appointment
-# sin depender de otra ronda con el LLM (que puede alucinar IDs/horas).
-#
-# Estructura: {conversation_id: {"slots": [...], "service_id": ..., "staff_id": ..., "tenant_id": ..., "ts": float}}
+# Estructura:
+#   _CART_CACHE[conversation_id] = {
+#       "items": [{"product_id", "name", "quantity", "price", "notes"}],
+#       "tenant_id": ...,
+#       "products": [...],      # últimos resultados de search_catalog (guard de precios)
+#       "ts": float,
+#   }
 
+_CART_CACHE: dict[str, dict] = {}
+_CART_CACHE_TTL = 1800  # 30 min
+
+_PAYMENT_METHODS = ("PAGO_MOVIL", "ZELLE", "EFECTIVO")
+
+_URGENCY_LEVELS = ("NORMAL", "HIGH", "EMERGENCY")
+
+_APPOINTMENT_ACTIONS = ("RESCHEDULE", "CANCEL")
+
+# ---------------------------------------------------------------------------
+# Cache de SLOTS (huecos reales devueltos por check_availability, TTL 30 min)
+# ---------------------------------------------------------------------------
+# El guard anti-alucinación de hora exige que create_appointment /
+# reschedule_or_cancel_appointment usen un datetime_start que check_availability
+# haya devuelto REALMENTE en esta conversación. Sin esto el LLM inventa horas.
 _SLOT_CACHE: dict[str, dict] = {}
-_SLOT_CACHE_TTL = 600  # 10 min
+# TTL 6h: el cliente puede elegir un número de la lista MUCHO después de que
+# el modelo la mostró (bugs reales con TTL 30 min: una selección 33 min después
+# del check_availability caía al LLM y se perdía el flujo). El Slot Guard y el
+# 409 booking-conflict siguen protegiendo contra slots que entre tanto se ocupen.
+_SLOT_CACHE_TTL = 6 * 60 * 60  # 6 horas
+
+_SLOT_MATCH_TOLERANCE_SECONDS = 90
+
+
+# ---------------------------------------------------------------------------
+# Cache de SERVICIOS consultados (id → nombre) para la continuidad de servicio
+# ---------------------------------------------------------------------------
+# El guard de continuidad de servicio necesita saber si el cliente pide
+# EXPLÍCITAMENTE otro servicio por su NOMBRE ("quiero cambio de aceite") antes
+# de permitir que check_availability cambie de service_id tras un fallo de slot.
+# Se llena con el resultado REAL de get_services_and_staff, igual que el
+# catálogo de productos se llena con search_catalog.
+_SERVICES_CACHE: dict[str, dict] = {}
+_SERVICES_CACHE_TTL = 6 * 60 * 60  # 6 horas (mismo criterio que _SLOT_CACHE)
+
+
+def store_services_cache(
+    conversation_id: str | None,
+    tenant_id: str,
+    services: list[dict],
+) -> None:
+    """Guarda la lista de servicios REALES (ids + nombres) devueltos por
+    get_services_and_staff, para detectar re-consultas de disponibilidad que
+    cambian de servicio por error del modelo."""
+    if not conversation_id:
+        return
+    _SERVICES_CACHE[conversation_id] = {
+        "tenant_id": tenant_id,
+        "services": [
+            {
+                "id": str(s.get("id") or ""),
+                "name": str(s.get("name") or s.get("service_name") or ""),
+            }
+            for s in services or []
+            if s.get("id")
+        ],
+        "ts": time.time(),
+    }
+
+
+def get_cached_services(conversation_id: str | None) -> list[dict]:
+    """Última lista de servicios REALES conocidos en la conversación."""
+    if not conversation_id:
+        return []
+    entry = _SERVICES_CACHE.get(conversation_id)
+    if not entry:
+        return []
+    if time.time() - entry.get("ts", 0) > _SERVICES_CACHE_TTL:
+        _SERVICES_CACHE.pop(conversation_id, None)
+        return []
+    return entry.get("services") or []
+
+
+def clear_services_cache(conversation_id: str | None) -> None:
+    if conversation_id:
+        _SERVICES_CACHE.pop(conversation_id, None)
 
 
 def _now_ts() -> float:
     return time.time()
 
 
+# ---------------------------------------------------------------------------
+# Helpers de tiempo (slots)
+# ---------------------------------------------------------------------------
+def _parse_iso_utc(value: str) -> float | None:
+    """Convierte un ISO 8601 (con o sin offset) a epoch UTC. None si no parsea."""
+    try:
+        dt = _iso_to_dt(value)
+        return dt.timestamp() if dt else None
+    except Exception:
+        return None
+
+
+def _iso_to_dt(value: str):
+    from datetime import datetime, timezone
+
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        # Con offset/UTC (ej: 2026-09-10T14:00:00-04:00 o …Z)
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            # Solo fecha+hora sin tz → tratar como UTC (defensivo)
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _normalized_iso(value: str) -> str | None:
+    dt = _iso_to_dt(value)
+    if dt is None:
+        return None
+    return dt.astimezone(timezone_utc()).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def timezone_utc():
+    from datetime import timezone
+
+    return timezone.utc
+
+
+def _friendly_local_time(start_time: str, tenant_tz: str) -> str:
+    """Convierte el start_time (ISO 8601, normalmente UTC Z) a la hora LOCAL
+    del tenant en formato '02:15 PM'. Es SOLO presentación: el slot original no
+    se toca (el cache sigue trabajando en UTC). Defensivo: si no se puede
+    convertir devuelve el valor original en lugar de romper la tool."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    try:
+        dt = datetime.fromisoformat((start_time or "").strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone_utc())
+    except ValueError:
+        return start_time or ""
+    try:
+        tz = ZoneInfo(tenant_tz or "UTC")
+    except Exception:
+        tz = ZoneInfo("UTC")
+    return dt.astimezone(tz).strftime("%I:%M %p")
+
+
+# ---------------------------------------------------------------------------
+# API del cache de slots
+# ---------------------------------------------------------------------------
 def store_slots(
     conversation_id: str | None,
     tenant_id: str,
-    service_id: str,
+    service_id: str | None,
     staff_id: str | None,
+    date: str | None,
     slots: list[dict],
 ) -> None:
+    """Guarda los huecos REALES devueltos por check_availability como únicos
+    horarios validables para agendar en esta conversación."""
     if not conversation_id:
         return
-    _SLOT_CACHE[conversation_id] = {
-        "slots": slots,
+    now = _now_ts()
+    normalized: list[dict] = []
+    for slot in slots or []:
+        start = _normalized_iso(str(slot.get("start_time") or ""))
+        if not start:
+            continue
+        normalized.append({
+            "service_id": service_id,
+            "staff_id": str(slot.get("staff_id") or staff_id or ""),
+            "staff_name": str(slot.get("staff_name") or ""),
+            "start_time": start,
+            "end_time": _normalized_iso(str(slot.get("end_time") or "")),
+        })
+    # Orden cronológico ASC en UTC: check_availability devuelve los slots
+    # agrupados por staff (p.ej. 6 de Mec. Torres + 8 de Mec. Ríos) y el LLM los
+    # lista al humano intercalando staff según la hora mostrada ("08:40 T.,
+    # 08:55 R., 09:40 T., 09:55 R., 10:55 R."). Si el cache preservara el orden
+    # de la API, la selección "5" del cliente apuntaría fatalmente al 5º slot de
+    # la agrupación (otro staff/hora) → regresión de desalineación de índices.
+    normalized.sort(key=lambda s: _parse_iso_utc(str(s.get("start_time") or "")) or 0)
+    entry = {
+        "tenant_id": tenant_id,
         "service_id": service_id,
         "staff_id": staff_id,
-        "tenant_id": tenant_id,
-        "ts": _now_ts(),
+        "date": date,
+        "slots": normalized,
+        "ts": now,
     }
-    # Limpieza básica de entradas expiradas
-    for cid, entry in list(_SLOT_CACHE.items()):
-        if _now_ts() - entry["ts"] > _SLOT_CACHE_TTL:
-            _SLOT_CACHE.pop(cid, None)
+    _SLOT_CACHE[conversation_id] = entry
 
 
 def get_stored_slots(conversation_id: str | None) -> dict | None:
@@ -194,92 +615,402 @@ def get_stored_slots(conversation_id: str | None) -> dict | None:
     entry = _SLOT_CACHE.get(conversation_id)
     if not entry:
         return None
-    if _now_ts() - entry["ts"] > _SLOT_CACHE_TTL:
+    if _now_ts() - entry.get("ts", 0) > _SLOT_CACHE_TTL:
         _SLOT_CACHE.pop(conversation_id, None)
         return None
     return entry
 
 
+def clear_slots_cache(conversation_id: str | None) -> None:
+    if conversation_id:
+        _SLOT_CACHE.pop(conversation_id, None)
+
+
+def _datetime_start_matches_stored_slots(
+    conversation_id: str | None,
+    service_id: str | None,
+    staff_id: str | None,
+    datetime_start: str | None,
+) -> bool:
+    """True si datetime_start coincide (tolerancia 90 s) con un slot real que
+    check_availability devolvió en esta conversación, del servicio indicado.
+    Si el cache exige un staff (staff filtrado), ese staff_id debe cuadrar."""
+    entry = get_stored_slots(conversation_id)
+    if not entry or not entry.get("slots"):
+        return False
+
+    target = _parse_iso_utc(datetime_start or "")
+    if target is None:
+        return False
+
+    slots = entry["slots"]
+    for slot in slots:
+        start = _parse_iso_utc(str(slot.get("start_time") or ""))
+        if start is None:
+            continue
+        if abs(start - target) > _SLOT_MATCH_TOLERANCE_SECONDS:
+            continue
+        if service_id and slot.get("service_id") and slot["service_id"] != service_id:
+            continue
+        if staff_id and slot.get("staff_id") and slot["staff_id"] != staff_id:
+            continue
+        return True
+    return False
+
+
+def consume_slot(conversation_id: str | None, datetime_start: str | None, staff_id: str | None) -> None:
+    """Marca un slot como usado (tras crear/reagendar con éxito) para no
+    permitir doble reserva del mismo hueco en la misma conversación."""
+    entry = get_stored_slots(conversation_id)
+    if not entry or not datetime_start:
+        return
+    target = _parse_iso_utc(datetime_start)
+    if target is None:
+        return
+    remaining = []
+    for slot in entry["slots"]:
+        start = _parse_iso_utc(str(slot.get("start_time") or ""))
+        if start is None:
+            continue
+        if (
+            abs(start - target) <= _SLOT_MATCH_TOLERANCE_SECONDS
+            and (not staff_id or not slot.get("staff_id") or slot["staff_id"] == staff_id)
+        ):
+            continue
+        remaining.append(slot)
+    entry["slots"] = remaining
+
+
 # ---------------------------------------------------------------------------
-# CRUD espontáneo — cache de citas listadas + estado de la gestión en curso
+# Cache de carrito (API)
 # ---------------------------------------------------------------------------
-# get_customer_appointments lista las citas del cliente numeradas; el atajo
-# determinista de agent._try_direct_manage mapea la respuesta corta del cliente
-# ("2", "primera", ...) a una cita concreta y avanza el flujo de CANCEL/RESCHEDULE
-# sin depender de otra ronda con el LLM (que pierde el contexto de la lista).
-#
-# Estructura:
-#   _APPOINTMENTS_CACHE[conversation_id] = {"appointments": [...], "tenant_id", "ts"}
-#   _MANAGE_CACHE[conversation_id] = {"pending": {...}, "ts"}
-#   pending: {"type": "CANCEL_CONFIRM"|"RESCHEDULE_DATE", "appointment_id", ...}
-
-_APPOINTMENTS_CACHE: dict[str, dict] = {}
-_APPOINTMENTS_CACHE_TTL = 600  # 10 min
-_MANAGE_CACHE: dict[str, dict] = {}
-_MANAGE_CACHE_TTL = 600  # 10 min
-
-
-def store_appointments(
+def add_to_cart_cache(
     conversation_id: str | None,
     tenant_id: str,
-    appointments: list[dict],
-) -> None:
-    if not conversation_id:
-        return
-    _APPOINTMENTS_CACHE[conversation_id] = {
-        "appointments": appointments,
-        "tenant_id": tenant_id,
-        "ts": _now_ts(),
-    }
-    for cid, entry in list(_APPOINTMENTS_CACHE.items()):
-        if _now_ts() - entry["ts"] > _APPOINTMENTS_CACHE_TTL:
-            _APPOINTMENTS_CACHE.pop(cid, None)
-
-
-def get_stored_appointments(conversation_id: str | None) -> dict | None:
+    item: dict[str, Any],
+) -> dict | None:
+    """Agrega un item al carrito en memoria de la conversación. Si el producto
+    (product_id + notes) ya existe, suma la cantidad. Devuelve el estado actual
+    completo del carrito (o None sin conversation_id)."""
     if not conversation_id:
         return None
-    entry = _APPOINTMENTS_CACHE.get(conversation_id)
+    now = _now_ts()
+    entry = _CART_CACHE.get(conversation_id)
+    if not entry or entry.get("tenant_id") != tenant_id:
+        entry = {"items": [], "tenant_id": tenant_id, "products": [], "ts": now}
+        _CART_CACHE[conversation_id] = entry
+
+    product_id = item.get("product_id")
+    quantity = _as_int(item.get("quantity"), 1)
+    if quantity < 1:
+        quantity = 1
+    notes = str(item.get("notes") or "").strip()
+
+    for existing in entry["items"]:
+        if existing.get("product_id") == product_id and existing.get("notes") == notes:
+            existing["quantity"] += quantity
+            break
+    else:
+        entry["items"].append({
+            "product_id": product_id,
+            "name": str(item.get("product_name") or item.get("name") or "Producto"),
+            "quantity": quantity,
+            "price": _as_float(item.get("price"), 0.0),
+            "notes": notes,
+        })
+
+    entry["ts"] = now
+    _purge_expired()
+    return get_cart_cache(conversation_id)
+
+
+def get_cart_cache(conversation_id: str | None) -> dict | None:
+    if not conversation_id:
+        return None
+    entry = _CART_CACHE.get(conversation_id)
     if not entry:
         return None
-    if _now_ts() - entry["ts"] > _APPOINTMENTS_CACHE_TTL:
-        _APPOINTMENTS_CACHE.pop(conversation_id, None)
+    if _now_ts() - entry["ts"] > _CART_CACHE_TTL:
+        _CART_CACHE.pop(conversation_id, None)
         return None
     return entry
 
 
-def clear_stored_appointments(conversation_id: str | None) -> None:
+def clear_cart_cache(conversation_id: str | None) -> None:
     if conversation_id:
-        _APPOINTMENTS_CACHE.pop(conversation_id, None)
+        _CART_CACHE.pop(conversation_id, None)
 
 
-def store_manage(conversation_id: str | None, pending: dict | None) -> None:
-    """Guarda (o limpia, si pending es None) el estado de la gestión de citas
-    en curso para la conversación."""
+def store_catalog_products(
+    conversation_id: str | None,
+    tenant_id: str,
+    products: list[dict],
+) -> None:
+    """Guarda los resultados de search_catalog como 'catálogo conocido' de la
+    conversación, para que el guard anti-alucinación de precios valide los
+    add_to_cart del modelo contra productos reales."""
     if not conversation_id:
         return
-    if pending is None:
-        _MANAGE_CACHE.pop(conversation_id, None)
+    now = _now_ts()
+    entry = _CART_CACHE.get(conversation_id)
+    if not entry or entry.get("tenant_id") != tenant_id:
+        entry = {"items": [], "tenant_id": tenant_id, "products": [], "ts": now}
+        _CART_CACHE[conversation_id] = entry
+    entry["products"] = products or []
+    entry["ts"] = now
+
+
+def get_catalog_products(conversation_id: str | None) -> list[dict]:
+    """Últimos productos conocidos (resultados de search_catalog) de la
+    conversación. Vacío si no se ha buscado nada o expiró el cache."""
+    entry = get_cart_cache(conversation_id)
+    if not entry:
+        return []
+    return entry.get("products") or []
+
+
+def cart_total(cart: dict | None) -> float:
+    """Suma del carrito (price * quantity)."""
+    if not cart:
+        return 0.0
+    return round(
+        sum(
+            _as_float(i.get("price"), 0.0) * _as_int(i.get("quantity"), 0)
+            for i in cart.get("items") or []
+        ),
+        2,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cache de PRODUCTO PENDIENTE (offer desde vitrina/chat, TTL 30 min)
+# ---------------------------------------------------------------------------
+# Cuando un cliente pregunta por UN producto concreto ("Me interesa el producto
+# 'Ventilador' (60.00 USD). ¿Está disponible?") el agente resuelve el producto
+# REAL contra el catálogo y lo guarda como "pendiente de agregar". Un "sí" del
+# cliente a continuación ejecuta add_to_cart DIRECTO con ese producto exacto
+# (product_id/precio reales), sin que el LLM re-liste el catálogo completo
+# (bug: con 500 productos el modelo respondía listando TODO el catálogo).
+#   _PENDING_PRODUCT_CACHE[conversation_id] = {
+#       "tenant_id": ...,
+#       "product": {"id": ..., "name": ..., "price": ..., "currency": ...},
+#       "ts": float,
+#   }
+_PENDING_PRODUCT_CACHE: dict[str, dict] = {}
+_PENDING_PRODUCT_TTL = 1800  # 30 min (mismo que el carrito)
+
+
+def store_pending_product(
+    conversation_id: str | None,
+    tenant_id: str,
+    product: dict[str, Any],
+) -> None:
+    """Guarda el producto REAL que acaba de preguntar el cliente (vitrina o
+    chat) como 'pendiente de confirmación' de la conversación. El siguiente
+    mensaje corto afirmativo ("sí") lo agregará al carrito con sus datos
+    exactos. Sin conversation_id no hace nada."""
+    if not conversation_id:
         return
-    _MANAGE_CACHE[conversation_id] = {"pending": pending, "ts": _now_ts()}
-    for cid, entry in list(_MANAGE_CACHE.items()):
-        if _now_ts() - entry["ts"] > _MANAGE_CACHE_TTL:
-            _MANAGE_CACHE.pop(cid, None)
+    if not product or not product.get("id"):
+        return
+    _PENDING_PRODUCT_CACHE[conversation_id] = {
+        "tenant_id": tenant_id,
+        "product": product,
+        "ts": _now_ts(),
+    }
 
 
-def get_manage_pending(conversation_id: str | None) -> dict | None:
+def get_pending_product(conversation_id: str | None) -> dict | None:
+    """Producto pendiente de la conversación (None si no hay o expiró o
+    pertenece a otro tenant)."""
     if not conversation_id:
         return None
-    entry = _MANAGE_CACHE.get(conversation_id)
+    entry = _PENDING_PRODUCT_CACHE.get(conversation_id)
     if not entry:
         return None
-    if _now_ts() - entry["ts"] > _MANAGE_CACHE_TTL:
-        _MANAGE_CACHE.pop(conversation_id, None)
+    if _now_ts() - entry.get("ts", 0) > _PENDING_PRODUCT_TTL:
+        _PENDING_PRODUCT_CACHE.pop(conversation_id, None)
         return None
-    return entry.get("pending")
+    return entry.get("product")
 
 
+def clear_pending_product(conversation_id: str | None) -> None:
+    if conversation_id:
+        _PENDING_PRODUCT_CACHE.pop(conversation_id, None)
 
+
+# ---------------------------------------------------------------------------
+# Cache de estado de CHECKOUT (datos logísticos acumulados, TTL 30 min)
+# ---------------------------------------------------------------------------
+# Persistencia de datos acumulados del flujo de pago: nombre, método de pago y
+# forma de entrega que el cliente YA haya proporcionado en mensajes ANTERIORES
+# de la misma conversación. El agente TIENE PROHIBIDO volver a pedir un dato que
+# ya se sabe (anti-amnesia checkout). El carrito _CART_CACHE NO se toca aquí:
+# solo se guarda la LOGÍSTICA del pedido; los ítems son intocables salvo que el
+# usuario pida explícitamente vaciarlos o que checkout_order tenga éxito.
+#   _CHECKOUT_STATE_CACHE[conversation_id] = {
+#       "tenant_id": ...,
+#       "name": ...,
+#       "payment": "PAGO_MOVIL"|"ZELLE"|"EFECTIVO",
+#       "delivery": "PICKUP"|"HOME",
+#       "ts": float,
+#   }
+_CHECKOUT_STATE_CACHE: dict[str, dict] = {}
+_CHECKOUT_STATE_TTL = 1800  # 30 min (mismo que el carrito)
+
+
+def store_checkout_state(
+    conversation_id: str | None,
+    tenant_id: str,
+    name: str | None = None,
+    payment: str | None = None,
+    delivery: str | None = None,
+) -> None:
+    """Acumula (merge) los datos logísticos confirmados del checkout en memoria.
+    Solo escribe sobre campos con valor: un dato ya guardado nunca se pisa con
+    None, así un turno que no lo menciona no lo "olvida"."""
+    if not conversation_id:
+        return
+    now = _now_ts()
+    entry = _CHECKOUT_STATE_CACHE.get(conversation_id)
+    if not entry or entry.get("tenant_id") != tenant_id:
+        entry = {
+            "tenant_id": tenant_id,
+            "name": None,
+            "payment": None,
+            "delivery": None,
+            "ts": now,
+        }
+        _CHECKOUT_STATE_CACHE[conversation_id] = entry
+    if name:
+        entry["name"] = name
+    if payment:
+        entry["payment"] = payment
+    if delivery:
+        entry["delivery"] = delivery
+    entry["ts"] = now
+
+
+def get_checkout_state(conversation_id: str | None) -> dict | None:
+    """Estado logístico acumulado del checkout, o None si no hay / expiró."""
+    if not conversation_id:
+        return None
+    entry = _CHECKOUT_STATE_CACHE.get(conversation_id)
+    if not entry:
+        return None
+    if _now_ts() - entry.get("ts", 0) > _CHECKOUT_STATE_TTL:
+        _CHECKOUT_STATE_CACHE.pop(conversation_id, None)
+        return None
+    return entry
+
+
+def clear_checkout_state(conversation_id: str | None) -> None:
+    if conversation_id:
+        _CHECKOUT_STATE_CACHE.pop(conversation_id, None)
+
+
+def reset_checkout_field(conversation_id: str | None, field: str) -> None:
+    """Limpia UN campo del estado de checkout (p.ej. payment tras un 422 de
+    método inválido) sin borrar el resto de datos logísticos acumulados."""
+    if not conversation_id:
+        return
+    entry = _CHECKOUT_STATE_CACHE.get(conversation_id)
+    if not entry:
+        return
+    if field in entry:
+        entry[field] = None
+        entry["ts"] = _now_ts()
+
+
+# ---------------------------------------------------------------------------
+# Cache del último código ORD-XXXX mencionado/consultado en la conversación.
+# Permite que frases como "cancélalo" o "muéstramelo de nuevo" apliquen sobre
+# el último pedido referenciado sin que el cliente tenga que reescribir el
+# código. TTL 30 min (mismo criterio que el carrito y el estado de checkout).
+# ---------------------------------------------------------------------------
+_LAST_ORDER_CACHE: dict[str, dict] = {}
+_LAST_ORDER_TTL = 1800  # 30 min
+
+
+def store_last_order_code(
+    conversation_id: str | None,
+    order_code: str,
+    status: str | None = None,
+) -> None:
+    if not conversation_id or not order_code:
+        return
+    _LAST_ORDER_CACHE[conversation_id] = {
+        "code": order_code,
+        "status": status,
+        "ts": _now_ts(),
+    }
+
+
+def get_last_order_code(conversation_id: str | None) -> str | None:
+    if not conversation_id:
+        return None
+    entry = _LAST_ORDER_CACHE.get(conversation_id)
+    if not entry:
+        return None
+    if _now_ts() - entry.get("ts", 0) > _LAST_ORDER_TTL:
+        _LAST_ORDER_CACHE.pop(conversation_id, None)
+        return None
+    return entry.get("code")
+
+
+def clear_last_order_code(conversation_id: str | None) -> None:
+    if conversation_id:
+        _LAST_ORDER_CACHE.pop(conversation_id, None)
+
+
+def clear_agent_caches(conversation_id: str | None) -> None:
+    clear_cart_cache(conversation_id)
+    clear_slots_cache(conversation_id)
+    clear_checkout_state(conversation_id)
+    clear_services_cache(conversation_id)
+    clear_last_order_code(conversation_id)
+    clear_pending_product(conversation_id)
+
+
+def _purge_expired() -> None:
+    now = _now_ts()
+    for cid, entry in list(_CART_CACHE.items()):
+        if now - entry["ts"] > _CART_CACHE_TTL:
+            _CART_CACHE.pop(cid, None)
+    for cid, entry in list(_SLOT_CACHE.items()):
+        if now - entry.get("ts", 0) > _SLOT_CACHE_TTL:
+            _SLOT_CACHE.pop(cid, None)
+    for cid, entry in list(_CHECKOUT_STATE_CACHE.items()):
+        if now - entry.get("ts", 0) > _CHECKOUT_STATE_TTL:
+            _CHECKOUT_STATE_CACHE.pop(cid, None)
+    for cid, entry in list(_SERVICES_CACHE.items()):
+        if now - entry.get("ts", 0) > _SERVICES_CACHE_TTL:
+            _SERVICES_CACHE.pop(cid, None)
+    for cid, entry in list(_LAST_ORDER_CACHE.items()):
+        if now - entry.get("ts", 0) > _LAST_ORDER_TTL:
+            _LAST_ORDER_CACHE.pop(cid, None)
+    for cid, entry in list(_PENDING_PRODUCT_CACHE.items()):
+        if now - entry.get("ts", 0) > _PENDING_PRODUCT_TTL:
+            _PENDING_PRODUCT_CACHE.pop(cid, None)
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Dispatcher de tools
+# ---------------------------------------------------------------------------
 async def execute_tool(
     tool_name: str,
     arguments: dict[str, Any],
@@ -287,11 +1018,20 @@ async def execute_tool(
     http_client: httpx.AsyncClient,
     customer_phone: str | None = None,
     customer_id: str | None = None,
+    conversation_id: str | None = None,
+    tenant_tz: str | None = None,
 ) -> dict[str, Any]:
     start = time.monotonic()
     try:
         result = await _dispatch(
-            tool_name, arguments, tenant_id, http_client, customer_phone, customer_id
+            tool_name,
+            arguments,
+            tenant_id,
+            http_client,
+            conversation_id,
+            customer_phone,
+            customer_id,
+            tenant_tz,
         )
         elapsed = int((time.monotonic() - start) * 1000)
         return {"result": result, "duration_ms": elapsed, "error": None}
@@ -306,221 +1046,783 @@ async def _dispatch(
     args: dict[str, Any],
     tenant_id: str,
     client: httpx.AsyncClient,
+    conversation_id: str | None = None,
     customer_phone: str | None = None,
     customer_id: str | None = None,
+    tenant_tz: str | None = None,
 ) -> dict[str, Any]:
     if tool_name == "get_services_and_staff":
-        return await _get_services_and_staff(tenant_id, client, args.get("rubro"))
+        return await _get_services_and_staff(tenant_id, client)
     elif tool_name == "check_availability":
-        return await _check_availability(tenant_id, args, client)
+        return await _check_availability(tenant_id, args, client, conversation_id, tenant_tz)
     elif tool_name == "create_appointment":
-        return await _create_appointment(tenant_id, args, client, customer_phone)
+        return await _create_appointment(
+            tenant_id, args, client, conversation_id, customer_phone
+        )
     elif tool_name == "get_customer_appointments":
-        return await _get_customer_appointments(tenant_id, customer_id, client, args)
+        return await _get_customer_appointments(
+            tenant_id, args, client, conversation_id, customer_phone, customer_id
+        )
     elif tool_name == "reschedule_or_cancel_appointment":
-        return await _reschedule_or_cancel(tenant_id, args, client, customer_id)
+        return await _reschedule_or_cancel_appointment(
+            tenant_id, args, client, conversation_id, customer_phone, customer_id
+        )
+    elif tool_name == "search_catalog":
+        return await _search_catalog(tenant_id, args, client)
+    elif tool_name == "add_to_cart":
+        return _add_to_cart(args, tenant_id, conversation_id)
+    elif tool_name == "checkout_order":
+        return await _checkout_order(
+            tenant_id, args, client, conversation_id, customer_phone, customer_id
+        )
+    elif tool_name == "get_order":
+        return await _get_order(tenant_id, args, client, customer_phone, tenant_tz)
+    elif tool_name == "modify_order":
+        return await _modify_order(tenant_id, args, client, customer_phone)
+    elif tool_name == "cancel_order":
+        return await _cancel_order(tenant_id, args, client, customer_phone)
     else:
         raise ValueError(f"Unknown tool: {tool_name}")
 
 
-async def _get_services_and_staff(tenant_id: str, client: httpx.AsyncClient, rubro: str | None = None) -> dict:
-    params = {"rubro": rubro} if rubro else {}
-    svc_resp = await client.get(f"/tenants/{tenant_id}/services", params=params)
-    staff_resp = await client.get(f"/tenants/{tenant_id}/staff", params=params)
+# ---------------------------------------------------------------------------
+# Tools de AGENDA (world services/hybrid)
+# ---------------------------------------------------------------------------
+def _safe_urlencode(value: Any) -> str:
+    from urllib.parse import urlencode
 
-    return {
-        "services": svc_resp.json() if svc_resp.status_code == 200 else [],
-        "staff": staff_resp.json() if staff_resp.status_code == 200 else [],
-    }
+    return urlencode({"": value})[1:]
+
+
+async def _get_services_and_staff(
+    tenant_id: str,
+    client: httpx.AsyncClient,
+) -> dict:
+    try:
+        services_resp, staff_resp = await _get_json_pair(
+            client, f"/tenants/{tenant_id}/services", f"/tenants/{tenant_id}/staff"
+        )
+    except httpx.TimeoutException:
+        return {"error": {"code": "catalog_timeout", "detail": "La consulta tardó demasiado."}}
+    except httpx.RequestError:
+        return {"error": {"code": "catalog_unreachable", "detail": "Servicio de agenda no disponible."}}
+
+    services = _extract_list(services_resp, "services")
+    staff = _extract_list(staff_resp, "staff")
+    return {"services": services, "staff": staff, "total_services": len(services)}
+
+
+async def _get_json_pair(
+    client: httpx.AsyncClient, *paths: str
+) -> tuple[Any, ...]:
+    import asyncio
+
+    async def _one(path: str):
+        resp = await client.get(path, timeout=20.0)
+        try:
+            return resp.json() or {}
+        except ValueError:
+            return {}
+        except AttributeError:
+            return {}
+
+    return await asyncio.gather(*[_one(p) for p in paths])
+
+
+def _extract_list(data: Any, key: str) -> list[dict]:
+    if isinstance(data, dict):
+        value = data.get(key)
+        if isinstance(value, list):
+            return value
+    if isinstance(data, list):
+        return data
+    return []
 
 
 async def _check_availability(
-    tenant_id: str, args: dict, client: httpx.AsyncClient
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    tenant_tz: str | None = None,
 ) -> dict:
-    payload = {
-        "service_id": args["service_id"],
-        "date": args["date"],
-    }
-    if args.get("staff_id"):
-        payload["staff_id"] = args["staff_id"]
+    service_id = str(args.get("service_id") or "").strip()
+    date = str(args.get("date") or "").strip()
+    staff_id = str(args.get("staff_id") or "").strip() or None
 
-    resp = await client.post(f"/tenants/{tenant_id}/availability", json=payload)
+    if not service_id or not date:
+        return {"error": {"code": "missing_args", "detail": "service_id y date son obligatorios."}}
+
+    payload: dict[str, Any] = {"service_id": service_id, "date": date}
+    if staff_id:
+        payload["staff_id"] = staff_id
+
+    try:
+        resp = await client.post(f"/tenants/{tenant_id}/availability", json=payload, timeout=20.0)
+    except httpx.TimeoutException:
+        logger.warning("check_availability timeout tenant=%s", tenant_id)
+        return {"error": {"code": "availability_timeout", "detail": "La consulta de horarios tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("check_availability request error: %s", exc)
+        return {"error": {"code": "availability_unreachable", "detail": "No se pudo consultar la disponibilidad."}}
+
     if resp.status_code != 200:
-        return {"error": resp.text}
+        body = _safe_json(resp)
+        return {
+            "error": {
+                "code": "availability_error",
+                "detail": body.get("detail") or body.get("message") or f"Error {resp.status_code}.",
+            }
+        }
 
-    data = resp.json()
-    slots = data.get("slots") or []
-    # Maintener el slot original (staff_id + start_time) para create_appointment
-    # y agregar un índice legible para que el modelo presente
-    # "1. 9:00am", "2. 10:00am", etc.
-    numbered = []
-    for idx, slot in enumerate(slots, start=1):
-        entry = dict(slot)
-        entry["index"] = idx
-        numbered.append(entry)
+    data = _safe_json(resp)
+    slots = data.get("slots") if isinstance(data, dict) else []
+    if not isinstance(slots, list):
+        slots = []
 
-    return {"date": data.get("date"), "slots": numbered}
+    # Único set de horarios validables para esta conversación (Slot Guard).
+    # Se cachean los slots RAW (start_time original en Z): el atajo determinista
+    # y el Slot Guard trabajan matemáticamente en UTC, libre de nebulosas de tz.
+    store_slots(conversation_id, tenant_id, service_id, staff_id, date, slots)
+
+    # Capa de presentación: al LLM se le "mastica" la hora en zona local del
+    # tenant (friendly_local_time) para que se la muestre al humano. El slot
+    # original NO se modifica; solo se decora la copia que ve el modelo.
+    # AMBOS listados (este y el cache) comparten el MISMO orden cronológico ASC
+    # en UTC: la numeración que el LLM presenta al cliente ("1.", "2.", ...)
+    # debe ser idéntica a los índices del cache que usa el atajo determinista.
+    tz = tenant_tz or "UTC"
+    ordered = sorted(
+        slots,
+        key=lambda s: _parse_iso_utc(str(s.get("start_time") or "")) or 0,
+    )
+    display_slots: list[dict] = []
+    for slot in ordered:
+        decorated = dict(slot)
+        decorated["friendly_local_time"] = _friendly_local_time(
+            str(slot.get("start_time") or ""), tz
+        )
+        display_slots.append(decorated)
+
+    return {
+        "service_id": service_id,
+        "date": date,
+        "staff_id": staff_id,
+        "slots": display_slots,
+        "total_slots": len(slots),
+    }
 
 
 async def _create_appointment(
-    tenant_id: str, args: dict, client: httpx.AsyncClient, customer_phone: str | None = None
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None,
 ) -> dict:
-    # Si el modelo no incluye el teléfono (o lo pone vacío), se rellena con el
-    # teléfono conocido del request. Evita que el agente invente el número.
-    if not args.get("customer_phone") and customer_phone:
-        args["customer_phone"] = customer_phone
+    customer_name = str(args.get("customer_name") or "").strip()
+    service_id = str(args.get("service_id") or "").strip()
+    staff_id = str(args.get("staff_id") or "").strip()
+    datetime_start = str(args.get("datetime_start") or "").strip()
+    phone = str(customer_phone or "").strip()
 
-    datetime_start = args["datetime_start"]
-    # Los slots de check_availability vienen en UTC (offset +00:00). Si el modelo
-    # manda un datetime naive, lo interpretamos como UTC para que Laravel no lo
-    # convierta usando la TZ de la app (America/Caracas) y lo saque del
-    # horario del staff.
-    if isinstance(datetime_start, str) and not _has_timezone(datetime_start):
-        datetime_start = f"{datetime_start}+00:00"
+    if not customer_name or not service_id or not staff_id or not datetime_start:
+        return {"error": {"code": "missing_args", "detail": "Faltan datos obligatorios para agendar."}}
+    if _datetime_start_matches_stored_slots(conversation_id, service_id, staff_id, datetime_start) is False:
+        return {
+            "error": {
+                "code": "slot_not_available",
+                "detail": "La hora elegida no es un hueco libre REAL. Consulta check_availability primero.",
+            }
+        }
 
-    payload = {
-        "customer_phone": args["customer_phone"],
-        "customer_name": args["customer_name"],
-        "service_id": args["service_id"],
-        "staff_id": args["staff_id"],
+    payload: dict[str, Any] = {
+        "customer_phone": phone,
+        "customer_name": customer_name,
+        "service_id": service_id,
+        "staff_id": staff_id,
         "datetime_start": datetime_start,
     }
     if args.get("notes"):
-        payload["notes"] = args["notes"]
-    if args.get("urgency_level"):
-        payload["urgency_level"] = args["urgency_level"]
+        payload["notes"] = str(args.get("notes"))
+    urgency = str(args.get("urgency_level") or "NORMAL").upper()
+    payload["urgency_level"] = urgency if urgency in _URGENCY_LEVELS else "NORMAL"
 
-    resp = await client.post(f"/tenants/{tenant_id}/appointments", json=payload)
-    return resp.json() if resp.status_code in (200, 201) else {"error": resp.text}
+    try:
+        resp = await client.post(f"/tenants/{tenant_id}/appointments", json=payload, timeout=20.0)
+    except httpx.TimeoutException:
+        logger.warning("create_appointment timeout tenant=%s", tenant_id)
+        return {"error": {"code": "appointment_timeout", "detail": "La confirmación tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("create_appointment request error: %s", exc)
+        return {"error": {"code": "appointment_unreachable", "detail": "No se pudo conectar con el sistema de citas."}}
+
+    body = _safe_json(resp)
+
+    if resp.status_code in (200, 201):
+        # Slot consumido: no se puede reservar el mismo hueco dos veces en la conversación.
+        consume_slot(conversation_id, datetime_start, staff_id)
+        return {
+            "done": True,
+            "appointment": body,
+            "appointment_id": body.get("id"),
+            "booking_code": body.get("booking_code"),
+            "status": body.get("status", "PENDING_PAYMENT"),
+        }
+
+    code = body.get("code") if isinstance(body, dict) else None
+    detail = body.get("detail") or body.get("message") or body.get("error") or f"Error {resp.status_code}."
+    if resp.status_code == 409:
+        return {"error": {"code": "booking_conflict", "detail": detail}}
+    if resp.status_code == 403:
+        return {"error": {"code": "forbidden", "detail": detail}}
+    return {"error": {"code": code or "appointment_error", "detail": detail}}
 
 
 async def _get_customer_appointments(
-    tenant_id: str, customer_id: str | None, client: httpx.AsyncClient, args: dict
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None,
+    customer_id: str | None,
 ) -> dict:
-    if not customer_id:
-        return {
-            "appointments": [],
-            "total": 0,
-            "error": {
-                "code": "missing_customer",
-                "detail": "No se conoce el customer_id de esta conversación. No es posible listar las citas del cliente.",
-            },
-        }
+    cid = str(customer_id or args.get("customer_id") or "me").strip()
+    phone = str(customer_phone or args.get("customer_phone") or "").strip()
+    params: dict[str, Any] = {}
+    if phone:
+        params["phone"] = phone
+    if args.get("future_only") is not None:
+        params["future_only"] = "1" if args.get("future_only") else "0"
+    if args.get("status"):
+        params["status"] = str(args.get("status"))
 
-    params = {}
-    # future_only es opt-in: sólo se envía "1" cuando se pide explícitamente.
-    # NO enviar "false" (Laravel rechaza 422 la cadena "false"; "0"/omitido =
-    # devuelve todas las citas, que es lo que queremos al gestionarlas).
-    if args.get("future_only"):
-        params["future_only"] = "1"
+    path = f"/tenants/{tenant_id}/customers/{cid}/appointments"
+    try:
+        resp = await client.get(path, params=params, timeout=20.0)
+    except httpx.TimeoutException:
+        return {"error": {"code": "list_timeout", "detail": "La consulta de citas tardó demasiado."}}
+    except httpx.RequestError:
+        return {"error": {"code": "list_unreachable", "detail": "No se pudo consultar las citas."}}
 
-    resp = await client.get(
-        f"/tenants/{tenant_id}/customers/{customer_id}/appointments", params=params
-    )
     if resp.status_code != 200:
+        body = _safe_json(resp)
+        if resp.status_code == 404:
+            return {
+                "appointments": [],
+                "total": 0,
+                "error": {
+                    "code": "customer_not_found",
+                    "detail": body.get("detail") or "No se encontraron citas para este cliente.",
+                },
+            }
+        return {"appointments": [], "total": 0, "error": {"code": "list_error", "detail": body.get("detail") or f"Error {resp.status_code}."}}
+
+    data = _safe_json(resp)
+    appointments = data.get("appointments") if isinstance(data, dict) else []
+    if not isinstance(appointments, list):
+        appointments = []
+    return {"appointments": appointments, "total": len(appointments)}
+
+
+async def _reschedule_or_cancel_appointment(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None,
+    customer_id: str | None,
+) -> dict:
+    appointment_id = str(args.get("appointment_id") or "").strip()
+    action = str(args.get("action") or "").upper().strip()
+    cid = str(customer_id or "me").strip()
+    phone = str(customer_phone or "").strip()
+
+    if not appointment_id or action not in _APPOINTMENT_ACTIONS:
+        return {"error": {"code": "missing_args", "detail": "appointment_id y action son obligatorios (RESCHEDULE|CANCEL)."}}
+
+    path = f"/appointments/{appointment_id}"
+    params: dict[str, str] = {"customer_id": cid}
+    if phone and cid == "me":
+        params["phone"] = phone
+
+    if action == "CANCEL":
+        reason = str(args.get("reason") or "").strip()
+        if reason:
+            params["reason"] = reason
         try:
-            body = resp.json()
-        except Exception:
-            body = {}
+            resp = await client.delete(path, params=params, timeout=20.0)
+        except httpx.TimeoutException:
+            return {"error": {"code": "cancel_timeout", "detail": "La cancelación tardó demasiado."}}
+        except httpx.RequestError:
+            return {"error": {"code": "cancel_unreachable", "detail": "No se pudo conectar con el sistema de citas."}}
+
+        body = _safe_json(resp)
+        if resp.status_code in (200, 202, 204):
+            return {"done": True, "action": "CANCEL", "appointment": body if isinstance(body, dict) else {}}
+        return _problem_from_body(resp, body, "cancel_error")
+
+    # RESCHEDULE
+    new_start = str(args.get("new_datetime_start") or "").strip()
+    new_staff = str(args.get("new_staff_id") or "").strip()
+
+    if _datetime_start_matches_stored_slots(conversation_id, None, new_staff or None, new_start) is False:
         return {
-            "appointments": [],
+            "error": {
+                "code": "slot_not_available",
+                "detail": "El nuevo horario no es un hueco libre REAL. Consulta check_availability primero.",
+            }
+        }
+
+    payload: dict[str, Any] = {"new_datetime_start": new_start}
+    if new_staff:
+        payload["new_staff_id"] = new_staff
+
+    try:
+        resp = await client.patch(path, params=params, json=payload, timeout=20.0)
+    except httpx.TimeoutException:
+        return {"error": {"code": "reschedule_timeout", "detail": "El reagendamiento tardó demasiado."}}
+    except httpx.RequestError:
+        return {"error": {"code": "reschedule_unreachable", "detail": "No se pudo conectar con el sistema de citas."}}
+
+    body = _safe_json(resp)
+    if resp.status_code in (200, 201):
+        consume_slot(conversation_id, new_start, new_staff or None)
+        return {
+            "done": True,
+            "action": "RESCHEDULE",
+            "appointment": body,
+            "appointment_id": body.get("id") or appointment_id,
+            "status": body.get("status", "RESCHEDULED"),
+        }
+    return _problem_from_body(resp, body, "reschedule_error")
+
+
+def _problem_from_body(
+    resp: httpx.Response, body: Any, default_code: str
+) -> dict:
+    code = body.get("code") if isinstance(body, dict) else None
+    detail = (
+        body.get("detail") or body.get("message") or body.get("error") or f"Error {resp.status_code}."
+    )
+    if resp.status_code == 409:
+        return {"error": {"code": "booking_conflict", "detail": detail}}
+    if resp.status_code == 403:
+        return {"error": {"code": "forbidden", "detail": detail}}
+    if resp.status_code == 422:
+        return {"error": {"code": "booking_rule_violation", "detail": detail}}
+    return {"error": {"code": code or default_code, "detail": detail}}
+
+
+def _safe_json(resp: httpx.Response) -> Any:
+    try:
+        return resp.json() or {}
+    except (ValueError, AttributeError):
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Tools de E-COMMERCE (world retail/hybrid)
+# ---------------------------------------------------------------------------
+async def _search_catalog(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+) -> dict:
+    query = str(args.get("query_text") or "").strip()
+    params: dict[str, str] = {}
+    if query:
+        params["q"] = query
+    category = args.get("category")
+    if category:
+        params["category"] = str(category)
+
+    try:
+        resp = await client.get(
+            f"/tenants/{tenant_id}/catalog/search", params=params, timeout=20.0
+        )
+    except httpx.TimeoutException:
+        logger.warning("search_catalog timeout for tenant=%s q=%r", tenant_id, query)
+        return {
+            "products": [],
             "total": 0,
             "error": {
-                "code": _problem_code(body, resp.status_code, "LIST"),
-                "detail": body.get("detail") or f"Error {resp.status_code} al listar citas.",
+                "code": "catalog_timeout",
+                "detail": "La búsqueda tardó demasiado. Intenta de nuevo.",
+            },
+        }
+    except httpx.RequestError as exc:
+        logger.warning("search_catalog request error: %s", exc)
+        return {
+            "products": [],
+            "total": 0,
+            "error": {
+                "code": "catalog_unreachable",
+                "detail": "El catálogo no está disponible en este momento.",
             },
         }
 
-    data = resp.json() or {}
+    if resp.status_code == 200:
+        data = _safe_json(resp)
+        products = data.get("products") if isinstance(data, dict) else data
+        if not isinstance(products, list):
+            products = []
+        return {"products": products, "total": len(products), "query": query}
+
+    if resp.status_code == 404:
+        # Sin coincidencias: búsqueda semántica devuelve vacío/404.
+        return {"products": [], "total": 0, "query": query}
+
     return {
-        "appointments": data.get("appointments") or [],
-        "total": data.get("total", 0),
+        "products": [],
+        "total": 0,
+        "error": {
+            "code": "catalog_error",
+            "detail": _safe_json(resp).get("detail") or f"Error {resp.status_code} buscando en el catálogo.",
+        },
     }
 
 
-def _problem_code(body: dict, status: int, action: str) -> str:
-    """Deriva un código de error estable a partir del body problem+json que
-    devuelve Laravel (o del status HTTP como fallback)."""
-    type_uri = str(body.get("type") or "")
-    if "already-cancelled" in type_uri:
-        return "already_cancelled"
-    if "cancellation-window" in type_uri:
-        return "cancellation_window"
-    if "booking-conflict" in type_uri:
-        return "booking_conflict"
-    if "booking-rule-violation" in type_uri:
-        errors = body.get("errors") or {}
-        if errors.get("code") == "PAST_APPOINTMENT":
-            return "past_appointment"
-        return "booking_conflict"
-    if "customer-not-found" in type_uri:
-        return "customer_not_found"
-    if "forbidden" in type_uri:
-        return "forbidden"
-    if status == 409:
-        return "already_cancelled" if action == "CANCEL" else "booking_conflict"
-    if status == 422:
-        return "cancellation_window" if action == "CANCEL" else "booking_conflict"
-    if status == 403:
-        return "forbidden"
-    if status == 404:
-        return "not_found"
-    return "unknown"
-
-
-async def _reschedule_or_cancel(
-    tenant_id: str, args: dict, client: httpx.AsyncClient, customer_id: str | None = None
+def _add_to_cart(
+    args: dict[str, Any],
+    tenant_id: str,
+    conversation_id: str | None,
 ) -> dict:
-    action = args["action"]
-    appt_id = args["appointment_id"]
+    item = {
+        "product_id": args.get("product_id"),
+        "product_name": str(args.get("product_name") or "Producto"),
+        "quantity": args.get("quantity") or 1,
+        "price": args.get("price") or 0,
+        "notes": str(args.get("notes") or ""),
+    }
+    cart = add_to_cart_cache(conversation_id, tenant_id, item) or {
+        "items": [],
+        "ts": _now_ts(),
+    }
+    return {
+        "added": item,
+        "cart": cart or {"items": []},
+        "total": cart_total(cart or {}),
+        "items_count": len((cart or {}).get("items") or []),
+    }
 
-    # Ownership: Laravel valida que la cita pertenezca a este customer.
-    params = {"customer_id": customer_id} if customer_id else {}
 
-    if action == "RESCHEDULE":
-        payload = {"new_datetime_start": args["new_datetime_start"]}
-        resp = await client.patch(f"/appointments/{appt_id}", json=payload, params=params)
-    elif action == "CANCEL":
-        resp = await client.delete(f"/appointments/{appt_id}", params=params)
-    else:
-        raise ValueError(f"Invalid action: {action}")
-
-    if resp.status_code == 204:
+async def _checkout_order(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None = None,
+    customer_id: str | None = None,
+) -> dict:
+    cart = get_cart_cache(conversation_id)
+    items = (cart or {}).get("items") or []
+    if not items:
         return {
-            "action": action,
-            "done": True,
-            "appointment_id": appt_id,
-            "status": "CANCELLED",
+            "done": False,
+            "error": {
+                "code": "empty_cart",
+                "detail": "El carrito está vacío. Agrega productos a tu pedido antes de finalizar.",
+            },
         }
 
-    if resp.status_code in (200, 201):
-        try:
-            body = resp.json() or {}
-        except Exception:
-            body = {}
+    payment_method = str(args.get("payment_method") or "").strip().upper()
+    if payment_method not in _PAYMENT_METHODS:
         return {
-            "action": action,
-            "done": True,
-            "appointment_id": body.get("appointment_id") or body.get("id") or appt_id,
-            "new_start_time": body.get("start_time"),
-            "status": body.get("status", "CANCELLED" if action == "CANCEL" else "CONFIRMED"),
+            "done": False,
+            "error": {
+                "code": "invalid_payment_method",
+                "detail": f"El método de pago debe ser uno de: {', '.join(_PAYMENT_METHODS)}.",
+            },
+        }
+
+    delivery_address = str(args.get("delivery_address") or "PICKUP").strip()
+    fulfillment_type = str(args.get("fulfillment_type") or "").strip().upper()
+    if not fulfillment_type:
+        fulfillment_type = "PICKUP" if delivery_address.upper() == "PICKUP" else "DELIVERY"
+
+    payload = {
+        "customer_name": str(args.get("customer_name") or "").strip(),
+        "customer_phone": customer_phone or None,
+        "customer_id": customer_id or None,
+        "delivery_address": delivery_address,
+        "fulfillment_type": fulfillment_type,
+        "payment_method": payment_method,
+        "items": items,
+        "total": cart_total(cart),
+    }
+    if not payload["customer_name"]:
+        return {
+            "done": False,
+            "error": {
+                "code": "missing_customer_name",
+                "detail": "Falta el nombre del cliente para crear la orden.",
+            },
         }
 
     try:
-        body = resp.json() or {}
-    except Exception:
-        body = {}
+        resp = await client.post(
+            f"/tenants/{tenant_id}/orders", json=payload, timeout=20.0
+        )
+    except httpx.TimeoutException:
+        logger.warning("checkout_order timeout for tenant=%s", tenant_id)
+        return {
+            "done": False,
+            "error": {
+                "code": "order_timeout",
+                "detail": "El pedido tardó demasiado en confirmarse. Intenta de nuevo.",
+            },
+        }
+    except httpx.RequestError as exc:
+        logger.warning("checkout_order request error: %s", exc)
+        return {
+            "done": False,
+            "error": {
+                "code": "order_unreachable",
+                "detail": "No se pudo conectar con el sistema de pedidos.",
+            },
+        }
+
+    if resp.status_code in (200, 201):
+        data = _safe_json(resp)
+        clear_cart_cache(conversation_id)
+        clear_checkout_state(conversation_id)
+        order_id = data.get("id") or data.get("order_id")
+        return {
+            "done": True,
+            "order": data,
+            "order_id": order_id,
+            "order_number": data.get("order_number"),
+            "status": data.get("status", "PENDING"),
+            "total": data.get("total", payload.get("total")),
+        }
+
     return {
-        "action": action,
         "done": False,
-        "appointment_id": appt_id,
         "error": {
-            "code": _problem_code(body, resp.status_code, action),
-            "detail": body.get("detail")
-            or (
-                "La cita ya estaba cancelada."
-                if action == "CANCEL" and resp.status_code == 409
-                else "No se pudo completar la acción sobre la cita."
-            ),
+            "code": "order_error",
+            "detail": _safe_json(resp).get("detail") or f"Error {resp.status_code} creando la orden.",
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Gestión de pedidos existentes (get_order / modify_order / cancel_order)
+# ---------------------------------------------------------------------------
+# El cliente compra, recibe su confirmación con un código ORD-XXXX (nunca un
+# UUID interno) y luego puede consultar/modificar/cancelar SU pedido. El
+# teléfono (customer_phone) viaja como query param/body para verificar
+# ownership en Laravel (403 order_forbidden si el pedido es de otro cliente).
+# El estado PENDING (±24h) es el único modificable; PAID/LOCKED/CANCELLED
+# devuelven 409 order_not_modifiable y NO se cambia nada.
+
+_ORDER_NUMBER_RE = re.compile(r"^ORD-\d{1,6}$")
+
+
+def _normalize_order_number(args: dict[str, Any]) -> str:
+    value = str(args.get("order_number") or "").strip().upper()
+    # ORD-0001 / ord-001 / ORD 0001 → normaliza a ORD-XXXX
+    parts = re.split(r"[^A-Z0-9]", value)
+    nums = "".join(p for p in parts[1:] if p.isdigit())
+    if not nums:
+        return ""
+    return f"ORD-{nums}"
+
+
+def _owner_payload(customer_phone: str | None) -> dict[str, Any]:
+    phone = _normalize_phone_digits(customer_phone)
+    return {"customer_phone": phone} if phone else {}
+
+
+def _normalize_phone_digits(phone: str | None) -> str:
+    return "".join(ch for ch in (phone or "") if ch.isdigit())
+
+
+def _order_problem_response(
+    resp: httpx.Response, fallback_code: str
+) -> dict[str, Any]:
+    data = _safe_json(resp)
+    errors = data.get("errors") or {} if isinstance(data, dict) else {}
+    code = (
+        errors.get("code")
+        if isinstance(errors, dict) and errors.get("code")
+        else fallback_code
+    )
+    return {
+        "done": False,
+        "error": {
+            "code": code,
+            "detail": data.get("detail") or "",
+            "http_status": resp.status_code,
+        },
+    }
+
+
+def _order_summary(data: dict[str, Any]) -> dict[str, Any]:
+    """Proyección amable de una orden: evita exponer ids internos al cliente.
+    El consumo real (logs del agente) sí tiene la orden cruda via `order`."""
+    items = data.get("items") or []
+    return {
+        "order_number": data.get("order_number"),
+        "status": data.get("status"),
+        "fulfillment_type": data.get("fulfillment_type"),
+        "delivery_address": data.get("delivery_address"),
+        "payment_method": data.get("payment_method"),
+        "customer_name": data.get("customer_name"),
+        "currency": data.get("currency"),
+        "subtotal": _as_float(data.get("subtotal"), 0.0),
+        "total": _as_float(data.get("total"), 0.0),
+        "expires_at": data.get("expires_at"),
+        "items_count": data.get("items_count"),
+        "items": [
+            {
+                "product_name": it.get("product_name"),
+                "quantity": it.get("quantity"),
+                "unit_price": _as_float(it.get("unit_price"), 0.0),
+                "subtotal": _as_float(it.get("subtotal"), 0.0),
+                "notes": it.get("notes"),
+            }
+            for it in items
+        ],
+    }
+
+
+async def _get_order(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    customer_phone: str | None,
+    tenant_tz: str | None,
+) -> dict:
+    order_number = _normalize_order_number(args)
+    if not order_number:
+        return {
+            "done": False,
+            "error": {
+                "code": "missing_order_number",
+                "detail": "Falta el código del pedido (ORD-XXXX) para consultarlo.",
+            },
+        }
+
+    params = _owner_payload(customer_phone)
+    try:
+        resp = await client.get(
+            f"/tenants/{tenant_id}/orders/{order_number}",
+            params=params,
+            timeout=20.0,
+        )
+    except httpx.TimeoutException:
+        return {"done": False, "error": {"code": "order_timeout", "detail": "La consulta tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("get_order request error: %s", exc)
+        return {"done": False, "error": {"code": "order_unreachable", "detail": "No se pudo consultar el pedido."}}
+
+    if resp.status_code == 200:
+        data = _safe_json(resp)
+        return {"done": True, "order": _order_summary(data)}
+
+    return _order_problem_response(resp, "order_not_found")
+
+
+async def _modify_order(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    customer_phone: str | None,
+) -> dict:
+    order_number = _normalize_order_number(args)
+    if not order_number:
+        return {
+            "done": False,
+            "error": {
+                "code": "missing_order_number",
+                "detail": "Falta el código del pedido (ORD-XXXX) para modificarlo.",
+            },
+        }
+
+    add_items = args.get("add_items") or []
+    remove_items = args.get("remove_items") or []
+
+    add_items = [
+        {
+            "product_id": str(it.get("product_id") or ""),
+            "quantity": max(1, _as_int(it.get("quantity"), 1)),
+            "notes": str(it.get("notes") or "") or None,
+        }
+        for it in add_items
+        if it.get("product_id")
+    ]
+    remove_items = [str(i) for i in remove_items if i]
+
+    if not add_items and not remove_items:
+        return {
+            "done": False,
+            "error": {
+                "code": "order_no_changes",
+                "detail": "No se indicaron productos para agregar ni retirar del pedido.",
+            },
+        }
+
+    payload = {**_owner_payload(customer_phone)}
+    if add_items:
+        payload["add_items"] = add_items
+    if remove_items:
+        payload["remove_items"] = remove_items
+
+    try:
+        resp = await client.patch(
+            f"/tenants/{tenant_id}/orders/{order_number}",
+            json=payload,
+            timeout=20.0,
+        )
+    except httpx.TimeoutException:
+        return {"done": False, "error": {"code": "order_timeout", "detail": "La modificación tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("modify_order request error: %s", exc)
+        return {"done": False, "error": {"code": "order_unreachable", "detail": "No se pudo modificar el pedido."}}
+
+    if resp.status_code == 200:
+        data = _safe_json(resp)
+        return {"done": True, "order": _order_summary(data)}
+
+    return _order_problem_response(resp, "order_update_error")
+
+
+async def _cancel_order(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    customer_phone: str | None,
+) -> dict:
+    order_number = _normalize_order_number(args)
+    if not order_number:
+        return {
+            "done": False,
+            "error": {
+                "code": "missing_order_number",
+                "detail": "Falta el código del pedido (ORD-XXXX) para cancelarlo.",
+            },
+        }
+
+    payload = _owner_payload(customer_phone)
+    reason = str(args.get("reason") or "").strip()
+    if reason:
+        payload["reason"] = reason
+
+    try:
+        resp = await client.post(
+            f"/tenants/{tenant_id}/orders/{order_number}/cancel",
+            json=payload,
+            timeout=20.0,
+        )
+    except httpx.TimeoutException:
+        return {"done": False, "error": {"code": "order_timeout", "detail": "La cancelación tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("cancel_order request error: %s", exc)
+        return {"done": False, "error": {"code": "order_unreachable", "detail": "No se pudo cancelar el pedido."}}
+
+    if resp.status_code == 200:
+        data = _safe_json(resp)
+        return {"done": True, "order": _order_summary(data)}
+
+    return _order_problem_response(resp, "order_cancel_error")

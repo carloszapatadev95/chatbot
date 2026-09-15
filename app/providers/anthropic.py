@@ -6,6 +6,7 @@ Function Calling se llama "tool use" en Anthropic y usa bloques `tool_use`.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from typing import Any
@@ -117,17 +118,26 @@ class AnthropicProvider(LLMProvider):
         if user_message:
             messages.append({"role": "user", "content": user_message})
 
-        create_kwargs = dict(
+        create_kwargs: dict[str, Any] = dict(
             model=self.model_name,
             system=system_prompt,
             messages=messages,
-            tools=anthropic_tools or None,
-            max_tokens=max_output_tokens,
         )
-        if top_p and top_p != 0.95:
-            create_kwargs["top_p"] = top_p
-        else:
+        if anthropic_tools:
+            create_kwargs["tools"] = anthropic_tools
+        if max_output_tokens:
+            create_kwargs["max_tokens"] = max_output_tokens
+
+        # Adaptación a versiones del SDK: `temperature`/`top_p` existen en las
+        # versiones antiguas (<=0.18-era) pero se retiraron de la firma de
+        # messages.create en SDK recientes (>=1.x). Solo se envían si la firma
+        # los acepta, para no romper con ninguna versión.
+        accepted = set(inspect.signature(client.messages.create).parameters)
+        if "temperature" in accepted:
             create_kwargs["temperature"] = temperature
+        if "top_p" in accepted:
+            create_kwargs["top_p"] = top_p
+
         response = await client.messages.create(**create_kwargs)
 
         text = ""

@@ -1,365 +1,210 @@
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
-from app.tools import execute_tool
+from app.tools import (
+    add_to_cart_cache,
+    execute_tool,
+    get_cart_cache,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_cache():
+    from app.tools import _CART_CACHE
+
+    _CART_CACHE.clear()
+    yield
+    _CART_CACHE.clear()
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_get_services_and_staff():
+async def test_search_catalog_ok():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    svc_resp = MagicMock()
-    svc_resp.status_code = 200
-    svc_resp.json.return_value = [
-        {"id": "svc-1", "name": "Limpieza", "duration_minutes": 45, "price": 45.0}
-    ]
-
-    staff_resp = MagicMock()
-    staff_resp.status_code = 200
-    staff_resp.json.return_value = [
-        {"id": "stf-1", "name": "Dra. Elena", "is_active": True}
-    ]
-
-    mock_client.get = AsyncMock(side_effect=[svc_resp, staff_resp])
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {"products": [
+        {"id": "p-1", "name": "Pastillas de freno", "price": 25.0},
+        {"id": "p-2", "name": "Aceite 10w30", "price": 12.0},
+    ]}
+    mock_client.get = AsyncMock(return_value=resp)
 
     result = await execute_tool(
-        "get_services_and_staff", {}, "test-tenant", mock_client
+        "search_catalog", {"query_text": "pastillas"}, "t-1", mock_client
     )
 
     assert result["error"] is None
-    assert result["result"]["services"] is not None
-    assert result["result"]["staff"] is not None
-    assert result["duration_ms"] >= 0
+    assert result["result"]["total"] == 2
+    assert result["result"]["products"][0]["price"] == 25.0
+    _, kwargs = mock_client.get.call_args
+    assert kwargs["params"]["q"] == "pastillas"
+    assert kwargs["timeout"] == 20.0
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_check_availability():
+async def test_search_catalog_404_no_results():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    avail_resp = MagicMock()
-    avail_resp.status_code = 200
-    avail_resp.json.return_value = {
-        "date": "2025-10-25",
-        "slots": [{"staff_id": "stf-1", "start_time": "2025-10-25T10:00:00"}],
-    }
-    mock_client.post = AsyncMock(return_value=avail_resp)
+    resp = MagicMock()
+    resp.status_code = 404
+    mock_client.get = AsyncMock(return_value=resp)
 
     result = await execute_tool(
-        "check_availability",
-        {"service_id": "svc-1", "date": "2025-10-25"},
-        "test-tenant",
-        mock_client,
-    )
-
-    assert result["error"] is None
-    assert "slots" in result["result"]
-
-
-@pytest.mark.asyncio
-async def test_execute_tool_create_appointment():
-    mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    appt_resp = MagicMock()
-    appt_resp.status_code = 201
-    appt_resp.json.return_value = {
-        "id": "appt-123",
-        "status": "CONFIRMED",
-    }
-    mock_client.post = AsyncMock(return_value=appt_resp)
-
-    result = await execute_tool(
-        "create_appointment",
-        {
-            "customer_phone": "+525512345678",
-            "customer_name": "María Giménez",
-            "service_id": "svc-1",
-            "staff_id": "stf-1",
-            "datetime_start": "2025-10-25T15:30:00",
-        },
-        "test-tenant",
-        mock_client,
-    )
-
-    assert result["error"] is None
-    assert result["result"]["status"] == "CONFIRMED"
-
-
-@pytest.mark.asyncio
-async def test_execute_tool_cancel_appointment():
-    mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    cancel_resp = MagicMock()
-    cancel_resp.status_code = 204
-    cancel_resp.json.return_value = {}
-    mock_client.delete = AsyncMock(return_value=cancel_resp)
-
-    result = await execute_tool(
-        "reschedule_or_cancel_appointment",
-        {"action": "CANCEL", "appointment_id": "appt-123", "reason": " Cliente canceló"},
-        "test-tenant",
-        mock_client,
-    )
-
-    assert result["error"] is None
-
-
-@pytest.mark.asyncio
-async def test_execute_tool_reschedule_appointment():
-    mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    patch_resp = MagicMock()
-    patch_resp.status_code = 200
-    patch_resp.json.return_value = {"id": "appt-123", "status": "CONFIRMED"}
-    mock_client.patch = AsyncMock(return_value=patch_resp)
-
-    result = await execute_tool(
-        "reschedule_or_cancel_appointment",
-        {
-            "action": "RESCHEDULE",
-            "appointment_id": "appt-123",
-            "new_datetime_start": "2025-10-26T10:00:00",
-        },
-        "test-tenant",
-        mock_client,
-    )
-
-    assert result["error"] is None
-
-
-@pytest.mark.asyncio
-async def test_execute_tool_get_customer_appointments():
-    mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    appts_resp = MagicMock()
-    appts_resp.status_code = 200
-    appts_resp.json.return_value = {
-        "appointments": [
-            {
-                "id": "appt-1",
-                "service_id": "svc-1",
-                "service": "Limpieza",
-                "staff_name": "Dra. Elena",
-                "start_time": "2026-08-12T14:00:00+00:00",
-                "status": "CONFIRMED",
-            }
-        ],
-        "total": 1,
-    }
-    mock_client.get = AsyncMock(return_value=appts_resp)
-
-    result = await execute_tool(
-        "get_customer_appointments",
-        {"future_only": True},
-        "test-tenant",
-        mock_client,
-        customer_id="cust-1",
-    )
-
-    assert result["error"] is None
-    assert result["result"]["total"] == 1
-    assert result["result"]["appointments"][0]["id"] == "appt-1"
-    # La URL incluye el customer_id y el query param future_only SOLO cuando es
-    # truthy (se envía "1", válido para Laravel boolean). No se envía "false"
-    # (Laravel rechaza 422 la cadena "false") ni cuando es False/omitido.
-    called_url = mock_client.get.await_args.args[0]
-    assert "/customers/cust-1/appointments" in called_url
-    assert mock_client.get.await_args.kwargs["params"]["future_only"] == "1"
-
-    # future_only Falsy/omitido -> el param NO viaja (devuelve todas las citas).
-    mock_client.get.reset_mock()
-    await execute_tool(
-        "get_customer_appointments", {"future_only": False}, "test-tenant",
-        mock_client, customer_id="cust-1",
-    )
-    mock_client.get.assert_awaited_once()
-    assert "future_only" not in (mock_client.get.await_args.kwargs.get("params") or {})
-
-
-@pytest.mark.asyncio
-async def test_execute_tool_get_customer_appointments_sin_customer_id():
-    mock_client = AsyncMock(spec=httpx.AsyncClient)
-    result = await execute_tool(
-        "get_customer_appointments",
-        {},
-        "test-tenant",
-        mock_client,
+        "search_catalog", {"query_text": "nada"}, "t-1", mock_client
     )
     assert result["error"] is None
-    assert result["result"]["appointments"] == []
-    assert result["result"]["error"]["code"] == "missing_customer"
-    mock_client.get.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_execute_tool_get_customer_appointments_error_404():
-    mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    err_resp = MagicMock()
-    err_resp.status_code = 404
-    err_resp.json.return_value = {
-        "type": "https://chatbot-whashat.com/problem/customer-not-found",
-        "detail": "No existe un cliente con ese ID en este tenant.",
-    }
-    mock_client.get = AsyncMock(return_value=err_resp)
-
-    result = await execute_tool(
-        "get_customer_appointments",
-        {},
-        "test-tenant",
-        mock_client,
-        customer_id="cust-no-existe",
-    )
-
-    assert result["error"] is None
-    assert result["result"]["appointments"] == []
+    assert result["result"]["products"] == []
     assert result["result"]["total"] == 0
-    assert result["result"]["error"]["code"] == "customer_not_found"
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_cancel_appointment_normalized_200():
+async def test_search_catalog_request_error():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    cancel_resp = MagicMock()
-    cancel_resp.status_code = 200
-    cancel_resp.json.return_value = {
-        "cancelled": True,
-        "appointment_id": "appt-123",
-        "status": "CANCELLED",
-    }
-    mock_client.delete = AsyncMock(return_value=cancel_resp)
+    mock_client.get = AsyncMock(side_effect=httpx.ConnectError("boom"))
 
     result = await execute_tool(
-        "reschedule_or_cancel_appointment",
-        {"action": "CANCEL", "appointment_id": "appt-123", "reason": " Cliente canceló"},
-        "test-tenant",
-        mock_client,
+        "search_catalog", {"query_text": "x"}, "t-1", mock_client
     )
-
     assert result["error"] is None
-    rr = result["result"]
-    assert rr["action"] == "CANCEL"
-    assert rr["done"] is True
-    assert rr["appointment_id"] == "appt-123"
-    assert rr["status"] == "CANCELLED"
+    assert result["result"]["error"]["code"] == "catalog_unreachable"
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_reschedule_appointment_normalized():
+async def test_search_catalog_timeout():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    patch_resp = MagicMock()
-    patch_resp.status_code = 200
-    patch_resp.json.return_value = {
-        "id": "appt-123",
-        "start_time": "2026-08-20T15:00:00+00:00",
-        "status": "CONFIRMED",
-    }
-    mock_client.patch = AsyncMock(return_value=patch_resp)
+    mock_client.get = AsyncMock(side_effect=httpx.TimeoutException("slow"))
 
     result = await execute_tool(
-        "reschedule_or_cancel_appointment",
+        "search_catalog", {"query_text": "x"}, "t-1", mock_client
+    )
+    assert result["error"] is None
+    assert result["result"]["error"]["code"] == "catalog_timeout"
+
+
+@pytest.mark.asyncio
+async def test_add_to_cart_tool_returns_cart_state():
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+    result = await execute_tool(
+        "add_to_cart",
         {
-            "action": "RESCHEDULE",
-            "appointment_id": "appt-123",
-            "new_datetime_start": "2026-08-20T15:00:00+00:00",
+            "product_id": "p-1",
+            "product_name": "Pastillas",
+            "quantity": 2,
+            "price": 25.0,
+            "notes": "corsa",
         },
-        "test-tenant",
+        "t-1",
         mock_client,
+        conversation_id="conv-cart",
     )
-
     assert result["error"] is None
-    rr = result["result"]
-    assert rr["action"] == "RESCHEDULE"
-    assert rr["done"] is True
-    assert rr["appointment_id"] == "appt-123"
-    assert rr["new_start_time"] == "2026-08-20T15:00:00+00:00"
+    body = result["result"]
+    assert body["items_count"] == 1
+    assert body["total"] == 50.0
+    assert body["cart"]["items"][0]["quantity"] == 2
+
+    # Un add_to_cart posterior suma al mismo item (mismo product_id + notes)
+    await execute_tool(
+        "add_to_cart",
+        {
+            "product_id": "p-1",
+            "product_name": "Pastillas",
+            "quantity": 1,
+            "price": 25.0,
+            "notes": "corsa",
+        },
+        "t-1",
+        mock_client,
+        conversation_id="conv-cart",
+    )
+    cart = get_cart_cache("conv-cart")
+    assert cart["items"][0]["quantity"] == 3
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_cancel_already_cancelled_409():
+async def test_checkout_order_success():
+    add_to_cart_cache("conv-co", "t-1", {
+        "product_id": "p-1", "product_name": "Freno", "quantity": 1, "price": 80.0,
+    })
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    err_resp = MagicMock()
-    err_resp.status_code = 409
-    err_resp.json.return_value = {
-        "type": "https://chatbot-whashat.com/problem/already-cancelled",
-        "detail": "La cita ya estaba cancelada.",
-    }
-    mock_client.delete = AsyncMock(return_value=err_resp)
+    resp = MagicMock()
+    resp.status_code = 201
+    resp.json.return_value = {"id": "ord-1", "order_number": "ORD-0001", "status": "PENDING", "total": 80.0}
+    mock_client.post = AsyncMock(return_value=resp)
 
     result = await execute_tool(
-        "reschedule_or_cancel_appointment",
-        {"action": "CANCEL", "appointment_id": "appt-123"},
-        "test-tenant",
+        "checkout_order",
+        {"customer_name": "Ana", "delivery_address": "PICKUP", "payment_method": "PAGO_MOVIL"},
+        "t-1",
         mock_client,
+        conversation_id="conv-co",
     )
-
     assert result["error"] is None
-    rr = result["result"]
-    assert rr["done"] is False
-    assert rr["error"]["code"] == "already_cancelled"
-    assert "ya estaba cancelada" in rr["error"]["detail"]
+    assert result["result"]["done"] is True
+    assert result["result"]["order_id"] == "ord-1"
+    # El carrito se limpia tras el checkout exitoso
+    assert get_cart_cache("conv-co") is None
+
+    payload = mock_client.post.call_args.kwargs["json"]
+    assert payload["total"] == 80.0
+    assert len(payload["items"]) == 1
+    assert payload["payment_method"] == "PAGO_MOVIL"
+    assert payload["delivery_address"] == "PICKUP"
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_cancel_window_422():
+async def test_checkout_order_empty_cart():
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    err_resp = MagicMock()
-    err_resp.status_code = 422
-    err_resp.json.return_value = {
-        "type": "https://chatbot-whashat.com/problem/cancellation-window",
-        "detail": "Tu cita está a menos de 12 horas.",
-    }
-    mock_client.delete = AsyncMock(return_value=err_resp)
-
     result = await execute_tool(
-        "reschedule_or_cancel_appointment",
-        {"action": "CANCEL", "appointment_id": "appt-123"},
-        "test-tenant",
+        "checkout_order",
+        {"customer_name": "Ana", "delivery_address": "PICKUP", "payment_method": "PAGO_MOVIL"},
+        "t-1",
         mock_client,
+        conversation_id="conv-empty",
     )
-
-    assert result["error"] is None
-    rr = result["result"]
-    assert rr["done"] is False
-    assert rr["error"]["code"] == "cancellation_window"
+    assert result["result"]["done"] is False
+    assert result["result"]["error"]["code"] == "empty_cart"
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_reschedule_past_appointment_422():
+async def test_checkout_order_invalid_payment_method():
+    add_to_cart_cache("conv-pm", "t-1", {
+        "product_id": "p-1", "product_name": "X", "quantity": 1, "price": 10.0,
+    })
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-
-    err_resp = MagicMock()
-    err_resp.status_code = 422
-    err_resp.json.return_value = {
-        "type": "https://chatbot-whashat.com/problem/booking-rule-violation",
-        "detail": "No se puede reagendar una cita que ya pasó.",
-        "errors": {"code": "PAST_APPOINTMENT"},
-    }
-    mock_client.patch = AsyncMock(return_value=err_resp)
-
     result = await execute_tool(
-        "reschedule_or_cancel_appointment",
-        {"action": "RESCHEDULE", "appointment_id": "appt-123", "new_datetime_start": "2026-08-20T15:00:00+00:00"},
-        "test-tenant",
+        "checkout_order",
+        {"customer_name": "Ana", "delivery_address": "PICKUP", "payment_method": "TARJETA"},
+        "t-1",
         mock_client,
+        conversation_id="conv-pm",
     )
-
-    assert result["error"] is None
-    rr = result["result"]
-    assert rr["done"] is False
-    assert rr["error"]["code"] == "past_appointment"
-    assert "ya pasó" in rr["error"]["detail"]
+    assert result["result"]["done"] is False
+    assert result["result"]["error"]["code"] == "invalid_payment_method"
 
 
 @pytest.mark.asyncio
-async def test_execute_unknown_tool():
+async def test_checkout_order_missing_customer_name():
+    add_to_cart_cache("conv-cn", "t-1", {
+        "product_id": "p-1", "product_name": "X", "quantity": 1, "price": 10.0,
+    })
     mock_client = AsyncMock(spec=httpx.AsyncClient)
-    result = await execute_tool("unknown_tool", {}, "test", mock_client)
+    result = await execute_tool(
+        "checkout_order",
+        {"customer_name": "", "delivery_address": "PICKUP", "payment_method": "ZELLE"},
+        "t-1",
+        mock_client,
+        conversation_id="conv-cn",
+    )
+    assert result["result"]["done"] is False
+    assert result["result"]["error"]["code"] == "missing_customer_name"
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_returns_error():
+    mock_client = AsyncMock(spec=httpx.AsyncClient)
+    result = await execute_tool("bogus_tool", {}, "t-1", mock_client)
     assert result["error"] is not None
+    assert "Unknown tool" in result["error"]

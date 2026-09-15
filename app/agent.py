@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -13,482 +12,2091 @@ from .embeddings import generate_embedding
 from .providers import provider_factory, NotImplementedProviderException
 from .tools import (
     TOOLS_SCHEMA,
+    cart_total,
+    clear_agent_caches,
+    clear_checkout_state,
     execute_tool,
-    store_slots,
+    get_cached_services,
+    get_cart_cache,
+    get_catalog_products,
+    get_checkout_state,
     get_stored_slots,
-    store_appointments,
-    get_stored_appointments,
-    clear_stored_appointments,
-    store_manage,
-    get_manage_pending,
+    reset_checkout_field,
+    schemas_for_business_model,
+    store_catalog_products,
+    store_checkout_state,
+    store_last_order_code,
+    get_last_order_code,
+    clear_last_order_code,
+    store_services_cache,
+    _as_int,
+    _as_float,
+    _datetime_start_matches_stored_slots,
+    clear_pending_product,
+    get_pending_product,
+    store_pending_product,
 )
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ITERATIONS = 5
 
-# Patrones de selección de slot por número ("1", "el 1", "primera", "primero",
-# "opción 2", "la 3"). Si la lista corta del cliente coincide y hay slots
-# cacheados para la conversación, el agente dispara create_appointment
-# directamente, sin pasar por el LLM (evita alucinación de hora/ID).
-_SLOT_SELECTION_RE = re.compile(
-    r"^\s*(?:el|la|los|las|opción|opcion| opción|op|n°|n°|numero|número|turno)?\s*"
-    r"(?P<n>\d{1,2})\s*(?:am|pm|a\.m|p\.m|horas?|hs?|turno|cita)?\s*$",
+_VALID_BUSINESS_MODELS = ("services", "retail", "hybrid")
+
+# ---------------------------------------------------------------------------
+# Saludo limpio: rompe el sticky de reserva/venta
+# ---------------------------------------------------------------------------
+# Si el mensaje es SOLO un saludo ("hola", "buenos días", "hola qué tal",
+# "buenas tardes", "¿hola cómo estás?"...) el agente responde un saludo neutro y
+# limpia los caches de slots/carrito. Evita que el bot retome la disponibilidad
+# de un flujo de reserva pendiente de la conversación anterior (bug: un "hola"
+# respondía con "tenemos disponibilidad mañana a las 10:00 AM" del día previo).
+_CLEAN_GREETING_CORE = (
+    r"buenos\s+d[ií]as|buenas\s+tardes|buenas\s+noches|buen\s+d[ií]a|buenas|"
+    r"qu[eé]\s+tal|saludos|"
+    r"hello|holi|hi|good\s+morning|good\s+afternoon|good\s+evening"
+)
+_CLEAN_GREETING_RE = re.compile(
+    rf"^[\s¡¿]*(?P<core>{_CLEAN_GREETING_CORE})"
+    rf"([\s,;.]+(?:c[oó]mo\s+est[áa]s?|todo\s+bien|c[oó]mo\s+te\s+va|qu[eé]\s+me\s+cuentas))?"
+    r"[\s!,;.¡¿?]*$"
+    r"|^[\s¡¿]*hola[\s!,;.¡¿?]*$"
+    r"|^[\s¡¿]*hola([\s,;.]+(?:qu[eé]\s+tal|qu[eé]\s+me\s+cuentas|c[oó]mo\s+est[áa]s?|todo\s+bien|c[oó]mo\s+te\s+va))?[\s!,;.¡¿?]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_clean_greeting(message: str | None) -> bool:
+    """True solo si el mensaje es un saludo puro, sin petición adjunta.
+
+    "hola" / "buenos días" / "hola qué tal" → True (rompe el sticky).
+    "hola, quiero agendar una cita" / "hola quiero ver mis citas" → False
+    (lleva intención real y debe seguir el flujo normal).
+    """
+    if not message or not message.strip():
+        return False
+    return bool(_CLEAN_GREETING_RE.match(message))
+
+# ---------------------------------------------------------------------------
+# Routing de intención: aislamiento de flujos VENTA <-> CITAS (tenant híbrido)
+# ---------------------------------------------------------------------------
+# En un tenant híbrido el LLM tiene LAS 8 tools, pero NO puede saltar de una
+# compra en curso al flujo de citas (bug real: "si el 1.8" y "quiero comprar el
+# filtro ... 3 unidades" disparaban disponibilidad de taller y hasta reservaban
+# cita a las 10:40 AM). Reglas:
+#   - Si hay un flujo de VENTA activo (catálogo consultado o carrito con ítems
+#     en la conversación, o el mensaje mismo declara intención de compra) y el
+#     mensaje NO pide explícitamente citas/servicios, el agente trabaja SOLO con
+#     tools retail: las de agenda quedan OCULTAS al LLM y el atajo determinista
+#     _try_direct_book se desactiva (un número como "3 unidades del filtro" no
+#     puede caer en el parser de slots).
+#   - Una petición explícita de citas ("quiero agendar", "reagenda mi cita",
+#     "cambio de aceite") rompe el aislamiento y vuelve el flujo de agenda.
+_PURCHASE_INTENT_RE = re.compile(
+    r"\b(?:compr\w*|venta|vender\w*|vende\w*|pedid\w*|pedir\w*|carrito|"
+    r"agreg\w*|unidad\w*|repuesto\w*|producto\w*|pieza\w*|stock|existencia\w*|"
+    r"cat[aá]logo)\b",
+    re.IGNORECASE,
+)
+_BOOKING_REQUEST_RE = re.compile(
+    r"\b(?:agend\w*|reagend\w*|reserv\w*|program\w*|cita\w*|turno\w*|"
+    r"repar\w*|mantenimiento(?:s)?|cambio\s+de\s+aceite)\b",
+    re.IGNORECASE,
+)
+# Tools de agenda: las únicas que el FLOW-GUARD bloquea durante una compra.
+_BOOKING_TOOL_NAMES = {
+    "get_services_and_staff",
+    "check_availability",
+    "create_appointment",
+    "get_customer_appointments",
+    "reschedule_or_cancel_appointment",
+}
+
+# Tools de venta: las únicas que el BOOKING-GUARD bloquea durante una reserva
+# pendiente (transición Cita→Venta prohibida mientras el cliente eligió un slot).
+_RETAIL_TOOL_NAMES = {
+    "search_catalog",
+    "add_to_cart",
+    "checkout_order",
+    "get_order",
+    "modify_order",
+    "cancel_order",
+}
+
+
+def _is_purchase_request(message: str | None) -> bool:
+    """True si el mensaje declara intención de compra (comprar, unidades,
+    carrito, repuesto, agregar...). NO incluye "filtro"/"aceite" sueltos (un
+    "cambio de aceite" es un servicio): por eso también se usa el estado del
+    cache (catálogo/carrito) como señal de flujo de venta activo."""
+    return bool(_PURCHASE_INTENT_RE.search(message or ""))
+
+
+def _is_booking_request(message: str | None) -> bool:
+    """True si el mensaje pide explícitamente citas/servicios (agendar,
+    reagendar, cita, turno, reparación, cambio de aceite...). Rompe el
+    aislamiento de flujo para volver a la agenda."""
+    return bool(_BOOKING_REQUEST_RE.search(message or ""))
+
+
+def _has_active_purchase_flow(conversation_id: str | None, message: str | None) -> bool:
+    """True si en esta conversación hay una venta en curso: el cache del
+    orquestador tiene catálogo consultado (search_catalog) o ítems en el
+    carrito, o bien el mensaje mismo declara intención de compra."""
+    entry = get_cart_cache(conversation_id)
+    if entry and (entry.get("items") or entry.get("products")):
+        return True
+    return _is_purchase_request(message)
+
+
+def _retail_flow_locked(business_model: str, conversation_id: str | None, message: str | None) -> bool:
+    """True cuando el agente debe exponer SOLO tools retail (y desactivar el
+    atajo de reserva): tenant híbrido, hay un flujo de venta activo y el
+    mensaje NO pide explícitamente citas/servicios."""
+    if business_model != "hybrid":
+        return False
+    if not _has_active_purchase_flow(conversation_id, message):
+        return False
+    if _is_booking_request(message):
+        return False
+    return True
+
+
+def _slot_selection_pending(
+    business_model: str,
+    conversation_id: str | None,
+    tenant_id: str,
+    message: str | None,
+    reminder_pending: bool = False,
+) -> bool:
+    """True si el cliente acaba de responder con un número/ordinal a la lista de
+    horarios que check_availability devolvió y que el agente ya mostró
+    (p.ej. '7, carlos'), y ese número apunta a un slot REAL del cache.
+
+    Cuando esto es True, NO hay transición libre a la venta: el agente TIENE
+    OBLIGACIÓN de reservar ese slot (create_appointment o el atajo
+    _try_direct_book), NUNCA saltar al catálogo. Se bloquea:
+      - la selección de productos por opción (_try_direct_cart_selection);
+      - las tools retail del LLM (BOOKING-GUARD en el loop);
+
+    Restricciones para no robarle el número a la venta: si el mensaje tiene
+    selecciones de carrito por opción ('2 de la opción 1') o palabras de compra
+    ('3 unidades del filtro'), NO es un slot (el índice pertenece al carrito).
+    """
+    if business_model not in ("services", "hybrid") or reminder_pending:
+        return False
+    if not message or not message.strip():
+        return False
+    # Frase de CANTIDAD × producto ("2 de la opción 1", "3 unidades de la
+    # opción 5") es inconfundiblemente del carrito → NO es slot.
+    if _CART_OPTION_QTY_RE.search(message):
+        return False
+    # Patrón genérico de selección de opción ("opción 2") combinado con un
+    # flujo de compra activo (catálogo/carrito en cache) también pertenece a la
+    # venta, NO a la agenda.
+    if _parse_option_selections(message) and _has_active_purchase_flow(conversation_id, message):
+        return False
+    if _is_purchase_request(message):
+        return False
+    selection = _parse_slot_selection(message)
+    if selection is None:
+        return False
+    stored = get_stored_slots(conversation_id)
+    if not stored or stored.get("tenant_id") != tenant_id:
+        return False
+    slots = stored.get("slots") or []
+    if not slots:
+        return False
+    idx, _ = selection
+    return 1 <= idx <= len(slots)
+
+
+# ---------------------------------------------------------------------------
+# Checkout Trigger (persistencia del carrito): con ítems en el carrito y un
+# mensaje de cierre ("confirmar", "proceder", "finalizar", "listo"), el agente
+# DEBE escalar a checkout_order inmediatamente (pidiendo los datos que falten:
+# pago/entrega), NUNCA relistar el catálogo ni reiniciar la venta.
+# ---------------------------------------------------------------------------
+_CHECKOUT_CONFIRM_RE = re.compile(
+    r"\b(?:confirm\w*|proced\w*|finaliz\w*|listo|adelante|dale|termin\w*|"
+    r"cerr\w*|complet\w*|realiz\w*\s*(?:el|mi)?\s*(?:pedido|compra|pago)|"
+    r"me\s+lo\s+llevo|quiero\s+comprar|quiero\s+(?:el|mi)\s+pedido|"
+    r"llevo\s+todo|env[ií]a\w*\s+pedido|proces\w*)\b",
+    re.IGNORECASE,
+)
+# Método de pago detectado en el mensaje ('zelle', 'efectivo', 'pago movil'...)
+_PAYMENT_METHOD_RE = re.compile(
+    r"\b(zelle|efectivo|cash|pago\s*m[oó]vil|m[oó]vil|transferencia|"
+    r"tarjeta|punto\s*de\s*venta|divisas)\b",
+    re.IGNORECASE,
+)
+_PAYMENT_METHOD_MAP = {
+    "zelle": "ZELLE",
+    "efectivo": "EFECTIVO",
+    "cash": "EFECTIVO",
+    "divisas": "EFECTIVO",
+    "pago movil": "PAGO_MOVIL",
+    "pago móvil": "PAGO_MOVIL",
+    "movil": "PAGO_MOVIL",
+    "móvil": "PAGO_MOVIL",
+    "transferencia": "PAGO_MOVIL",
+    "tarjeta": "PAGO_MOVIL",
+    "punto de venta": "PAGO_MOVIL",
+}
+# Asentimiento corto: el cliente que YA está en un flujo de checkout y responde
+# 'sí'/'ok'/'dale' a la pregunta de datos pendientes continúa ese flujo (NUNCA
+# se interrumpe para relistar el catálogo).
+_CHECKOUT_ACK_RE = re.compile(
+    r"\b(?:s[ií]|ok|okay|dale|claro|listo|adelante|confirm\w*|correcto|de\s+acuerdo)\b",
+    re.IGNORECASE,
+)
+# Entrega: 'retiro'/'pickup' → PICKUP; 'envío/domicilio' → entrega.
+_PICKUP_RE = re.compile(r"\b(?:retir\w*|pickup|local|tienda)\b", re.IGNORECASE)
+_DELIVERY_RE = re.compile(r"\b(?:env[ií]o\w*|domicilio|entrega\w*|delivery)\b", re.IGNORECASE)
+# "N de la opción M" / "N unidades de la opción M" — frase de CANTIDAD ×
+# producto que pertenece al carrito, NUNCA a la selección de un slot de agenda.
+_CART_OPTION_QTY_RE = re.compile(
+    r"\b\w+(?:\s+unidades?)?\s+de(?:\s+la|\s+las|\s+los|\s+el)?\s+opci[oó]n",
+    re.IGNORECASE,
+)
+# Palabras "meta" del flujo de checkout que NUNCA forman parte del nombre del
+# cliente (método de pago, entrega, asentimientos, verbos de cierre, negaciones
+# y conectores). Se usan en _extract_customer_name_checkout para separar el
+# nombre suelto ("carlos zapata efectivo" → "Carlos Zapata") del resto del
+# pedido sin inventar nombres a partir de palabras de trámite.
+_CHECKOUT_STOP_WORDS = {
+    # métodos de pago
+    "zelle", "efectivo", "cash", "divisas", "movil", "móvil", "pago", "pagos",
+    "pagar", "paga", "pagando", "transferencia", "transferir", "tarjeta",
+    "punto", "puntos", "costo", "costos", "monto",
+    # entrega
+    "retiro", "retirar", "retira", "pickup", "local", "tienda", "envio", "envío",
+    "enviar", "envia", "envía", "domicilio", "entrega", "entregar", "delivery",
+    # asentimientos / cierre
+    "si", "sí", "ok", "okay", "dale", "claro", "listo", "adelante", "confirmo",
+    "confirmar", "confirma", "confirmado", "correcto", "acuerdo", "finalizar",
+    "finaliza", "finalizo", "proceder", "procede", "cerrar", "completar",
+    "completa", "realizar", "realiza", "pedido", "pedir", "pedi", "compra",
+    "comprar", "comprando", "quiero", "quiere", "necesito", "hace", "falta",
+    "crear", "crea", "orden",
+    # negaciones (no son nombre)
+    "no", "nada", "nunca", "tampoco", "mas", "más",
+    # verbos/comandos que pueden abrir la frase
+    "cambiar", "cambie", "cambio", "poner", "ponle", "dime", "diga", "llamar",
+    "llamarle", "nombre", "deber", "debes",
+    # conectores / muletillas
+    "con", "sin", "por", "para", "de", "del", "la", "el", "los", "las", "un",
+    "una", "unos", "unas", "y", "e", "o", "u", "como", "donde", "cuando",
+    "que", "a", "al", "se", "te", "tu", "les", "le", "lo", "es", "son",
+    "ya", "tengo", "tiene", "esta", "este", "hay", "hola", "buenas",
+    "me", "mi", "algo", "otro", "otra", "mas", "más",
+}
+
+
+def _detect_checkout_confirm(message: str | None, business_model: str, reminder_pending: bool) -> bool:
+    """True si el mensaje es una confirmación de cierre de pedido con carrito
+    activo y el contexto es de venta (retail/hybrid), no un flujo de reserva."""
+    if business_model not in ("retail", "hybrid") or reminder_pending:
+        return False
+    text = (message or "").strip()
+    if not text:
+        return False
+    # La reserva gana sobre el carrito si el número responde a una lista de slots.
+    return bool(_CHECKOUT_CONFIRM_RE.search(text))
+
+
+def _extract_payment_method(message: str | None) -> str | None:
+    """Devuelve el método de pago (PAGO_MOVIL/ZELLE/EFECTIVO) si el mensaje lo
+    menciona, si no None (hay que pedirlo)."""
+    m = _PAYMENT_METHOD_RE.search(message or "")
+    if not m:
+        return None
+    raw = m.group(1).strip().lower()
+    return _PAYMENT_METHOD_MAP.get(raw) or "PAGO_MOVIL"
+
+
+def _extract_delivery(message: str | None) -> str:
+    """'PICKUP' si el cliente retira, 'HOME' si pide entrega a domicilio.
+    Defensivo: por defecto PICKUP (la entrega pide dirección y eso se negocia
+    después del checkout)."""
+    if _PICKUP_RE.search(str(message or "")):
+        return "PICKUP"
+    if _DELIVERY_RE.search(str(message or "")):
+        return "HOME"
+    return "PICKUP"
+
+
+def _extract_delivery_mentioned(message: str | None) -> str | None:
+    """Solo devuelve PICKUP/HOME si el mensaje menciona explícitamente la forma
+    de entrega; None si no la menciona (no se debe pisar lo acumulado)."""
+    if _PICKUP_RE.search(str(message or "")):
+        return "PICKUP"
+    if _DELIVERY_RE.search(str(message or "")):
+        return "HOME"
+    return None
+
+
+def _cart_lines(cart: dict | None) -> str:
+    items = (cart or {}).get("items") or []
+    if not items:
+        return "(carrito vacío)"
+    return "\n".join(
+        f"• {it.get('name') or it.get('product_name') or 'Producto'} × "
+        f"{it.get('quantity')} — ${_line_total(it.get('price'), it.get('quantity')):.2f}"
+        for it in items
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gestión determinista de pedidos por código ORD-XXXX (get_order / cancel_order)
+# ---------------------------------------------------------------------------
+# El cliente compra y recibe su confirmación con un código ORD-XXXX (nunca un
+# UUID interno). Cuando un mensaje menciona un código ORD, el agente consulta
+# el pedido REAL vía get_order y:
+#   - PENDING → muestra resumen (items, total, vencimiento) y, si el cliente lo
+#     CANCELA explícitamente (verbo imperativo, sin negación), ejecuta
+#     cancel_order de forma DETERMINISTA (sin LLM).
+#   - PAID/LOCKED → respuesta amable: el pedido ya fue PAGADO/procesado y NO
+#     admite modificaciones ni cancelación (validación PENDING vs PAID/LOCKED).
+#   - CANCELLED → informa que ya fue cancelado.
+# La modificación (agregar/retirar productos) se delega al LLM con modify_order
+# (solo PENDING); aquí NUNCA se muestran uuids internos ni se ejecuta una tool
+# sin antes verificar el estado real del pedido en Laravel.
+_ORDER_CODE_RE = re.compile(r"\b(ORD[\s\-–—_]*\d{1,6})\b", re.IGNORECASE)
+_ORDER_CANCEL_RE = re.compile(
+    r"\b(?:canc[eé]l\w*|anul\w*|elimin\w*|dejar\s+sin\s+efecto)\b",
+    re.IGNORECASE,
+)
+_ORDER_QUERY_RE = re.compile(
+    r"\b(?:estado|consul\w*|averig\w*|qu[eé]\s+pas[oó]|qu[eé]\s+tiene|d[oó]nde\s+va|"
+    r"mi\s+pedido|seguimiento|detall\w*|confirma\w*|pag\w*|entreg\w*|recib\w*|"
+    r"lleg\w*|saber)\b",
+    re.IGNORECASE,
+)
+_ORDER_MODIFY_RE = re.compile(
+    r"\b(?:modific\w*|agreg\w*|a[nñ]ad\w*|agrego|quita\w*|retir\w*|cambi\w*|m[aá]s|"
+    r"g[íu]st\w*|otr[oa])\b",
+    re.IGNORECASE,
+)
+_ORDER_NEGATION_RE = re.compile(
+    r"\b(?:no\s*(?:lo|la|me|te|le|se|quiero|quieres)?\s*(?:cancel|anul|elimin|dejar))\b",
+    re.IGNORECASE,
+)
+
+# Frases que indican consulta de historial/estado de pedido SIN código ORD.
+# Si el mensaje matches pero NO contiene un ORD-XXXX, el agente pide el código
+# amablemente (PROHIBIDO decir "no tengo herramientas para consultar").
+_ORDER_HISTORY_QUERY_RE = re.compile(
+    r"\b(?:qu[eé]\s+pedido\s+teng\w+|mis\s+(?:compras?|pedidos?)|c[oó]mo\s+va\s+mi\s+pedido|"
+    r"estad\w+\s+(?:de\s+)?mi\s+pedido|mi\s+pedid\w+|d[oó]nde\s+est[aá]\s+mi\s+pedido|"
+    r"tengo\s+alg[uú]n\s+pedido|mis\s+órdenes|consult\w+\s+mi\s+pedido)\b",
+    re.IGNORECASE,
+)
+
+# Pronombres/anáforas que referencian el último pedido mencionado en la
+# conversación: "cancélalo", "muéstramelo", "¿la puedo cancelar?", "¿cuánto era?".
+# Si el mensaje matchea y hay un código ORD cacheado para esta conversación,
+# el interceptor reusa ese código sin obligar al cliente a reescribirlo.
+_ORDER_ANAPHORA_RE = re.compile(
+    r"\b(?:canc[eé]lalo|canc[eé]lala|an[uú]lalo|an[uú]lala|elim[ií]nalo|"
+    r"modif[ií]calo|modif[ií]cala|mu[eé]stramelo|mu[eé]stramela|"
+    r"v[eé]rlo|v[eé]rla|c[oó]mo\s+est[aá]|c[uú][aá]nto\s+(?:er\w*|es\w*|cuest\w*)|"
+    r"(?:lo|la|el|mi)\s+pedid|puedo\s+cancelarl|quiero\s+cancelarl|"
+    r"p[aá]samelo|d[eé]jalo|d[eé]jala|sigue\s+(?:pendiente|activo))\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_order_code(raw: str) -> str:
+    parts = re.split(r"[^A-Z0-9]", raw.upper())
+    nums = "".join(p for p in parts[1:] if p.isdigit())
+    return f"ORD-{nums}" if nums else ""
+
+
+def _order_items_lines(order: dict) -> str:
+    items = order.get("items") or []
+    if not items:
+        return "(sin productos)"
+    return "\n".join(
+        f"• {it.get('product_name') or 'Producto'} × {it.get('quantity')} — "
+        f"${_as_float(it.get('subtotal'), 0.0):.2f}"
+        + (f" ({it.get('notes')})" if it.get("notes") else "")
+        for it in items
+    )
+
+
+def _order_expiry_label(expires_at: str | None, tenant_tz: str) -> str:
+    if not expires_at:
+        return ""
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        local = dt.astimezone(ZoneInfo(tenant_tz or "UTC"))
+        minutes = int((dt.astimezone(ZoneInfo("UTC")) - datetime.now(ZoneInfo("UTC"))).total_seconds() // 60)
+        if minutes <= 0:
+            return "expiró (excede las 24h sin confirmarse el pago)"
+        if minutes < 60:
+            return f"expira en ~{minutes} min (envía pronto la confirmación del pago)"
+        if minutes < 24 * 60:
+            hours = minutes // 60
+            return f"expira en ~{hours}h {minutes % 60}min — vence el {local.strftime('%d/%m a las %H:%M')} (hora del negocio)"
+        return f"vence el {local.strftime('%d/%m a las %H:%M')} (hora del negocio)"
+    except Exception:
+        return str(expires_at)
+
+
+def _status_badge(status: str) -> str:
+    return {
+        "PENDING": "⏳ Pendiente de pago",
+        "PAID": "✅ Pagado",
+        "LOCKED": "🔒 Bloqueado",
+        "PROCESSING": "📦 En preparación",
+        "CANCELLED": "❌ Cancelado",
+    }.get(status, status or "?")
+
+
+async def _try_direct_order_manage(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    conversation_id: str | None,
+    business_model: str,
+    tenant_tz: str,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Shortcut determinista de GESTIÓN DE PEDIDOS por código ORD-XXXX.
+
+    Reglas:
+      1. TODO mensaje que mencione un código ORD-XXXX se gestiona aquí (NUNCA
+         cae al checkout trigger ni al carrito: el código es señal inequívoca).
+      2. Primero se consulta el estado REAL del pedido (get_order) — nunca se
+         cancela ni se muestra información sin verificar en Laravel.
+      3. Cancelación directa SOLO si: el mensaje declara cancelar explícitamente
+         (verbo imperativo) y NO hay negación. Un pedido PENDING se cancela; un
+         PAID/LOCKED/CANCELLED responde la validación PENDING vs PAID/LOCKED.
+      4. Modificación (agregar/retirar) se delega al LLM con modify_order; aquí
+         se muestra el estado y se pregunta qué cambia.
+      5. NUNCA se exponen uuid u otro identificador interno: solo ORD-XXXX.
+
+    Devuelve un dict de respuesta estilo ChatResponse, o None si el mensaje no
+    menciona ningún código ORD (deja el flujo normal al LLM)."""
+    if business_model not in ("retail", "hybrid"):
+        return None
+    if not message or not message.strip():
+        return None
+
+    text = message.strip()
+    code_match = _ORDER_CODE_RE.search(text)
+
+    if code_match:
+        # Código ORD explícito en el mensaje → usarlo y recordarlo.
+        code = _normalize_order_code(code_match.group(0))
+        if not code:
+            return None
+    else:
+        # Sin código explícito: ¿es una intención de gestión (cancelar/consultar/
+        # modificar) que podría aplicar sobre el último pedido referenciado?
+        want_cancel_implicit = bool(_ORDER_CANCEL_RE.search(text))
+        want_query_implicit = bool(_ORDER_QUERY_RE.search(text)) or bool(_ORDER_MODIFY_RE.search(text))
+        has_manage_intent = want_cancel_implicit or want_query_implicit
+
+        # Pronombres/anáforas que referencian el pedido anterior: "cancélalo",
+        # "muéstramelo", "¿la puedo cancelar?", "¿cuánto era?", "modifícalo".
+        has_anaphora = bool(_ORDER_ANAPHORA_RE.search(text))
+
+        cached_code = get_last_order_code(conversation_id)
+        if cached_code and (has_manage_intent or has_anaphora):
+            # Reusar el último código ORD mencionado en esta conversación.
+            code = cached_code
+            logger.info(
+                "Order manage reuse cached code (conv=%s) code=%s cancel=%s query=%s modify=%s anaphora=%s msg=%r",
+                conversation_id, code, want_cancel_implicit, want_query_implicit,
+                bool(_ORDER_MODIFY_RE.search(text)), has_anaphora, text[:80],
+            )
+        elif _ORDER_HISTORY_QUERY_RE.search(text):
+            # Consulta de historial SIN código y SIN cache → pedir el código.
+            logger.info(
+                "Order history query without code (conv=%s) msg=%r",
+                conversation_id, text[:80],
+            )
+            return {
+                "reply": (
+                    "Para consultar tu pedido necesito el código de confirmación que te "
+                    "enviamos al finalizar la compra (formato ORD-XXXX, por ejemplo "
+                    "ORD-0001). ¿Lo tienes a mano?"
+                ),
+                "tool_calls": [],
+                "assistant_embedding": None,
+                "conversation_id": conversation_id,
+                "urgency_level": "NORMAL",
+                "empty_response": False,
+                "order_completed": False,
+                "booking_success": False,
+                "reminder_action": None,
+            }
+        else:
+            return None
+
+    # Guardar el código (explícito o cacheado) como el último ORD referenciado.
+    store_last_order_code(conversation_id, code)
+
+    want_cancel = bool(_ORDER_CANCEL_RE.search(text))
+    cancelled_negated = bool(_ORDER_NEGATION_RE.search(text))
+    want_query = bool(_ORDER_QUERY_RE.search(text))
+    want_modify = bool(_ORDER_MODIFY_RE.search(text))
+
+    logger.info(
+        "Order manage (conv=%s) code=%s cancel=%s neg=%s query=%s modify=%s msg=%r",
+        conversation_id, code, want_cancel, cancelled_negated, want_query, want_modify, text[:80],
+    )
+
+    tool_result = await execute_tool(
+        "get_order",
+        {"order_number": code},
+        tenant_id,
+        http_client,
+        customer_phone,
+        None,
+        conversation_id,
+        tenant_tz=tenant_tz,
+    )
+    result = tool_result.get("result") or {}
+    error = result.get("error") if isinstance(result, dict) else None
+
+    def _response(reply: str, order_done: bool = False) -> dict:
+        return {
+            "reply": reply,
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": order_done,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    if tool_result.get("error") or error or not (isinstance(result, dict) and result.get("done")):
+        code_err = (error or {}).get("code") if isinstance(error, dict) else None
+        if code_err == "order_forbidden":
+            return _response(
+                f"Este pedido {code} pertenece a otro cliente. Si crees que es un error, "
+                "escríbenos por aquí y lo revisamos."
+            )
+        if code_err == "order_not_found":
+            return _response(
+                f"No encontré ningún pedido con el código {code}. ¿Puedes verificarlo en "
+                "tu confirmación de compra?"
+            )
+        return _response(
+            f"No pude consultar tu pedido {code}. Intenta de nuevo en unos segundos."
+        )
+
+    order = result.get("order") or {}
+    status = (order.get("status") or "PENDING").upper()
+    total = _as_float(order.get("total"), 0.0)
+    currency = order.get("currency") or "USD"
+    payment = order.get("payment_method") or ""
+    fulfillment = "Retiro en el local" if order.get("fulfillment_type") == "PICKUP" else "Envío a domicilio"
+    expiry = _order_expiry_label(order.get("expires_at"), tenant_tz)
+
+    def _pending_summary() -> str:
+        lines = [
+            f"📦 Pedido {code}",
+            f"Estado: {_status_badge('PENDING')}" + (f" — {expiry}" if expiry else ""),
+        ]
+        lines.append(_order_items_lines(order))
+        lines.append(
+            f"Total: ${total:.2f} {currency} — Pago: {payment}. {fulfillment}."
+        )
+        return "\n".join(lines)
+
+    # --- Validación PENDING vs PAID/LOCKED ---
+    if status not in ("PENDING",):
+        friendly = {
+            "PAID": "ya fue PAGADO",
+            "LOCKED": "está BLOQUEADO",
+            "PROCESSING": "ya está EN PREPARACIÓN",
+            "CANCELLED": "ya fue CANCELADO",
+        }.get(status, f"está en estado {status}")
+        if status == "CANCELLED":
+            return _response(
+                f"Tu pedido {code} ya fue cancelado. Si deseas los productos de nuevo, "
+                "puedes realizar un nuevo pedido."
+            )
+        return _response(
+            f"Tu pedido {code} {friendly} y no admite modificaciones ni cancelación. "
+            "Si necesitas ayuda con él, escríbenos a la tienda."
+        )
+
+    # --- PENDING ---
+    if want_cancel and not cancelled_negated:
+        cancel_result = await execute_tool(
+            "cancel_order",
+            {"order_number": code},
+            tenant_id,
+            http_client,
+            customer_phone,
+            None,
+            conversation_id,
+            tenant_tz=tenant_tz,
+        )
+        cres = cancel_result.get("result") or {}
+        if cancel_result.get("error") or not (isinstance(cres, dict) and cres.get("done")):
+            c_err = (cres.get("error") or {}).get("code") if isinstance(cres, dict) else None
+            if c_err == "order_not_modifiable":
+                return _response(
+                    f"No pude cancelar {code}: ya no está pendiente (fue pagado o procesado)."
+                )
+            return _response(
+                f"No pude cancelar tu pedido {code}. Intenta de nuevo o escríbenos."
+            )
+        clear_last_order_code(conversation_id)
+        return _response(
+            f"✅ Ya cancelé tu pedido {code}. Se anuló y devolvimos el inventario. "
+            "¿En qué más puedo ayudarte?",
+            order_done=True,
+        )
+
+    if want_modify:
+        return _response(
+            _pending_summary()
+            + "\n\nComo sigue PENDIENTE puedo modificar tu pedido (agregar o retirar "
+            "productos). ¿Cuál es el cambio que deseas?"
+        )
+
+    return _response(_pending_summary())
+
+
+async def _try_checkout_confirmation(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    context: list[dict] | None,
+    conversation_id: str | None,
+    business_model: str,
+    tenant_tz: str,
+    http_client: httpx.AsyncClient,
+    reminder_pending: bool = False,
+    slot_pending: bool = False,
+) -> dict | None:
+    """Shortcut determinista de CHECKOUT (sin LLM) con PERSISTENCIA de datos.
+
+    Reglas (anti-amnesia checkout):
+      1. PERSISTENCIA DE DATOS ACUMULADOS: nombre, método de pago y forma de
+         entrega que el cliente YA haya dado en mensajes anteriores de la misma
+         conversación se guardan en _CHECKOUT_STATE_CACHE. Si un dato ya se sabe,
+         PROHIBIDO volver a pedirlo.
+      2. INMUTABILIDAD DEL CARRITO: este flujo NUNCA toca el carrito. Al
+         responder 'pickup'/'efectivo' (logística) los ítems del carrito quedan
+         exactamente como estaban — solo checkout_order con éxito los vacía.
+      3. DISPARO AUTOMÁTICO: en cuanto el carrito tiene ítems y se conocen los
+         tres campos (nombre, entrega/PICKUP y pago), se ejecuta checkout_order
+         INMEDIATAMENTE, sin preguntas redundantes.
+
+    Se dispara (a) con un mensaje de cierre ('confirmar', 'proceder', 'listo'),
+    (b) cuando hay un estado de checkout acumulado y el mensaje aporta algún
+    dato logístico (pago/entrega/nombre) que continúa ese flujo, o (c) con un
+    asentimiento corto ('sí'/'ok'/'dale') a la pregunta de datos pendientes.
+    NUNCA relista el catálogo ni reinicia la venta. None si no aplica (LLM)."""
+    if business_model not in ("retail", "hybrid") or reminder_pending:
+        return None
+
+    cart = get_cart_cache(conversation_id)
+    items = (cart or {}).get("items") or []
+    if not items:
+        return None
+    if slot_pending:
+        return None
+
+    text = (message or "").strip()
+
+    # Selección de PRODUCTOS contra el catálogo cacheado ("sí, un ventilador",
+    # "opción 1", "ambos") nunca es un dato de checkout (nombre/pago): pasa al
+    # interceptor de carrito. Evita que un mensaje de selección se trate como
+    # "carlos zapata efectivo" cuando ya hay estado de checkout acumulado.
+    if _looks_like_cart_selection(text, conversation_id):
+        return None
+
+    # --- Trigger: confirmación explícita o continuación de un checkout activo
+    prior = get_checkout_state(conversation_id) or {}
+    has_prior = bool(prior.get("name") or prior.get("payment") or prior.get("delivery"))
+    if not _detect_checkout_confirm(text, business_model, reminder_pending):
+        provided_data = bool(
+            _extract_payment_method(text)
+            or _extract_delivery_mentioned(text)
+            or _extract_customer_name_checkout(text)
+        )
+        ack = bool(_CHECKOUT_ACK_RE.search(text)) if has_prior else False
+        if not (has_prior and (provided_data or ack)):
+            return None
+
+    # --- Acumular datos: primero lo ya guardado, luego lo del mensaje actual
+    name = prior.get("name") or ""
+    payment = prior.get("payment") or ""
+    delivery = prior.get("delivery") or ""
+
+    extracted_name = _extract_customer_name_checkout(text)
+    if extracted_name:
+        name = extracted_name
+    if not name:
+        name = _customer_name_from_context(context)
+
+    pay_msg = _extract_payment_method(text)
+    if pay_msg:
+        payment = pay_msg
+    deliv_msg = _extract_delivery_mentioned(text)
+    if deliv_msg:
+        delivery = deliv_msg
+    if delivery not in ("PICKUP", "HOME"):
+        delivery = "PICKUP"
+
+    store_checkout_state(
+        conversation_id,
+        tenant_id,
+        name=name or None,
+        payment=payment or None,
+        delivery=delivery or None,
+    )
+
+    total = cart_total(cart)
+
+    def _response(reply: str, order_done: bool = False) -> dict:
+        return {
+            "reply": reply,
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": order_done,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # --- Sólo se pide lo que aún falta (nunca lo que ya se sabe)
+    missing = []
+    if not name:
+        missing.append("tu nombre")
+    if not payment:
+        missing.append("el método de pago (PAGO_MOVIL, ZELLE o EFECTIVO)")
+    if missing:
+        reply = (
+            f"Para finalizar tu pedido actual:\n{_cart_lines(cart)}\n"
+            f"Total: ${total:.2f}.\n\n"
+            f"Me hace falta: {' y '.join(missing)}. "
+            f"¿Me los confirmas para crear la orden?"
+        )
+        return _response(reply)
+
+    # --- Los tres campos están completos → disparamos checkout_order
+    logger.info(
+        "Checkout trigger: checkout_order acumulado (conv=%s, nombre=%s, pago=%s, entrega=%s)",
+        conversation_id, name, payment, delivery,
+    )
+    tool_result = await execute_tool(
+        "checkout_order",
+        {
+            "customer_name": name,
+            "delivery_address": delivery,
+            "payment_method": payment,
+        },
+        tenant_id,
+        http_client,
+        customer_phone,
+        customer_id,
+        conversation_id,
+        tenant_tz=tenant_tz,
+    )
+    result = tool_result.get("result") or {}
+    tool_error = tool_result.get("error")
+    trace = [{
+        "tool": "checkout_order",
+        "arguments": {
+            "customer_name": name,
+            "delivery_address": delivery,
+            "payment_method": payment,
+        },
+        "result": result,
+        "duration_ms": tool_result.get("duration_ms", 0),
+    }]
+
+    if tool_error or not (isinstance(result, dict) and result.get("done")):
+        code = (result.get("error") or {}).get("code") if isinstance(result, dict) else None
+        known = {
+            "empty_cart": "Tu carrito ya está vacío. ¿Quieres agregar algo más?",
+            "invalid_payment_method": (
+                "El método de pago debe ser PAGO_MOVIL, ZELLE o EFECTIVO. "
+                "¿Con cuál prefieres finalizar?"
+            ),
+            "missing_customer_name": "Necesito tu nombre para crear la orden.",
+        }
+        if code == "invalid_payment_method":
+            # El pago intentado no era válido: se olvida para que el cliente
+            # re-elija uno correcto (los demás campos quedan intactos).
+            reset_checkout_field(conversation_id, "payment")
+        logger.warning("Checkout trigger error: %s", tool_error or result)
+        return _response(
+            known.get(code, "No pude crear la orden. Revisa los datos y vuelve a intentarlo."),
+            order_done=False,
+        )
+
+    order_total = result.get("total") or total
+    order_status = result.get("status") or "CONFIRMED"
+    order_number = result.get("order_number") or ""
+    entrega = "Retiro en el local (PICKUP)." if delivery == "PICKUP" else "Envío a domicilio."
+    clear_checkout_state(conversation_id)
+    code_line = f"Código de pedido: {order_number}\n" if order_number else ""
+    expiry_note = (
+        "⏳ Tu pedido queda PENDIENTE hasta que confirmes el pago. Si no lo confirmas "
+        "en 24 horas se cancela automáticamente."
+        if order_status == "PENDING" else ""
+    )
+    return _response(
+        f"¡Listo! ¡Pedido confirmado! ✅\n{_cart_lines(cart)}\n"
+        f"{code_line}"
+        f"Total: ${_as_float(order_total, total):.2f} — Pago: {payment}. {entrega}\n"
+        + (f"{expiry_note}\n" if expiry_note else "")
+        + f"¿En qué más puedo ayudarte?",
+        order_done=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shortcut determinista de selección de PRODUCTOS por opción (e-commerce)
+# ---------------------------------------------------------------------------
+# El LLM confunde a veces los índices numéricos ("opción 1", "opción 3")
+# cuando el cliente pide VARIOS productos en un solo mensaje ("quiero 3 de la
+# opción 1, 1 de la opción 3, 2 de la opción 5") y manda a add_to_cart el
+# producto equivocado. Este atajo ejecuta add_to_cart DIRECTAMENTE (sin LLM)
+# mapeando cada "opción N" contra el catálogo REAL cacheado de la conversación
+# (el resultado del último search_catalog), con el product_id y el price
+# EXACTOS de esa posición. Si algo no cuadra, devuelve None y el LLM procesa.
+_OPTION_SELECT_RE = re.compile(
+    r"(?:"
+    # forma A: cantidad + ("opción N" | "de la N"/"de la opción N")
+    r"(?:\b(?P<qty>\d{1,2})\s*(?:unidades?\s+)?(?:de\s+|del\s+|de la\s+|de las\s+)?)"
+    r"(?:\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<op_opt>\d{1,2})|\b(?:la|el)\s*(?P<la_opt>\d{1,2}))"
+    r"|"
+    # forma B: "opción N" sin cantidad (se interpreta como 1)
+    r"\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<opt_only>\d{1,2})"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _parse_option_selections(message: str | None) -> list[tuple[int, int]]:
+    """Extrae pares (cantidad, índice_de_opción) de un mensaje estilo
+    'quiero 3 de la opción 1, 1 de la opción 3, 2 de la opción 5' o
+    '2 de la 1 y 1 de la 3'. 'opción N' sin cantidad se interpreta como 1.
+    También captura selección SOLO numérica/ordinal ('el 1 y el 2',
+    'quiero el 1 y el 2', 'la primera y la tercera') SIEMPRE que el mensaje
+    completo sea una lista de números/ordinales sin palabras de producto
+    ('2 ventiladores' NO entra aquí: lo resuelve la ruta por NOMBRE).
+    Devuelve [] si no hay selecciones por opción (el LLM procesa)."""
+    text = (message or "").strip()
+    if not text:
+        return []
+    selections: list[tuple[int, int]] = []
+    for m in _OPTION_SELECT_RE.finditer(text):
+        qty_raw = m.group("qty")
+        opt_raw = m.group("op_opt") or m.group("la_opt") or m.group("opt_only")
+        try:
+            qty = int(qty_raw) if qty_raw else 1
+            opt = int(opt_raw)
+        except (TypeError, ValueError):
+            continue
+        if qty < 1 or qty > 99 or opt < 1 or opt > 99:
+            continue
+        selections.append((qty, opt))
+    if selections:
+        return selections
+    # "el 1 y el 2", "quiero el 1 y el 2", "la primera y la segunda": el mensaje
+    # completo debe ser SOLO números/ordinales (con artículos/verbo inicial).
+    m = _NUMERIC_ONLY_SELECT_RE.match(text)
+    if not m:
+        return []
+    for item in _NUMERIC_ITEM_RE.finditer(m.group("items")):
+        num = item.group("num")
+        if num is not None and num.isdigit():
+            try:
+                opt = int(num)
+            except (TypeError, ValueError):
+                continue
+        else:
+            opt = _ORDINAL_MAP.get((item.group("ord") or "").lower())
+            if opt is None:
+                continue
+        if 1 <= opt <= 99:
+            selections.append((1, opt))
+    return selections
+
+
+# ---------------------------------------------------------------------------
+# Selección afirmativa de productos por NOMBRE (amnesia de intención retail)
+# ---------------------------------------------------------------------------
+# Bug reportado: tras mostrar el catálogo, "sí, un ventilador y un colchón"
+# (o "ambos", "quiero el 1 y el 2") hacía que el agente saludara y re-listara
+# el catálogo en vez de ejecutar add_to_cart. Este bloque añade la CAPTURA
+# DIRECTA DE SELECCIÓN (Affirmative Intent): frases de confirmación/selección
+# tras ver el catálogo se resuelven contra los productos REALES cacheados
+# (resultado del último search_catalog) y se ejecuta add_to_cart inmediatamente,
+# sin pasar por el LLM. El mapeo admite números de opción, ordinales, "ambos/
+# todos" y nombres o nombres PARCIALES del producto ("ventilador" → Ventilador
+# de Pie, "colchón" → Colchón Matrimonial). Nunca es una pregunta informativa
+# ("¿cuánto cuesta X?", "¿tienen X?") ni una negación.
+_NUMERIC_ONLY_SELECT_RE = re.compile(
+    r"^\s*(?P<explicit>"
+    r"quier[oae]s?\w*|querri\w*|quisier\w*|dame|d[eé]melo|d[aá]melos|"
+    r"me\s+llevo|llev[oae]\w*|necesit\w*|p[cá]sam\w*|"
+    r"s[oó]l[oa]\w*|s[oó]lamente|agr[eé]g\w*|"
+    r"s[ií](?:\s*,\s*quiero)?|compr\w*|c[oó]br\w*"
+    r")?\s*"
+    r"(?P<items>"
+    r"(?:(?:el|la|los|las|opci[oó]n(?:es)?|n[uú]mero(?:s)?)\s+)?"
+    r"(?:(?P<num>\d{1,2})|(?P<ord>primer\w*|segund\w*|tercer\w*|cuart\w*|"
+    r"quint\w*|sext\w*|s[eé]ptim\w*|octav\w*))"
+    r"(?:\s*(?:y|,|e|o)\s*(?:(?:el|la|los|las|opci[oó]n(?:es)?|"
+    r"n[uú]mero(?:s)?)\s+)?"
+    r"(?:\d{1,2}|primer\w*|segund\w*|tercer\w*|cuart\w*|quint\w*|sext\w*|"
+    r"s[eé]ptim\w*|octav\w*))*"
+    r")"
+    r"\s*[!.¿?]*\s*$",
+    re.IGNORECASE,
+)
+_NUMERIC_ITEM_RE = re.compile(
+    r"(?:(?:el|la|los|las|opci[oó]n(?:es)?|n[uú]mero(?:s)?)\s+)?"
+    r"(?P<num>\d{1,2}|(?P<ord>primer\w*|segund\w*|tercer\w*|cuart\w*|"
+    r"quint\w*|sext\w*|s[eé]ptim\w*|octav\w*))",
+    re.IGNORECASE,
+)
+# "ambos"/"todos"/"todo" → todo el catálogo (1 de cada uno).
+_BOTH_ALL_RE = re.compile(r"\b(?:amb\w*|tod[oa]\w*)\b", re.IGNORECASE)
+# Selección explícita: afirmación o verbo de compra tras ver el catálogo.
+_AFFIRMATIVE_SELECT_RE = re.compile(
+    r"\b(?:s[ií](?:\s*,\s*(?:quiero|necesito|dame|agr[eé]g\w*))?|claro|dale|"
+    r"ok|okay|de\s+acuerdo|perfecto|correcto|exacto|v[aá]mo\w*|"
+    r"quier\w*|querr[ií]a|quisier\w*|necesit\w*|dame|d[eé]me|d[eé]melo|"
+    r"d[aá]melos|agr[eé]g\w*|a[ñn]ade\w*|me\s+llevo|llev[oae]\w*|"
+    r"compr\w*|c[oó]br\w*|p[cá]sam\w*|lleve\w*|"
+    r"s[oó]l[oa]m?ent?e|s[oó]lo(?:\s+el|\s+la|\s+los|\s+las|\s+opci\w+)?)\b",
+    re.IGNORECASE,
+)
+# Preguntas informativas: NUNCA disparan add_to_cart (el LLM responde/busca).
+_PRODUCT_INFO_QUERY_RE = re.compile(
+    r"\b(?:cu[aá]nt[oa]\w*|cuest[ao]\w*|precio\w*|tienen|hay\b|h[aá]y\b|"
+    r"existe\w*|marca\w*|modelo\w*|talla\w*|color\w*|disponible\w*|"
+    r"queda\w*|recomiend\w*|venden\w*|vende\b|ofrec\w*|pued[ae]s?\w*|"
+    r"tienen\s+precio|qu[eé]\w*\s+tal|c[uú]al\w*)\b|[?¿]",
+    re.IGNORECASE,
+)
+# Negación al inicio: "no"/"nada"/"no quiero" → no es una selección.
+_NEGATION_RE = re.compile(r"^\s*(?:no|nop|nada(?:\s+m[aá]s)?)\b", re.IGNORECASE)
+# Palabras genéricas de trámite/pregunta que nunca son nombre de producto
+# (se filtran de los tokens del mensaje antes de cotejar contra el catálogo).
+_PRODUCT_NAME_EXTRA_WORDS = {
+    "garantia", "marca", "modelo", "precio", "talla", "color", "envio",
+    "entrega", "retiro", "original", "nuevo", "usado", "oferta", "descuento",
+    "unidad", "unidades", "producto", "productos", "pieza", "piezas",
+    "repuesto", "repuestos", "accesorio", "accesorios", "disponible",
+    "cuanto", "cuesta", "cuestan", "tienen", "tiene", "hay", "existe",
+    "venden", "vende", "puedes", "puedo", "quieres",
+}
+# Palabras DEMASIADO genéricas dentro del NOMBRE de un producto para usarse
+# como clave de búsqueda ("Ventilador de PIE"): evita que "me duele el pie"
+# agregue un ventilador al carrito.
+_PRODUCT_TAIL_WORDS = {
+    "pie", "pulgada", "pulgadas", "cm", "mts", "litro", "litros", "galon",
+    "unidad", "pack", "caja", "juego", "par", "set", "talla", "color",
+    "original", "generico", "premium", "plus", "pro", "nuevo", "usado",
+    "basico", "basica", "estandar", "profesional", "industrial", "sencillo",
+    "simple", "max", "maximo", "maxima", "extra", "encima",
+}
+_NAME_NUMBER_WORDS = {
+    "un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5,
+    "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10, "once": 11,
+    "doce": 12, "veinte": 20, "treinta": 30,
+}
+# Conectores/artículos que separan un número de su producto ("3 DEL filtro").
+_QTY_SKIP_WORDS = {"de", "del", "la", "el", "los", "las", "un", "una", "y", "e", "o"}
+
+
+def _qty_from_tokens(tokens: list[str], pos: int) -> int:
+    """Cantidad asociada a un token de producto: escanea hacia atrás hasta 3
+    posiciones buscando un número o número-en-palabra ("3 del filtro" → 3,
+    "2 ventiladores" → 2, "un ventilador" → 1). Si no hay → 1."""
+    for back in range(1, min(4, pos + 1)):
+        prev = tokens[pos - back]
+        if prev.isdigit():
+            try:
+                qty = int(prev)
+                return qty if 1 <= qty <= 99 else 1
+            except (TypeError, ValueError):
+                continue
+        low = (prev or "").lower()
+        if low in _NAME_NUMBER_WORDS:
+            return _NAME_NUMBER_WORDS[low]
+        if low in _QTY_SKIP_WORDS:
+            continue
+        # Verbo de selección ("quiero", "dame") corta la búsqueda: el número
+        # pertenece a OTRA cláusula, no a este producto.
+        break
+    return 1
+
+
+def _match_catalog_by_names(message: str, catalog: list[dict]) -> list[tuple[int, dict]]:
+    """Coteja nombres/productos PARCIALES del mensaje contra los productos
+    REALES del catálogo cacheado. Devuelve pares (cantidad, producto) de los
+    productos encontrados, con cantidades explícitas ("2 ventiladores y 1
+    colchón" → ventilador×2, colchón×1). Substring normalizado (sin tildes)
+    con plural: "ventilador" ⊂ "ventiladores", "colchón" → Colchón Matrimonial."""
+    norm_msg = _strip_accent(message or "").lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", norm_msg) if t]
+
+    stop = _CHECKOUT_STOP_WORDS | _PRODUCT_NAME_EXTRA_WORDS
+    words = [
+        (i, t) for i, t in enumerate(tokens)
+        if len(t) >= 3 and t not in stop and t not in _NAME_ARTICLES and t not in _NAME_JUNK_TOKENS
+    ]
+    if not words:
+        return []
+
+    sig_by_product: list[tuple[dict, list[str]]] = []
+    for product in catalog:
+        name = _strip_accent(
+            str(product.get("name") or product.get("product_name") or "")
+        ).lower()
+        sig = [
+            w for w in re.split(r"[^a-z0-9]+", name) if w
+            and len(w) >= 3 and w not in _PRODUCT_TAIL_WORDS
+        ]
+        if sig:
+            sig_by_product.append((product, sig))
+
+    matched: dict[str, list] = {}
+    for pos, w in words:
+        for product, sig in sig_by_product:
+            for s in sig:
+                if s in w or w in s:
+                    pid = str(product.get("id") or product.get("product_id") or "")
+                    qty = _qty_from_tokens(tokens, pos)
+                    if pid in matched:
+                        matched[pid][0] = max(matched[pid][0], qty)
+                    else:
+                        matched[pid] = [qty, product]
+                    break
+    return [(rec[0], rec[1]) for rec in matched.values()]
+
+
+def _merge_cart_resolved(pairs: list[tuple[int, dict]]) -> list[tuple[int, dict]]:
+    """Combina la misma línea (por product_id) sumando cantidades. Las
+    repeticiones del mismo producto dentro de un turno se fusionan."""
+    merged: dict[str, list] = {}
+    for qty, product in pairs:
+        pid = str(product.get("id") or product.get("product_id") or "")
+        if not pid:
+            continue
+        if pid in merged:
+            merged[pid][0] += qty
+        else:
+            merged[pid] = [qty, product]
+    return [(rec[0], rec[1]) for rec in merged.values()]
+
+
+def _resolve_cart_selection(
+    message: str | None, catalog: list[dict]
+) -> list[tuple[int, dict]] | None:
+    """Resuelve una SELECCIÓN determinista de productos del carrito contra el
+    catálogo REAL cacheado. En orden de prioridad:
+      1. numeración explícita ("opción 1", "3 de la opción 5", "el 1 y el 2"),
+      2. "ambos"/"todos"/"todo" → todos los ítems listados,
+      3. afirmación/verbo de compra + nombre (parcial) del producto
+         ("sí, un ventilador y un colchón", "quiero el ventilador y 2 filtros").
+    Devuelve None si el mensaje NO es una selección clara (pregunta
+    informativa, negación, catálogo vacío, índice fuera de rango…): en ese caso
+    el LLM procesa (responder/buscar/aclarar). El interceptor NUNCA saluda ni
+    re-lista el catálogo cuando devuelve una selección."""
+    text = (message or "").strip()
+    if not text or not catalog:
+        return None
+
+    numeric = _parse_option_selections(text)
+    if numeric:
+        resolved = []
+        for qty, idx in numeric:
+            if idx < 1 or idx > len(catalog):
+                logger.warning(
+                    "Cart selection: opción %d fuera de rango (catálogo=%d) -> LLM",
+                    idx, len(catalog),
+                )
+                return None
+            resolved.append((qty, catalog[idx - 1]))
+        # Combo numérico + nombre ("sí, 3 de la opción 1 y el filtro"): los
+        # nombres de producto que acompañen a los números también entran.
+        if _AFFIRMATIVE_SELECT_RE.search(text) and not _NEGATION_RE.match(text):
+            resolved += _match_catalog_by_names(text, catalog)
+        return _merge_cart_resolved(resolved)
+
+    if _BOTH_ALL_RE.search(text) and not _NEGATION_RE.match(text):
+        return [(1, p) for p in catalog]
+
+    if _PRODUCT_INFO_QUERY_RE.search(text):
+        return None
+
+    if not _AFFIRMATIVE_SELECT_RE.search(text) or _NEGATION_RE.match(text):
+        return None
+
+    hits = _match_catalog_by_names(text, catalog)
+    if not hits:
+        return None
+    return hits
+
+
+def _looks_like_cart_selection(message: str | None, conversation_id: str | None) -> bool:
+    """True si el mensaje es una SELECCIÓN de productos contra el catálogo
+    cacheado (número de opción, ambos/todos o afirmación + nombre). Se usa para
+    que el flujo de CHECKOUT (que pide nombre/pago) no secuestre un mensaje de
+    selección cuando ya hay estado de checkout acumulado."""
+    catalog = get_catalog_products(conversation_id)
+    if not catalog:
+        return False
+    return _resolve_cart_selection(message, catalog) is not None
+
+
+# ---------------------------------------------------------------------------
+# Flujo de PRODUCTO PENDIENTE (oferta desde vitrina pública / chat)
+# ---------------------------------------------------------------------------
+# Cuando el cliente pregunta por UN producto concreto ("Me interesa el
+# producto \"Ventilador\" (60.00 USD). ¿Está disponible?" — el mensaje exacto
+# que genera el clic en la vitrina pública), el agente resuelve el producto
+# REAL contra el catálogo del tenant y lo guarda como "pendiente de agregar".
+# Un "sí" del cliente a continuación ejecuta add_to_cart DIRECTO con ese
+# producto exacto (product_id/precio reales). Es el fix del bug: con 500
+# productos el LLM ante el clic de la vitrina respondía re-listando TODO el
+# catálogo (y el "sí" posterior volvía a listarlo por el sticky de selección).
+# Patrón inequívoco de la vitrina: el nombre va ENTRE COMILLAS tras "producto".
+_VITRINA_QUOTED_PRODUCT_RE = re.compile(
+    r"""producto\s*["“](?P<name>[^"”]+)["”]""",
+    re.IGNORECASE,
+)
+# Frases generales de interés por UN producto concreto ("me interesa X",
+# "¿está disponible X?", "¿tienes X?", "¿cuánto cuesta X?"...). Solo se usa
+# para EXTRAER el nombre candidato; la resolución contra el catálogo REAL
+# (search_catalog) filtra cualquier falso positivo.
+_PRODUCT_INTEREST_RE = re.compile(
+    r"""(?:me\s+interesa(?:\s+el\s+producto|\s+el\s+|\s+la\s+|\s+un\s+|\s+una\s+)?"""
+    r"|estoy\s+interesad[oa]\s+en\s+(?:el\s+|la\s+|un\s+|una\s+)?"
+    r"|quiero\s+(?:comprar\s+|el\s+producto\s+|el\s+|la\s+|un\s+|una\s+)?"
+    r"|quisier[ea]\s+(?:comprar\s+|el\s+|la\s+|un\s+|una\s+)?"
+    r"|dame\s+(?:el\s+|la\s+|un\s+|una\s+)?"
+    r"|est[aá]\s+disponible(?:\s+el\s+|\s+la\s+|\s+un\s+|\s+una\s+)?"
+    r"|\btienen(?:s)?\s+(?:el\s+|la\s+|alg[uú]n\s+|alg[uú]na\s+)?"
+    r"|\b(?:hay|h[aá]y)\s+(?:el\s+|la\s+|alg[uú]n\s+|alg[uú]na\s+)?"
+    r"|\bvenden\s+(?:el\s+|la\s+)?"
+    r"|cu[aá]nt[oa]\s+cuest\w*\s+(?:el\s+|la\s+)?"
+    r"|precio\s+del\s+|precio\s+de\s+(?:el\s+|la\s+)?"
+    r")\s*"
+    r"[\"“]?(?P<name>[A-Za-zÁÉÍÓÚÑÜáéíóúñü0-9][A-Za-zÁÉÍÓÚÑÜáéíóúñü0-9 ,.\-/'/]{1,60})[\"”]?",
+    re.IGNORECASE,
+)
+# Precio opcional entre paréntesis de la vitrina: "... (60.00 USD)".
+_PRODUCT_PRICE_HINT_RE = re.compile(
+    r"\(\s*(?P<price>\d+(?:[.,]\d+)?)\s*(?:USD|US\$|Bs\.?|BSS|E|EUR)?\s*\)",
+    re.IGNORECASE,
+)
+# Confirmación CORTA de agregar el producto pendiente. Full-match aislado:
+# "sí", "dale", "ok", "adelante", "agrégalo", "cóbralo", "me lo llevo"...
+# Deben quedarse SOLOS para no secuestrar selecciones con nombre ("sí, un
+# ventilador"), checkout ("listo"/"confirmar") ni negaciones ("no").
+_PENDING_CONFIRM_RE = re.compile(
+    r"""^\s*(?:"""
+    r"""s[ií]|s[ií],?\s+(?:dale|claro|adelante|por\s+favor|agr[eé]g\w*|lo\s+quiero)|"""
+    r"""d[au]le|dalo|adelante|claro(?:,\s*que\s+s[ií])?|ok|okey|okay|"""
+    r"""de\s+acuerdo|perfecto|seguro|lo\s+quiero|s[ií]\s+lo\s+quiero|"""
+    r"""agr[eé]g\w*|a[ñn]ad\w*|me\s+lo\s+ll[eé]v[oa]|c[oó]br\w*|"""
+    r"""ll[eé]v[aá]mel[oa]|por\s+supuesto|v[aá]mos?|v[aá]mon\w*"""
+    r""")\s*[.!]*\s*$""",
+    re.IGNORECASE,
+)
+# Tokens que delatan que el "nombre" extraído NO es un producto (agenda/
+# trámite/pedido), para que la extracción no secuestre esas intenciones.
+_PENDING_PRODUCT_STOP_WORDS = {
+    "agendar", "agendo", "agenda", "reagendar", "cita", "citas", "turno",
+    "turnos", "cancelar", "reservar", "pedido", "factura", "cobrar",
+    "servicio", "servicios", "reparacion", "reparaciones", "mantenimiento",
+    "instalacion", "instalaciones", "envio", "entrega", "retiro", "nada",
+    "ver", "mira", "mostrar", "colocar",
+}
+# Verbo de compra directa: "quiero/dame/me llevo/compra el X" → agregar al
+# carrito YA (sin pasar por la pregunta "¿lo agrego?"). La vitrina usa "me
+# interesa... ¿está disponible?" (pregunta → primero confirma disponibilidad).
+_BUY_ORDER_VERB_RE = re.compile(
+    r"\b(?:quier\w*|querr[ií]a|quisier\w*|dame|d[eé]me|d[eé]melo|"
+    r"d[aá]melos|me\s+ll[eo]v[oa]|ll[eé]v[ae]mel[oa]|compr\w*|"
+    r"adqui[eé]r\w*|necesit\w*|p[cá]sam\w*|lleve\w*)\b",
+    re.IGNORECASE,
+)
+# Mensaje que es UNA pregunta ("¿está disponible?", "¿cuánto cuesta?") → la
+# vitrina y las consultas informativas NO disparan compra directa.
+_Q_MESSAGE_RE = re.compile(r"[¿?]|disponible\w*|cu[aá]nt[oa]\w*|precio\w*")
+
+
+def _extract_pending_product(
+    message: str | None,
+) -> tuple[str, float | None] | None:
+    """Extrae (nombre_producto, precio_hint) de un mensaje de la vitrina o de
+    interés por UN producto concreto. None si no parece una consulta de un
+    producto puntual (no secuestra citas/ORD-E/negaciones/multiproducto)."""
+    text = (message or "").strip()
+    if not text or len(text) > 180:
+        return None
+
+    # Negación y selección por número NO son interés de producto.
+    if _NEGATION_RE.match(text) or _parse_option_selections(text):
+        return None
+
+    # Formato inequívoco de la vitrina: producto "X" (precio opcional).
+    m = _VITRINA_QUOTED_PRODUCT_RE.search(text)
+    if m:
+        name = m.group("name").strip().strip('"“” \t')
+        if not name:
+            return None
+        price = None
+        pm = _PRODUCT_PRICE_HINT_RE.search(text)
+        if pm:
+            try:
+                price = float(pm.group("price").replace(",", "."))
+            except (TypeError, ValueError):
+                price = None
+        if _pending_name_blocked(name):
+            return None
+        return name, price
+
+    m = _PRODUCT_INTEREST_RE.search(text)
+    if m:
+        name = m.group("name").strip().strip('"“” \t').rstrip(".,;:!?¿¡")
+        name = re.sub(r"\s{2,}", " ", name)
+        if 2 <= len(name) <= 60 and not _pending_name_blocked(name):
+            return name, None
+    return None
+
+
+def _pending_name_blocked(name: str) -> bool:
+    """True si el nombre extraído contiene tokens de agenda/trámite/pedido que
+    jamás son un producto de la vitrina (evita capturar "quiero ver mis citas",
+    "cancelar mi pedido", "agendar una cita"...)."""
+    tokens = {
+        t for t in re.split(r"[^a-z0-9]+", _strip_accent(name or "").lower()) if t
+    }
+    return bool(tokens & _PENDING_PRODUCT_STOP_WORDS)
+
+
+def _pick_best_catalog_match(name: str, catalog: list[dict]) -> dict | None:
+    """Elige el producto REAL del catálogo que coincide de forma inequívoca con
+    el nombre preguntado (match exacto normalizado primero, luego substring).
+    None si hay ambigüedad (varios candidatos) → el LLM aclara."""
+    norm = _strip_accent(name or "").lower().strip()
+    if not norm:
+        return None
+    exact: list[dict] = []
+    partial: list[dict] = []
+    for p in catalog:
+        pname = _strip_accent(
+            str(p.get("name") or p.get("product_name") or "")
+        ).lower().strip()
+        if not pname:
+            continue
+        if pname == norm:
+            exact.append(p)
+        elif norm in pname or pname in norm:
+            partial.append(p)
+    candidates = exact or partial
+    if len(candidates) != 1:
+        if len(candidates) > 1:
+            logger.warning(
+                "Pending product: match ambiguo para %r (%d candidatos) -> LLM aclara",
+                name, len(candidates),
+            )
+        return None
+    return candidates[0]
+
+
+async def _resolve_pending_product(
+    name: str,
+    tenant_id: str,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Devuelve el producto REAL del catálogo del tenant que coincide con el
+    nombre preguntado. Usa el cache de search_catalog de la conversación; si no
+    hay catálogo cacheado, llama a search_catalog (como haría el LLM) y lo
+    cachea. None si no hay match inequívoco o el catálogo es inalcanzable."""
+    catalog = get_catalog_products(conversation_id)
+    if not catalog:
+        try:
+            res = await execute_tool(
+                "search_catalog",
+                {"query_text": name},
+                tenant_id,
+                http_client,
+                conversation_id=conversation_id,
+            )
+        except Exception:
+            logger.warning("Pending product: search_catalog falló", exc_info=True)
+            return None
+        result = res.get("result") or {}
+        products = result.get("products") if isinstance(result, dict) else []
+        if not isinstance(products, list) or not products:
+            logger.info(
+                "Pending product: búsqueda '%s' sin resultados -> LLM responde",
+                name,
+            )
+            return None
+        store_catalog_products(conversation_id, tenant_id, products)
+        catalog = products
+    return _pick_best_catalog_match(name, catalog)
+
+
+async def _confirm_pending_product(
+    product: dict,
+    tenant_id: str,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Ejecuta add_to_cart DIRECTO con el producto pendiente real y responde el
+    resumen del carrito (mismo formato que el shortcut de selección). NUNCA se
+    re-lista el catálogo. Devuelve la respuesta final o None si falló (fallback
+    al LLM)."""
+    product_id = str(product.get("id") or product.get("product_id") or "").strip()
+    product_name = str(product.get("name") or product.get("product_name") or "Producto")
+    try:
+        price = float(product.get("price") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+
+    if not product_id or price <= 0:
+        logger.warning(
+            "Pending product: producto malformado (%r) -> clear + LLM", product_name,
+        )
+        clear_pending_product(conversation_id)
+        return None
+
+    logger.info(
+        "Pending product: confirmación -> add_to_cart product_id=%s price=%s",
+        product_id, price,
+    )
+    tool_result = await execute_tool(
+        "add_to_cart",
+        {
+            "product_id": product_id,
+            "product_name": product_name,
+            "quantity": 1,
+            "price": price,
+        },
+        tenant_id,
+        http_client,
+        conversation_id=conversation_id,
+    )
+    real_result = tool_result.get("result") or {}
+    trace = [{
+        "tool": "add_to_cart",
+        "arguments": {
+            "product_id": product_id,
+            "product_name": product_name,
+            "quantity": 1,
+            "price": price,
+        },
+        "result": real_result,
+        "duration_ms": tool_result.get("duration_ms", 0),
+    }]
+
+    if tool_result.get("error") or not (isinstance(real_result, dict) and real_result.get("cart")):
+        clear_pending_product(conversation_id)
+        logger.warning(
+            "Pending product: add_to_cart falló (%s) -> LLM",
+            tool_result.get("error") or (real_result or {}).get("error"),
+        )
+        return None
+
+    clear_pending_product(conversation_id)
+    cart = get_cart_cache(conversation_id)
+    items = (cart or {}).get("items") or []
+    if not items:
+        items = [{"name": product_name, "quantity": 1, "price": price}]
+    lines = "\n".join(
+        f"• {it.get('name')} × {it.get('quantity')} — $"
+        f"{_line_total(it.get('price'), it.get('quantity')):.2f}"
+        for it in items
+    )
+    total = cart_total(cart)
+    reply = (
+        f"¡Listo! Agregué a tu carrito:\n{lines}\n\n"
+        f"Total: ${total:.2f}.\n"
+        f"¿Deseas agregar algo más o procedemos a procesar el pedido?"
+    )
+    return {
+        "reply": reply,
+        "tool_calls": trace,
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "order_completed": False,
+        "booking_success": False,
+        "reminder_action": None,
+    }
+
+
+async def _try_pending_product_flow(
+    message: str,
+    tenant_id: str,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Flujo determinista del PRODUCTO PENDIENTE (oferta de vitrina/chat):
+      1/ Confirmación corta ("sí"/"dale"/"agrégalo") con producto pendiente →
+         add_to_cart DIRECTO (nunca se re-lista el catálogo). En la vitrina, un
+         clic produce el mensaje de interés y el "sí" posterior agrega el ítem.
+      2/ Negación ("no") → limpia el pendiente (el LLM responde amablemente).
+      3/ Interés por UN producto concreto → lo resuelve contra el catálogo REAL
+         y lo guarda como pendiente, respondiendo disponibilidad + "¿lo agrego?"
+         de forma determinista (el LLM no re-lista los 500 productos).
+    Devuelve None si no aplica (el flujo normal/LLM procesa)."""
+    text = (message or "").strip()
+    if not text:
+        return None
+
+    pending = get_pending_product(conversation_id)
+
+    if pending is not None and _NEGATION_RE.match(text):
+        logger.info("Pending product: negación %r -> clear pending", text)
+        clear_pending_product(conversation_id)
+        return None
+
+    extracted = _extract_pending_product(text)
+
+    if (
+        pending is not None
+        and extracted is None
+        and _PENDING_CONFIRM_RE.fullmatch(text)
+    ):
+        return await _confirm_pending_product(
+            pending, tenant_id, conversation_id, http_client
+        )
+
+    if extracted is None:
+        # No hay consulta de un producto concreto ni confirmación disponible:
+        # el resto de flujos (checkout, selección por opción, slot, LLM) procesa.
+        return None
+
+    name, price_hint = extracted
+
+    # Una SELECCIÓN explícita contra el catálogo cacheado ("quiero el 1 y el 2")
+    # la resuelve el shortcut de selección: aquí no capturamos pending.
+    if _looks_like_cart_selection(text, conversation_id):
+        return None
+
+    product = await _resolve_pending_product(
+        name, tenant_id, conversation_id, http_client
+    )
+    if product is None:
+        return None
+
+    product_id = str(product.get("id") or product.get("product_id") or "").strip()
+    product_name = str(product.get("name") or product.get("product_name") or "Producto")
+    try:
+        price = float(product.get("price") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    try:
+        stock = int(product.get("stock") or 0)
+    except (TypeError, ValueError):
+        stock = 0
+    currency = str(product.get("currency") or "USD")
+
+    if not product_id or price <= 0:
+        logger.warning(
+            "Pending product: producto %r malformado del catálogo -> LLM",
+            product_name,
+        )
+        return None
+
+    if stock <= 0:
+        logger.info("Pending product: '%s' sin stock -> respuesta determinista", product_name)
+        clear_pending_product(conversation_id)
+        return {
+            "reply": f"Actualmente no tenemos stock de *{product_name}*. "
+                     f"¿Quieres ver el catálogo completo o te busco algo más?",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    store_pending_product(conversation_id, tenant_id, {
+        "id": product_id,
+        "name": product_name,
+        "price": price,
+        "currency": currency,
+    })
+
+    # Si el cliente ya pidió el producto con verbo de compra ("quiero el
+    # ventilador", "dame el filtro", "me llevo el aceite"), agregar YA mismo al
+    # carrito en vez de volver a preguntar "¿lo agrego?". La vitrina ("me
+    # interesa... ¿está disponible?") NO tiene verbo de compra → pregunta.
+    if (
+        not _Q_MESSAGE_RE.search(text)
+        and _BUY_ORDER_VERB_RE.search(text)
+        and not _NEGATION_RE.match(text)
+    ):
+        logger.info(
+            "Pending product: orden de compra '%s' -> add_to_cart directo",
+            text,
+        )
+        return await _confirm_pending_product(
+            {"id": product_id, "name": product_name, "price": price},
+            tenant_id, conversation_id, http_client,
+        )
+
+    hint = f" a ${price:.2f} {currency}" if price_hint is None else ""
+    logger.info(
+        "Pending product: capturado '%s' (id=%s) para conv=%s",
+        product_name, product_id, conversation_id,
+    )
+    reply = (
+        f"¡Claro! *{product_name}* está disponible{hint}. "
+        f"¿Deseas que lo agregue a tu carrito?"
+    )
+    return {
+        "reply": reply,
+        "tool_calls": [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "order_completed": False,
+        "booking_success": False,
+        "reminder_action": None,
+    }
+
+# ---------------------------------------------------------------------------
+# Shortcut determinista de selección de slot ("1", "opción 2", "el 1 carlos")
+# ---------------------------------------------------------------------------
+# Si el cliente responde con un número/ordinal de los que YA listó
+# check_availability en esta conversación, el agente agenda DIRECTAMENTE con el
+# slot EXACTO del _SLOT_CACHE (sin pasar por el LLM). Elimina el bucle infinito
+# del flujo de reserva: el LLM no lograba mapear respuestas cortas a un
+# datetime_start válido, el Slot Guard descartaba la llamada y el modelo volvía
+# a listar horarios.
+_SLOT_INDEX_MAX = 20
+_NON_NAME_TOKENS = {
+    "am", "pm", "a.m", "p.m", "horas", "hora", "hrs", "hs",
+    "cita", "citas", "turno", "turnos", "opcion", "opción",
+}
+_NAME_ARTICLES = {"el", "la", "los", "las", "un", "una", "unos", "unas"}
+# Raíces de roles de personal/familia derivada de staff: si el tail tras el
+# número menciona a un trabajador o tal cual ("mecnico rios", "mec. torres"),
+# NO es un nombre de cliente: se descarta el tail completo (el propio número
+# de slot ya codifica al staff — no hace falta repetirlo como nombre).
+_STAFF_STEMS = (
+    "mec", "mecan", "tecn", "técn", "doc", "prof", "ingen", "enferm",
+    "licenc", "señor", "sr", "sra", "srita", "dr", "dra",
+)
+# Basura/roles que nunca forman parte de un nombre de cliente: si el tail tras
+# el número contiene alguno, ese tail NO se usa como nombre (se ignora y se
+# resuelve el nombre desde el historial / "Cliente WhatsApp").
+_NAME_JUNK_TOKENS = {
+    "con", "de", "y", "del", "por", "para", "mi", "mis", "tu", "te",
+    "le", "lo", "se", "ello", "ellos", "ellas", "nosotros", "vosotros",
+    "ustedes", "usted", "ese", "esa", "eso", "esta", "este",
+    "favor", "porfavor", "porfa", "gracias",
+    "mec", "mecanico", "mecanica", "mecánico", "mecánica",
+    "tecnico", "tecnica", "técnico", "técnica",
+    "doctor", "dra", "dr", "prof", "profesor", "ingeniero",
+    "enfermera", "licenciado", "licenciada", "señor", "sr", "sra",
+}
+# Si el tail parece una hora/periodo ("pm", "am", "12:30", "horas"),
+# NO es una selección de slot: hay que dejar que el LLM agende la hora pedida.
+_TIME_TAIL_RE = re.compile(
+    r"\b(?:a\.?m|p\.?m|am|pm)\b|:\d{1,2}|\b(?:horas?|hrs?)\b|\b(?:a las|a la)\b",
+    re.IGNORECASE,
+)
+
+# Solo interesa el número inicial (1..99) más el prefijo de palabra opcional.
+# Ignora puntuación, saltos de línea y cualquier texto posterior: si el mensaje
+# EMPIEZA con un dígito dentro del rango de slots, el atajo lo captura SIEMPRE.
+_SLOT_NUMBER_RE = re.compile(
+    r"^[ \t\W]*(?:(?:el|la|los|las|opci[oó]n|opciones?|n[uú]mero|num)\s*[.:\- \t]*)?"
+    r"(?P<n>\d{1,2})\b",
     re.IGNORECASE,
 )
 _ORDINAL_MAP = {
-    "primera": 1, "primer": 1, "primero": 1, "primera opción": 1, "primera opcion": 1,
+    "primera": 1, "primer": 1, "primero": 1,
     "segunda": 2, "segundo": 2,
     "tercera": 3, "tercer": 3, "tercero": 3,
     "cuarta": 4, "cuarto": 4,
     "quinta": 5, "quinto": 5,
     "sexta": 6, "sexto": 6,
+    "septima": 7, "séptima": 7, "septimo": 7, "séptimo": 7,
+    "octava": 8, "octavo": 8,
 }
-
-# Keywords para detectar el rubro del negocio según el mensaje del cliente.
-# Solo el rubro DENTAL recibe tools de agendado (get_services_and_staff,
-# check_availability, create_appointment). Taller, estética y compra/venta
-# se resuelven de forma conversacional sin tools.
-DENTAL_KEYWORDS = (
-    "diente", "dientes", "muela", "muelas", "dentista", "limpieza dental", "brackets",
-    "ortodoncia", "corona", "carie", "caries", "extraccion", "extracción", "consulta dental",
-    "endodoncia", "implante", "dental", "molar", "encía", "encia", "odontolog",
-)
-TALLER_KEYWORDS = (
-    "check engine", "taller", "mecanic", "motor", "frenos", "aceite", "llanta", "neumatic",
-    "tune up", "suspension", "suspensión", "bujía", "bujias", "radiador", "carro no prende",
-    "reparacion", "reparación", "automotriz", "vehiculo", "vehículo", "garaje",
-)
-ESTETICA_KEYWORDS = (
-    "facial", "estetica", "estética", "uñas", "unas", "depilacion", "depilación", "skincare",
-    "manicure", "manicura", "pedicure", "pedicura", "masaje", "cejas", "pestañas", "pestanas",
-    "belleza", "spa", "liposuccion", "botox", "hialuronico",
-)
-COMPRAVENTA_KEYWORDS = (
-    "vender", "venta", "vendo", "comprar", "compra", "compro", "consignacion", "consignación",
-    "publicar mi carro", "publicar el carro", "carro en venta", "auto en venta", "vender mi auto",
-    "precio de mi carro", "vender mi carro", "vender el carro", "en venta",
+_CUSTOMER_NAME_RE = re.compile(
+    r"(?:me llamo|soy|mi nombre es|nombre es|me llaman|mi nombre)\s+"
+    r"([A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,40}"
+    r"(?:\s+[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{2,40}){0,2})",
+    re.IGNORECASE,
 )
 
 
-def _detect_rubro(message: str, context: list[dict] | None = None) -> str:
-    """Devuelve 'dental' | 'taller' | 'estetica' | 'compraventa' | 'generico'.
+def _extract_customer_name_checkout(text: str) -> str:
+    """Nombre del cliente en contexto de CHECKOUT (carrito con ítems).
 
-    Es sticky: si el mensaje actual no tiene pistas claras, usa el rubro del
-    historial reciente (context) para no perder el contexto de la conversación
-    (p. ej. "a las 9:00 am" tras hablar de taller debe seguir siendo taller).
-    """
-    msg_rubro = _rubro_from_text(message)
-    if msg_rubro != "generico":
-        return msg_rubro
-
-    for item in reversed(context or []):
-        if item.get("role") in ("user", "customer"):
-            r = _rubro_from_text(str(item.get("content", "")))
-            if r != "generico":
-                return r
-    return "generico"
-
-
-def _rubro_from_text(text: str) -> str:
-    msg = (text or "").lower()
-    for kw in DENTAL_KEYWORDS:
-        if kw in msg:
-            return "dental"
-    for kw in COMPRAVENTA_KEYWORDS:
-        if kw in msg:
-            return "compraventa"
-    for kw in TALLER_KEYWORDS:
-        if kw in msg:
-            return "taller"
-    for kw in ESTETICA_KEYWORDS:
-        if kw in msg:
-            return "estetica"
-    return "generico"
+    Prioriza el patrón explícito ('me llamo/soy/mi nombre es...'). Si el
+    cliente da el nombre suelto dentro del mensaje del pedido ('carlos zapata
+    efectivo', 'Carlos zapata'), lo extrae descartando las palabras meta del
+    checkout (método de pago, entrega, asentimientos, verbos de cierre y
+    conectores). Devuelve '' si tras el filtro no queda un nombre plausible:
+    así el checkout NUNCA se inventa un nombre (lo pedirá al cliente)."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    m = _CUSTOMER_NAME_RE.search(text)
+    if m:
+        return m.group(1).title()
+    words: list[str] = []
+    for token in re.split(r"\s+", text):
+        w = token.strip(".,;:!?¡¿()[]-—_/\\\"'“”«»")
+        if not w or not w.isalpha() or len(w) < 2:
+            continue
+        low = w.lower()
+        if low in _CHECKOUT_STOP_WORDS or low in _NAME_ARTICLES or low in _NAME_JUNK_TOKENS:
+            continue
+        words.append(w)
+        if len(words) == 3:
+            break
+    if not words:
+        return ""
+    return " ".join(words).title()
 
 
-def _tools_for_rubro(rubro: str) -> list[dict]:
-    """Dental, taller y estética agendan de verdad (tools completas).
-    Compraventa y generico se resuelven conversacional sin tools."""
-    if rubro in ("dental", "taller", "estetica"):
-        return TOOLS_SCHEMA
-    return []
+def _extract_name_from_tail(tail: str) -> str:
+    """Best-effort: extrae hasta 3 palabras alfabéticas del texto que sigue al
+    número como posible nombre. Ignora basura y roles; si el tail menciona a
+    un trabajador (staff) o no queda nada útil, devuelve '' (el caller toma el
+    nombre del contexto o 'Cliente WhatsApp')."""
+    if not tail:
+        return ""
+    words: list[str] = []
+    for token in re.split(r"\s+", tail.strip()):
+        w = token.strip(".,;:!?¡¿()[]-—_/\\\"'“”«»")
+        if not w:
+            continue
+        if any(w.lower().startswith(stem) for stem in _STAFF_STEMS):
+            return ""
+        if len(w) < 2 or not w.isalpha():
+            continue
+        low = w.lower()
+        if low in _NON_NAME_TOKENS or low in _NAME_ARTICLES or low in _NAME_JUNK_TOKENS:
+            continue
+        words.append(w)
+        if len(words) == 3:
+            break
+    return " ".join(words)
 
 
-def _detect_slot_selection(message: str) -> int | None:
-    """Si el mensaje del cliente es una selección corta como '1', 'el 2',
-    'primera', 'tercera', devuelve el índice (1-based) del slot elegido.
-    Si no es una selección, devuelve None.
-    """
+def _is_time_tail(tail: str) -> bool:
+    """True si el texto que sigue al número describe una hora ('2 pm', '12:30',
+    'a las 3') y por tanto NO es una selección de slot."""
+    return bool(_TIME_TAIL_RE.search(tail or ""))
+
+
+def _parse_slot_selection(message: str) -> tuple[int, str] | None:
+    """Devuelve (índice 1-based, nombre adjunto '') si message es una selección
+    de slot ('1', 'el 2', 'opción 3', 'la primera', '1. \nCarlos Zapata',
+    '1 mecnico rios carlos zapata'). El nombre adjunto es best-effort y NUNCA
+    aborta: si el número inicial es válido, la selección se captura siempre
+    (el texto posterior ajeno se ignora y el nombre se resuelve en el caller
+    desde el contexto o con 'Cliente WhatsApp').
+    None solo si no hay número inicial, está fuera del rango 1.._SLOT_INDEX_MAX
+    o el tail es una hora (lo decide el LLM)."""
     if not message:
         return None
-    text = message.strip().lower()
+    text = re.sub(r"\s+", " ", message).strip()
     if not text:
         return None
-    # Ordinales en español: permiten prefijo de artículo solo sin texto extra
-    # ("la primera", "el segundo") pero NO "el primer viernes del mes".
-    for word, idx in _ORDINAL_MAP.items():
-        if text == word:
-            return idx
-        for art in ("el", "la", "los", "las", "un", "una", "unos", "unas"):
-            if text == f"{art} {word}":
-                return idx
-    # Número puro con decoradores (el 1, opción 2, etc.)
-    m = _SLOT_SELECTION_RE.match(text)
+    low = text.lower()
+    for art in ("", "el", "la", "los", "las", "un", "una", "unos", "unas"):
+        for word, idx in _ORDINAL_MAP.items():
+            if low == (f"{art} {word}").strip():
+                return idx, ""
+    m = _SLOT_NUMBER_RE.match(text)
     if m:
         try:
             n = int(m.group("n"))
-            if 1 <= n <= 20:
-                return n
         except ValueError:
             return None
+        if 1 <= n <= _SLOT_INDEX_MAX:
+            tail = text[m.end():]
+            if _is_time_tail(tail):
+                return None
+            return n, _extract_name_from_tail(tail)
     return None
 
 
-# ---------------------------------------------------------------------------
-# CASO-04 — intención de respuesta al recordatorio (1/2/3)
-# ---------------------------------------------------------------------------
-_REMINDER_CANCEL_PHRASES = (
-    "no voy", "no puedo", "no podré", "no podre", "no asistiré", "no asistire",
-    "cancelar cita", "cancelar", "cancelo", "cancela", "anular", "eliminar cita",
-)
-_REMINDER_RESCHEDULE_PHRASES = (
-    "reprogramar", "reagendar", "cambiar la fecha", "cambiar fecha", "otra fecha",
-    "otro día", "otro dia", "otra hora", "modificar",
-)
-_REMINDER_CONFIRM_PHRASES = (
-    "confirmo", "confirmar", "confirmada", "confirmado", "si confirmo", "sí confirmo",
-    "si, confirmo", "sí, confirmo", "voy", "voy a ir", "asistiré", "asistire",
-    "si voy", "sí voy", "cuenta conmigo", "estoy seguro", "sí", "si",
-)
+def _detect_slot_selection(message: str) -> int | None:
+    parsed = _parse_slot_selection(message)
+    return parsed[0] if parsed else None
 
 
-def _detect_reminder_intent(message: str) -> str | None:
-    """Interpreta la respuesta del cliente al recordatorio 24h/2h.
-
-    Devuelve 'CONFIRM' | 'RESCHEDULE' | 'CANCEL' | None (ambiguo).
-    El orden importa: las frases de cancelación se revisan antes que las de
-    confirmación para que 'no voy' no clasifique como 'voy' (CONFIRM).
-    """
-    if not message:
-        return None
-    text = re.sub(r"[\s.,!¡?¿]+", " ", message.strip().lower())
-
-    # Selección numérica pura: "1", "1️⃣", "2️⃣", etc.
-    m = re.match(r"^(?P<n>\d{1,2})$", text)
-    if m:
-        return {"1": "CONFIRM", "2": "RESCHEDULE", "3": "CANCEL"}.get(m.group("n"))
-    emoji = re.match(r"^(?P<e>[1-3])\ufe0f?\u20e3$", text)
-    if emoji:
-        return {"1": "CONFIRM", "2": "RESCHEDULE", "3": "CANCEL"}.get(emoji.group("e"))
-
-    for phrase in _REMINDER_CANCEL_PHRASES:
-        if phrase in text:
-            return "CANCEL"
-    for phrase in _REMINDER_RESCHEDULE_PHRASES:
-        if phrase in text:
-            return "RESCHEDULE"
-    for phrase in _REMINDER_CONFIRM_PHRASES:
-        if phrase in text:
-            return "CONFIRM"
-    return None
-
-
-def _detect_manage_intent(
-    message: str,
-    context: list[dict] | None = None,
-    conversation_id: str | None = None,
-) -> str | None:
-    """Detecta en chat libre (no recordatorio) si el cliente quiere gestionar
-    sus citas existentes: verlas, reagendarlas o cancelarlas.
-
-    Devuelve 'LIST' | 'RESCHEDULE' | 'CANCEL' | None (sin intención clara).
-    Es sticky como _detect_rubro: si el mensaje actual es ambiguo pero el
-    contexto reciente hablaba de gestionar citas, lo respeta.
-
-    EXCEPCIÓN 1: un saludo/small-talk ("hola", "buenas", "ok gracias") NO se
-    contamina con la intención sticky. Si el cliente saluda tras una gestión
-    previa, no debe re-listar sus citas: eso es un cambio de tema, no una
-    continuación de la gestión.
-
-    EXCEPCIÓN 2: tras "No tienes citas futuras para cancelar/reagendar.
-    ¿Quieres que te ayude a agendar una cita nueva?" (pending NO_FUTURE), la
-    respuesta del cliente NO retoma la gestión por sticky: si confirma o pide
-    agendar una cita nueva, se cierra la gestión y pasa al flujo de reserva.
-
-    EXCEPCIÓN 3: una negación ("no", "no quiero", "mejor no") SIN un flujo
-    pendiente que la espere (CANCEL_CONFIRM/RESCHEDULE_DATE) NO retoma la
-    gestión por sticky: tras ver la lista de citas, "no" significa "no, ya no
-    quiero verlas/gestionarlas", no una nueva petición de gestión.
-
-    EXCEPCIÓN 4: una petición explícita de RESERVA ("quiero agendar una cita",
-    "una cita quiero agendar que servicios tienes") NO es una continuación de
-    la gestión de citas: el sticky de LIST/CANCEL no debe re-listar las citas
-    cuando el cliente quiere agendar o preguntar por servicios.
-
-    EXCEPCIÓN 5: una respuesta con RUBRO ("taller", "dental", "estética",
-    "compraventa") responde al "dime el rubro" del flujo de RESERVA, NO a la
-    gestión de citas: aunque el contexto previo listara citas, no debe re-listar.
-    Se aplica solo sin un flujo de gestión pendiente (CANCEL_CONFIRM/
-    RESCHEDULE_DATE) que espere respuesta.
-    """
-    intent = _manage_intent_from_text(message)
-    pending_now = get_manage_pending(conversation_id) if conversation_id else None
-    if intent:
-        # Una gestión explícita nueva limpia el marcador NO_FUTURE previo.
-        if pending_now and pending_now.get("type") == "NO_FUTURE":
-            store_manage(conversation_id, None)
-        return intent
-
-    if pending_now and pending_now.get("type") == "NO_FUTURE":
-        return None
-
-    # Sin un flujo pendiente (una confirmación/negación esperada), un "no" es
-    # un cambio de tema, no una continuación de la gestión de citas.
-    if pending_now is None and _detect_negation(message):
-        return None
-
-    # Un pedido explícito de RESERVA no es gestión de citas existentes: no debe
-    # re-listar las citas por sticky aunque el contexto previo hablara de ellas.
-    if _has_explicit_booking_phrase(message):
-        return None
-
-    # Una respuesta con rubro ("Taller", "Dental", ...) contesta al "dime el
-    # rubro" del flujo de reserva, no a la gestión de citas. Sin un flujo de
-    # gestión pendiente, no debe re-listar las citas por sticky.
-    if pending_now is None and _rubro_from_text(message) != "generico":
-        return None
-
-    # Un saludo no retoma la gestión previa... PERO "ok"/"vale"/"sí" como
-    # respuesta al flujo de confirmación/slot NO deben perderse.
-    if _is_greeting_or_smalltalk(message) and not (
-        _detect_confirmation(message)
-        or _detect_negation(message)
-        or _detect_slot_selection(message)
-    ):
-        return None
-
+def _customer_name_from_context(context: list[dict] | None) -> str:
     for item in reversed(context or []):
-        if item.get("role") in ("user", "customer"):
-            r = _manage_intent_from_text(str(item.get("content", "")))
-            if r:
-                return r
-    return None
+        if item.get("role") not in ("user", "customer"):
+            continue
+        m = _CUSTOMER_NAME_RE.search(str(item.get("content") or ""))
+        if m:
+            return m.group(1).title()
+    return ""
 
 
-def _is_booking_request(text: str | None) -> bool:
-    """True si el mensaje pide AGENDAR una cita NUEVA (transición tras 'no
-    hay citas futuras que gestionar'). Incluye confirmaciones cortas ("sí")
-    y frases explícitas de reserva ("sí agenda una cita", "quiero agendar"...)."""
-    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
-    if not t:
-        return False
-    if _detect_confirmation(text):
-        return True
-    return any(p in t for p in _BOOKING_REQUEST_PHRASES)
+def _friendly_start_time(datetime_start: str, tenant_tz: str) -> str:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    iso = datetime_start
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        tz = ZoneInfo(tenant_tz or "UTC")
+        dt = dt.astimezone(tz)
+        return f"{dt.strftime('%H:%M')} ({dt.tzname() or 'UTC'})"
+    except Exception:
+        hhmm = iso[11:16] if len(iso) >= 16 else iso
+        return f"{hhmm} (UTC)"
 
 
-def _has_explicit_booking_phrase(text: str | None) -> bool:
-    """True si el mensaje pide RESERVAR o consultar servicios ("quiero agendar",
-    "una cita", "qué servicios tienen"...) pero SIN contar confirmaciones cortas
-    ("sí"/"ok") que responden a flujos pendientes (CANCEL_CONFIRM/etc.)."""
-    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
-    if not t:
-        return False
-    return any(p in t for p in _BOOKING_REQUEST_PHRASES) or any(
-        p in t for p in _SERVICE_QUERY_PHRASES
+def _normalize_provider_config(value: Any) -> dict:
+    """Convierte provider_config a dict, tengo venga como dict, None o string
+    JSON (psycopg devuelve las columnas JSONB como str; el .get() posterior
+    reventaría con AttributeError)."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return {}
+
+
+async def _try_direct_book(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    context: list[dict] | None,
+    conversation_id: str | None,
+    business_model: str,
+    tenant_tz: str,
+    http_client: httpx.AsyncClient,
+    reminder_pending: bool = False,
+    force_slot: bool = False,
+) -> dict | None:
+    """Agenda DIRECTAMENTE (sin LLM) cuando el cliente responde con un número,
+    ordinal u 'opción N' de la lista que ya devolvió check_availability.
+
+    El slot se toma EXACTO del _SLOT_CACHE (start_time normalizado, service_id
+    y staff_id reales), así que ninguna hora inventada puede colarse: la tool
+    create_appointment valida ese mismo datetime_start contra el cache.
+
+    Solo aplica a tenant agendable (services/hybrid) y fuera del flujo de
+    recordatorios. Devuelve None si no aplica (deja que el LLM procese) o la
+    respuesta final completa (igual que process()).
+
+    force_slot=True: la selección de slot es una reserva PENDIENTE (el cliente
+    respondió el número tras mostrarle check_availability). En ese caso el
+    aislamiento de flujo de venta NO aplica: la cita gana y no se puede saltar
+    al catálogo."""
+    if business_model not in ("services", "hybrid") or reminder_pending:
+        return None
+    # Aislamiento de flujos: si hay una venta en curso (producto de catálogo en
+    # discusión, cantidades, carrito) y el mensaje NO pide explícitamente
+    # citas, el número/ordinal pertenece a la compra ("3 unidades del filtro")
+    # y NO puede interpretarse como selección de slot del taller.
+    if not force_slot and not _is_booking_request(message) and _has_active_purchase_flow(conversation_id, message):
+        logger.info(
+            "Direct book blocked: active purchase flow (conv=%s, message=%r)",
+            conversation_id, (message or "")[:80],
+        )
+        return None
+    selection = _parse_slot_selection(message)
+    if selection is None:
+        return None
+    idx, name_attached = selection
+
+    stored = get_stored_slots(conversation_id)
+    if not stored:
+        return None
+    # El cache debe corresponder a este tenant (conversation_id no es único global).
+    if stored.get("tenant_id") != tenant_id:
+        return None
+    slots = stored.get("slots") or []
+    if idx < 1 or idx > len(slots):
+        # Fuera de rango: no reservar el horario equivocado; que el LLM informe
+        # el rango válido.
+        return None
+
+    slot = slots[idx - 1]
+    service_id = stored.get("service_id")
+    staff_id = str(slot.get("staff_id") or stored.get("staff_id") or "")
+    datetime_start = str(slot.get("start_time") or "")
+    if not service_id or not staff_id or not datetime_start:
+        return None
+
+    name = (
+        name_attached.strip().title()
+        if name_attached
+        else (_customer_name_from_context(context) or "Cliente WhatsApp")
+    )
+
+    logger.info(
+        "Direct book (slot selection): idx=%d slot=%s service=%s staff=%s tenant=%s",
+        idx, datetime_start, service_id, staff_id, tenant_id,
+    )
+
+    tool_result = await execute_tool(
+        "create_appointment",
+        {
+            "customer_phone": customer_phone or "",
+            "customer_name": name,
+            "service_id": service_id,
+            "staff_id": staff_id,
+            "datetime_start": datetime_start,
+        },
+        tenant_id,
+        http_client,
+        customer_phone,
+        customer_id,
+        conversation_id,
+        tenant_tz=tenant_tz,
+    )
+    result = tool_result.get("result") or {}
+    tool_error = tool_result.get("error")
+    trace = [{
+        "tool": "create_appointment",
+        "arguments": {
+            "service_id": service_id,
+            "staff_id": staff_id,
+            "datetime_start": datetime_start,
+        },
+        "result": result,
+        "duration_ms": tool_result.get("duration_ms", 0),
+    }]
+
+    def _response(reply: str, success: bool) -> dict:
+        return {
+            "reply": reply,
+            "tool_calls": trace,
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": success,
+            "reminder_action": None,
+        }
+
+    if tool_error or not (isinstance(result, dict) and result.get("done")):
+        code = (result.get("error") or {}).get("code") if isinstance(result, dict) else None
+        if code == "booking_conflict":
+            return _response(
+                "Ese horario acaba de ser ocupado. Dime de nuevo qué día prefieres "
+                "y verifico disponibilidad.",
+                False,
+            )
+        logger.warning("Direct book error: %s", tool_error or result)
+        return _response(
+            "No pude agendar la cita en ese horario. Puede que ya esté ocupado "
+            "o que falte un dato. Escribe de nuevo qué día y hora prefieres y "
+            "reviso disponibilidad.",
+            False,
+        )
+
+    appt = result.get("appointment") or {}
+    appt_id = result.get("appointment_id") or appt.get("id")
+    booking_code = result.get("booking_code") or (appt.get("booking_code") if isinstance(appt, dict) else None)
+    time_str = _friendly_start_time(datetime_start, tenant_tz)
+    if booking_code:
+        id_part = f"Código de cita: {booking_code}. "
+    else:
+        # Sin código no se expone el UUID (el cliente nunca debe verlo).
+        id_part = ""
+    return _response(
+        f"¡Listo! ✅ Tu cita quedó agendada para las {time_str}. {id_part}¿Necesitas algo más?",
+        True,
     )
 
 
-_BOOKING_REQUEST_PHRASES = (
-    "agendar una cita", "agenda una cita", "agendar cita", "agenda cita",
-    "agendar un turno", "agenda un turno", "agendar", "agenda",
-    "reservar", "reserva", "reservar una cita", "reserva una cita",
-    "una cita nueva", "cita nueva", "sacar cita", "sacar una cita", "sacar turno",
-    "pedir cita", "pedir una cita", "pedir turno", "quiero una cita", "agéndame", "agendame",
-)
-
-_SERVICE_QUERY_PHRASES = (
-    "qué servicios", "que servicios", "servicios tienen", "servicios ofrecen",
-    "que ofrecen", "qué ofrecen", "servicios tienes", "lista de servicios",
-    "catalogo de servicios", "catálogo de servicios", "que trabajan",
-    "a que se dedican", "a qué se dedican",
-)
-
-
-def _is_greeting_or_smalltalk(text: str) -> bool:
-    """True si el mensaje es solo un saludo o cortesía genérica (no gestión)."""
-    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
-    if not t:
-        return False
-    tokens = set(t.split())
-    if tokens <= _GREETING_SMALLTALK_TOKENS:
-        return True
-    if t in _GREETING_SMALLTALK_PHRASES:
-        return True
-    return False
-
-
-_GREETING_SMALLTALK_TOKENS = {
-    "hola", "holi", "hola", "buenas", "buenos", "días", "dias", "tardes",
-    "noches", "hey", "ey", "holaa", "holaaa", "qué", "que", "tal", "como",
-    "cómo", "estas", "estás", "esta", "está", "todo", "bien", "ok", "okey",
-    "oye", "oi", "saludos", "gracias", "muchas", "jaja", "jeje", "xd",
-}
-_GREETING_SMALLTALK_PHRASES = (
-    "hola", "holi", "buenas", "buenos días", "buenos dias", "buenas tardes",
-    "buenas noches", "qué tal", "que tal", "hola qué tal", "hola que tal",
-    "como estás", "como estas", "cómo estás", "cómo estas", "todo bien",
-    "hola buenas", "hey", "hola como estas", "hola cómo estás", "saludos",
-    "hola hola", "buen día", "buen dia", "gracias", "muchas gracias",
-    "ok", "okey", "vale", "ok gracias",
-)
-
-
-def _manage_intent_from_text(text: str) -> str | None:
-    if not text:
-        return None
-    t = re.sub(r"[\s.,!¡?¿]+", " ", text.strip().lower())
-
-    for phrase in _MANAGE_LIST_PHRASES:
-        if phrase in t:
-            return "LIST"
-    for phrase in _MANAGE_RESCHEDULE_PHRASES:
-        if phrase in t:
-            return "RESCHEDULE"
-    for phrase in _MANAGE_CANCEL_PHRASES:
-        if phrase in t:
-            return "CANCEL"
-    return None
-
-
-_MANAGE_LIST_PHRASES = (
-    "qué citas", "que citas", "mis citas", "citas que tengo", "ver mis citas",
-    "ver citas", "lista de citas", "qué turnos", "que turnos", "mis turnos",
-    "qué turno tengo", "que turno tengo", "ver mis turnos",
-)
-_MANAGE_RESCHEDULE_PHRASES = (
-    "reagenda", "reagendar", "reprograma", "reprogramar", "mover mi cita",
-    "mover la cita", "mover cita",
-    "cambiar la fecha", "cambiar fecha", "cambiar el día", "cambiar el dia",
-    "cambiar la hora", "otra fecha", "otro día", "otro dia", "otra hora",
-    "más temprano", "mas temprano", "adelantar mi cita", "adelantar cita",
-    "atrasar", "pasar mi cita",
-)
-_MANAGE_CANCEL_PHRASES = (
-    "cancelar mi cita", "cancelar la cita", "cancelar cita", "cancelar turno",
-    "cancelar mi turno", "cancela mi cita", "cancela la cita", "cancela mi turno",
-    "quiero cancelar", "anular mi cita", "anular la cita",
-    "no voy a poder", "no podré ir", "no podre ir", "no voy a ir",
-    "no asistiré", "no asistire", "no puedo asistir", "no podré asistir",
-    "no podre asistir",
-)
-
-# Confirmación / negación explícita en el flujo determinista de gestión de citas
-# (el agente pregunta "¿Confirmas que deseas cancelar...?" y el cliente responde).
-_CONFIRM_PHRASES = (
-    "sí", "si", "sí, confirmo", "si, confirmo", "confirmo", "confirmar",
-    "claro", "claro que sí", "claro que si", "ok", "okey", "oke", "vale",
-    "dale", "de acuerdo", "correcto", "está bien", "esta bien", "adelante",
-    "confirmado", "exacto", "por supuesto", "seguro", "sí, cancela", "si cancela",
-    "sí cancela", "cancela", "cancelar", "sí, cancélala", "si, cancélala",
-    "sí cancélala", "si cancélala", "sí, cancélalo", "si, cancélalo",
-    "sí cancélalo", "si cancélalo",
-)
-_NEGATION_PHRASES = (
-    "no", "no quiero", "no quiero cancelar", "no canceles", "no la canceles",
-    "mejor no", "no, gracias", "no gracias", "nunca", "no lo hagas",
-    "no lo quiero", "no, por favor", "no por favor", "no cambies nada",
-)
-
-
-def _detect_confirmation(text: str | None) -> bool:
-    """True si el mensaje es una confirmación corta (sí / confirmo / ok / dale...)."""
-    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
-    if not t:
-        return False
-    return t in _CONFIRM_PHRASES
-
-
-def _detect_negation(text: str | None) -> bool:
-    """True si el mensaje es una negación corta (no / no quiero / mejor no...)."""
-    t = re.sub(r"[\s.,!¡?¿]+", " ", (text or "").strip().lower()).strip()
-    if not t:
-        return False
-    return t in _NEGATION_PHRASES
-
-
-def _appointment_label(appt: dict) -> str:
-    """Texto amigable de una cita para mostrarlo en confirmaciones: servicio,
-    profesional y fecha/hora legibles."""
-    service = appt.get("service") or "el servicio"
-    staff = appt.get("staff_name") or "el profesional"
-    start = appt.get("start_time") or ""
+# ---------------------------------------------------------------------------
+# Shortcut determinista de selección de PRODUCTOS por opción (e-commerce)
+# ---------------------------------------------------------------------------
+def _line_total(price: Any, quantity: Any) -> float:
+    """Subtotal de una línea del carrito (price * quantity)."""
     try:
-        dt = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
-        fecha = f"{dt.day:02d}/{dt.month:02d} a las {dt.hour:02d}:{dt.minute:02d}"
-    except Exception:
-        fecha = start or "fecha no disponible"
-    return f"{service} con {staff} ({fecha})"
+        return round(float(price or 0) * _as_int(quantity, 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
 
 
-def _is_confirmed_appointment_text(text: str) -> bool:
-    """True solo si el texto contiene tokens EXPLÍCITOS de confirmación de cita.
-    Evita falsos positivos con frases genéricas como 'agendar', 'hola', etc.
-    """
-    t = (text or "").strip().lower()
-    if not t:
-        return False
-    # Tokens que IMPLICAN confirmación real (cita creada o agendada). El token
-    # "cita quedó" es deliberadamente específico: "tu cita quedó CANCELADA" NO
-    # es una confirmación de agendado (bug latente: matcheaba por "cita quedó").
-    strong = ("id de cita", "numero de cita", "número de cita", "quedó agendada",
-              "quedo agendada", "cita quedó confirmada", "cita quedó agendada",
-              "cita confirmada", "cita fue agendada", "turno confirmado",
-              "turno agendado")
-    for tok in strong:
-        if tok in t:
-            return True
-    # Check emoji + palabra 'cita'/'turno'. NO aplica si el texto afirma una
-    # cancelación/reagendamiento (p.ej. "✅ tu cita fue cancelada" trae emoji
-    # + 'cita' pero no es una confirmación de agendado).
-    if _is_reschedule_cancel_text(t):
-        return False
-    if any(emoji in t for emoji in ("✅", "✔️", "🎉")) and re.search(r"\b(cita|turno)\b", t):
-        return True
-    return False
+async def _try_direct_cart_selection(
+    message: str,
+    tenant_id: str,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Ejecuta add_to_cart DIRECTAMENTE (sin LLM) cuando el cliente selecciona
+    productos tras ver el catálogo:
+      - por NÚMERO de opción ("opción 1", "3 de la opción 5",
+        "quiero el 1 y el 2"),
+      - "ambos"/"todos"/"todo" (todos los ítems listados),
+      - por CONFIRMACIÓN + NOMBRE o nombre parcial del producto
+        ("sí, un ventilador y un colchón", "quiero 2 filtros"),
+      - con cantidades explícitas ("3 de la opción 1, 1 de la opción 3").
+
+    El mapeo índice/nombre → product_id/price se hace contra el catálogo REAL
+    cacheado de la conversación (resultado del último search_catalog), NO lo
+    adivina el LLM. Así "opción N"/"ventilador" SIEMPRE apuntan al producto
+    listado. El cliente NUNCA recibe un saludo ni un re-listado del catálogo en
+    este flujo: la respuesta es el resumen del carrito + pregunta de cierre.
+
+    Devuelve None si no aplica (no hay selección clara, no hay catálogo
+    cacheado o algún índice está fuera de rango: el LLM procesa); en otro caso
+    devuelve la respuesta final completa (igual que process())."""
+    catalog = get_catalog_products(conversation_id)
+    if not catalog:
+        logger.info(
+            "Direct cart selection: no catalog cached for conv=%s -> LLM",
+            conversation_id,
+        )
+        return None
+
+    resolved = _resolve_cart_selection(message, catalog)
+    if not resolved:
+        return None
+
+    cart = get_cart_cache(conversation_id)
+
+    def _response(reply: str, trace: list[dict]) -> dict:
+        return {
+            "reply": reply,
+            "tool_calls": trace,
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    trace: list[dict] = []
+    for qty, product in resolved:
+        product_id = str(product.get("id") or product.get("product_id") or "").strip()
+        product_name = str(product.get("name") or product.get("product_name") or "Producto")
+        try:
+            price = float(product.get("price") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        if not product_id or price <= 0:
+            logger.warning(
+                "Direct cart selection: producto %s malformado -> LLM",
+                product_name,
+            )
+            return None
+
+        logger.info(
+            "Direct cart selection: add_to_cart product_id=%s qty=%d price=%s",
+            product_id, qty, price,
+        )
+        tool_result = await execute_tool(
+            "add_to_cart",
+            {
+                "product_id": product_id,
+                "product_name": product_name,
+                "quantity": qty,
+                "price": price,
+            },
+            tenant_id,
+            http_client,
+            conversation_id=conversation_id,
+        )
+        real_result = tool_result.get("result") or {}
+        trace.append({
+            "tool": "add_to_cart",
+            "arguments": {
+                "product_id": product_id,
+                "product_name": product_name,
+                "quantity": qty,
+                "price": price,
+            },
+            "result": real_result,
+            "duration_ms": tool_result.get("duration_ms", 0),
+        })
+        cart = get_cart_cache(conversation_id) or cart
+        if tool_result.get("error") or not (isinstance(real_result, dict) and real_result.get("cart")):
+            logger.warning(
+                "Direct cart selection: add_to_cart falló (%s) -> LLM",
+                tool_result.get("error") or (real_result or {}).get("error"),
+            )
+            return None
+
+    items = (cart or {}).get("items") or []
+    lines = "\n".join(
+        f"• {it.get('name')} × {it.get('quantity')} — $"
+        f"{_line_total(it.get('price'), it.get('quantity')):.2f}"
+        for it in items
+    )
+    total = cart_total(cart)
+    reply = (
+        f"¡Listo! Agregué a tu carrito:\n{lines}\n\n"
+        f"Total: ${total:.2f}.\n"
+        f"¿Deseas agregar algo más o procedemos a procesar el pedido?"
+    )
+    return _response(reply, trace)
 
 
+# ---------------------------------------------------------------------------
+# Guards anti-alucinación (genéricos del formato de respuesta del modelo)
+# ---------------------------------------------------------------------------
 def _looks_like_tool_call_text(text: str) -> bool:
     """True si el modelo filtró notación interna de tool_call como texto
-    (p.ej. "tool_call function get_services_and_staff() {}", el mismo
-    contenido envuelto en un bloque de código markdown ```...```, o una
-    llamada desnuda tipo "get_customer_appointments(customer_phone: ...)"). Es
-    una alucinación de formato, no un mensaje para el cliente."""
+    (p.ej. "tool_call function search_catalog() {}", un bloque de código
+    markdown con esa notación, o una llamada desnuda tipo
+    "search_catalog(query_text: "...")"). Es una alucinación de formato, no un
+    mensaje para el cliente."""
     t = (text or "").strip().lower()
     if not t:
         return False
-    # El modelo a veces envuelve la notación en bloques de código markdown
-    # (```tool_call\nfunction create_appointment(...) {}```), que ocultaban
-    # el prefijo "tool_call" al guard startswith(). Quitar backticks y
-    # espacios/caracteres de bloque antes de evaluar.
     t = re.sub(r"`+", "", t).strip()
     if not t:
         return False
     if "tool_call" in t:
         return True
-    # notación function f(...) (con prefijo)
     if re.search(r"function\s+\w+\s*\(", t):
         return True
-    # llamada desnuda: <tool_name>(...) sin prefijo "function". Solo aplica a
-    # los nombres de tools reales (evita falsos positivos con paréntesis del
-    # habla natural tipo "gracias (que bien)").
     tool_names = _known_tool_names()
     return bool(re.search(rf"\b({'|'.join(tool_names)})\s*\(", t))
 
 
 def _known_tool_names() -> list[str]:
-    """Nombres de las function calls del agente (extraídos de TOOLS_SCHEMA)."""
+    """Nombres de las function calls del agente (extraídos del TOOLS_SCHEMA)."""
     names: list[str] = []
     for group in TOOLS_SCHEMA:
         for fn in group.get("function_declarations", []):
@@ -498,38 +2106,33 @@ def _known_tool_names() -> list[str]:
     return names
 
 
-def _is_reschedule_cancel_text(text: str) -> bool:
-    """True si el texto del modelo AFIRMA que reprogramó o canceló una cita
-    (tokens de cancelación/reagendamiento en pasado/completado). Se usa como
-    guard CASO-04 y CRUD: si el modelo dice que ejecutó la acción SIN llamar
-    reschedule_or_cancel_appointment, es alucinación y hay que forzar la tool.
+# ---------------------------------------------------------------------------
+# Hard Guard anti-LEAK de identificadores internos (UUIDs)
+# ---------------------------------------------------------------------------
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_UUID_WITH_LABEL_RE = re.compile(
+    r"\b(?:id|identificador|referencia|codigo|código|no\.?)\s*[:·=\-]?\s*"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
 
-    NOTA: las frases en futuro/pregunta ('¿qué nueva fecha prefieres?',
-    'vamos a reprogramar') NO disparan el guard; solo los tokens que afirman
-    una acción ya realizada.
-    """
-    t = (text or "").lower()
-    if not t:
-        return False
-    cancel_tokens = (
-        "cancelada", "cancelado", "cancelamos", "cancelo", "cancelé", "queda cancelada",
-        "quedó cancelada", "anulada", "anulamos", "anulé", "no vas a asistir",
-        "quedan canceladas", "se canceló", "se cancelo",
-    )
-    resched_tokens = (
-        "reprogramada", "reprogramado", "reprogramamos", "reagendada", "reagendado",
-        "reagendamos", "quedó reprogramada", "quedo reprogramada", "quedó reagendada",
-        "quedo reagendada", "reprogramé", "reprograme", "reagendé", "reagende",
-        "se reprogramó", "se reprogramo", "fue reprogramada", "fue reagendada",
-        "te reagendé", "te reprogramé",
-    )
-    for tok in cancel_tokens:
-        if tok in t:
-            return True
-    for tok in resched_tokens:
-        if tok in t:
-            return True
-    return False
+
+def _has_uuid_leak(text: str | None) -> bool:
+    """True si el texto del modelo contiene un UUID interno (fuga de
+    identificadores que NUNCA debe llegar al cliente)."""
+    return bool(_UUID_RE.search(text or ""))
+
+
+def _redact_uuids(text: str | None) -> str:
+    """Barrera infalible: elimina cualquier UUID del texto, junto con la
+    etiqueta a la que iba pegada (p.ej. "ID: 44444444-..." → "")."""
+    t = _UUID_WITH_LABEL_RE.sub("", text or "")
+    t = _UUID_RE.sub("", t)
+    t = re.sub(r"\s+", " ", t)
+    return t.strip()
 
 
 def _missing_required_args(tool_name: str, tool_args: dict) -> list[str]:
@@ -543,453 +2146,420 @@ def _missing_required_args(tool_name: str, tool_args: dict) -> list[str]:
     return []
 
 
-def _parse_dt_utc(value: Any) -> datetime | None:
-    """Convierte un valor datetime/ISO a datetime aware en UTC (o None si no
-    parsea). Necesario para comparar datetime_start del modelo contra los
-    start_time de los slots cacheados (ambos en UTC, pero el modelo puede
-    mandar naive, con offset, etc.)."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        dt = value
-    else:
+# ---------------------------------------------------------------------------
+# Guard del carrito (productos/precios reales de search_catalog)
+# ---------------------------------------------------------------------------
+def _dedupe_duplicate_add_to_cart(valid_calls: list[dict]) -> list[dict]:
+    """Colapsa add_to_cart duplicados del MISMO producto dentro del mismo batch.
+
+    El LLM re-emite a veces el mismo add_to_cart dos veces en un turno (p.ej.
+    aceite qty=3 y luego aceite qty=1 por eco), y el merge del carrito acumula
+    3+1=4 → el checkout cobra 100 en vez de 78. Se conserva la llamada con la
+    mayor cantidad; las demás se descartan con warning."""
+    seen: dict[tuple, int] = {}
+    deduped: list[dict] = []
+    for tc in valid_calls:
+        if tc.get("name") != "add_to_cart":
+            deduped.append(tc)
+            continue
+        args = tc.get("arguments") or {}
+        product_id = str(args.get("product_id") or "").strip()
+        notes = str(args.get("notes") or "").strip()
         try:
-            dt = datetime.fromisoformat(str(value))
+            qty = int(args.get("quantity") or 0)
         except (TypeError, ValueError):
-            return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+            qty = 0
+        key = (product_id, notes)
+        idx = seen.get(key)
+        if idx is None:
+            seen[key] = len(deduped)
+            deduped.append(tc)
+            continue
+        existing = deduped[idx]
+        existing_args = existing.get("arguments") or {}
+        try:
+            existing_qty = int(existing_args.get("quantity") or 0)
+        except (TypeError, ValueError):
+            existing_qty = 0
+        if qty > existing_qty:
+            logger.warning(
+                "Add_to_cart duplicado del mismo producto: qty=%s reemplaza a qty=%s (args=%r). "
+                "El merge acumularía unidades fantasma; se conserva la mayor.",
+                qty, existing_qty, args,
+            )
+            deduped[idx] = tc
+        else:
+            logger.warning(
+                "Add_to_cart duplicado del mismo producto descartado (qty=%s <= %s): args=%r",
+                qty, existing_qty, args,
+            )
+    return deduped
 
 
-def _datetime_start_matches_stored_slots(datetime_start: Any, stored: dict | None) -> bool:
-    """True si datetime_start coincide EXACTAMENTE con el start_time de alguno
-    de los slots cacheados de check_availability para esta conversación.
+def _add_to_cart_args_valid(conversation_id: str | None, args: dict[str, Any]) -> bool:
+    """True si un add_to_cart usa un product_id y un price que provienen de los
+    resultados REALES de search_catalog en esta conversación.
 
-    Anti-alucinación de slots: el modelo (en la ruta LLM, no el atajo 1/2/3)
-    puede inventar una hora que la grilla nunca devolvió y llamar
-    create_appointment con ella. Si hay slots cacheados, la hora DEBE ser una
-    de las reales; si no coincide, el call se descarta.
-    """
-    if not datetime_start or not stored:
+    El LLM NO puede agregar al carrito un producto o precio inventado: si el
+    product_id no está en el catálogo conocido (o el price no coincide con el
+    devuelto), el tool call se rechaza y se fuerza una iteración que obliga a
+    buscar primero con search_catalog."""
+    if not conversation_id:
         return False
-    target = _parse_dt_utc(datetime_start)
-    if target is None:
+    product_id = str(args.get("product_id") or "").strip()
+    if not product_id:
         return False
-    for slot in stored.get("slots") or []:
-        slot_start = _parse_dt_utc(slot.get("start_time"))
-        if slot_start is not None and slot_start == target:
+    price = args.get("price")
+    if price is None:
+        return False
+
+    known = get_catalog_products(conversation_id)
+    if not known:
+        return False
+
+    try:
+        price_f = float(price)
+    except (TypeError, ValueError):
+        return False
+
+    for p in known:
+        p_id = str(p.get("id") or p.get("product_id") or "").strip()
+        if p_id == product_id:
+            try:
+                return abs(price_f - float(p.get("price") or 0)) < 0.005
+            except (TypeError, ValueError):
+                return False
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Slot Guard (horarios reales de check_availability)
+# ---------------------------------------------------------------------------
+def _slot_guard_rejects(conversation_id: str | None, tool_name: str, args: dict) -> bool:
+    """True si un tool call de agenda usa un horario que NO devolvió
+    check_availability de verdad (el LLM inventó la hora)."""
+    if not conversation_id:
+        return False  # sin conversación no hay guard de slots
+    if tool_name == "create_appointment":
+        return not _datetime_start_matches_stored_slots(
+            conversation_id,
+            args.get("service_id"),
+            args.get("staff_id"),
+            args.get("datetime_start"),
+        )
+    if tool_name == "reschedule_or_cancel_appointment":
+        action = str(args.get("action") or "").upper()
+        if action == "RESCHEDULE":
+            return not _datetime_start_matches_stored_slots(
+                conversation_id,
+                None,
+                args.get("new_staff_id"),
+                args.get("new_datetime_start"),
+            )
+    return False
+
+
+def _stored_slots_injection(conversation_id: str | None) -> str:
+    """Formatea los huecos REALES cacheados para inyectarlos al LLM en la
+    iteración correctiva del Slot Guard."""
+    entry = get_stored_slots(conversation_id)
+    if not entry or not entry.get("slots"):
+        return ""
+    lines = []
+    for slot in entry["slots"]:
+        staff = str(slot.get("staff_name") or slot.get("staff_id") or "?")
+        lines.append(f"- {slot.get('start_time')} (staff: {staff})")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Guard de CONTINUIDAD DE SERVICIO: si ya se consultó disponibilidad en esta
+# conversación (hay un service_id cacheado por check_availability) y el LLM
+# intenta re-consultarla para OTRO servicio SIN que el cliente lo haya pedido
+# explícitamente, se fuerza el service_id/staff_id en curso. Evita el bug real:
+# tras un conflicto de slot (el horario acaba de ocuparse), el usuario pide
+# "qué horarios te quedan" y el modelo pasaba de "Reparación de Frenos" a
+# "Cambio de Aceite" por error, perdiendo el contexto de la reserva.
+# ---------------------------------------------------------------------------
+_SERVICE_CHANGE_INTENT_RE = re.compile(
+    r"(?P<change>quier\w*\s+(?:ver\s+)?(?:el|la|otr[oa]|[a-záéíóúñ ]*?)\s+servic\w+|"
+    r"otr[oa]\s+servic\w+|cambi\w*\s+(?:de\s+)?(?:el\s+|la\s+|mi\s+)?servic\w+|"
+    r"ten[ée]s?\s+otr[oa]|tienes\s+otr[oa]|qu[eé]\s+otr[oa]|"
+    r"me\s+cambi\w*(?:\s+a)?|pasemos\s+a|vamos\s+a\s+cambi\w*)",
+    re.IGNORECASE,
+)
+
+
+def _strip_accent(text: str) -> str:
+    """Normaliza vocales con tilde a su forma simple (para cotejar nombres de
+    servicios con acentos: 'última', 'aceite'...)."""
+    return (
+        (text or "")
+        .replace("á", "a").replace("é", "e").replace("í", "i")
+        .replace("ó", "o").replace("ú", "u").replace("ñ", "n")
+        .replace("Á", "A").replace("É", "E").replace("Í", "I")
+        .replace("Ó", "O").replace("Ú", "U").replace("Ñ", "N")
+    )
+
+
+def _explicit_service_change_request(message: str | None, conversation_id: str = None) -> bool:
+    """True si el mensaje del CLIENTE pide explícitamente OTRO servicio (no el
+    que está en curso). Señales:
+      1. Frases de cambio explícito de servicio ('quiero ver el otro servicio',
+         'cambiar de servicio', 'tienes otro', ...).
+      2. El mensaje menciona por NOMBRE un servicio distinto del cacheado
+         (cotejado contra get_services_and_staff real).
+    Si el mensaje solo pide ver horarios/disponibilidad ('qué horarios te
+    quedan', 'hay disponibilidad') NO es un cambio de servicio."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _SERVICE_CHANGE_INTENT_RE.search(text):
+        return True
+    # Cotejar por nombre contra los servicios reales conocidos
+    stored = get_stored_slots(conversation_id) if conversation_id else None
+    current_sid = (stored or {}).get("service_id")
+    norm = _strip_accent(text).lower()
+    for svc in get_cached_services(conversation_id):
+        name = _strip_accent(str(svc.get("name") or "")).lower()
+        if not name or len(name) < 3:
+            continue
+        if name in norm and str(svc.get("id")) != str(current_sid):
             return True
     return False
 
 
-def _is_booking_promise_text(text: str) -> bool:
-    """True si el modelo PROMETE agendar una cita (p.ej. "voy a verificar y
-    agendar tu cita") pero no llama create_appointment. Son promesas de acción
-    futura, no confirmaciones: el cliente aún no tiene la cita.
-    """
+def _enforce_service_continuity(
+    conversation_id: str | None,
+    args: dict[str, Any],
+    message: str | None,
+    reminder_pending: bool = False,
+) -> dict[str, Any]:
+    """Corrige una llamada a check_availability para que re-consulte el MISMO
+    servicio que el cliente tenía en curso (service_id/staff_id del cache de
+    slots), salvo que el cliente pida explícitamente otro servicio.
+
+    Devuelve los args posiblemente reescritos. No aplica (deja args intactos)
+    si: no hay conversación, es flujo de recordatorio, no hay servicio cacheado,
+    o el cliente pidió explícitamente otro servicio."""
+    if not conversation_id or reminder_pending:
+        return args
+    stored = get_stored_slots(conversation_id)
+    if not stored or not stored.get("service_id"):
+        return args
+    current_sid = str(stored["service_id"])
+    new_sid = str(args.get("service_id") or "").strip()
+    if not new_sid or new_sid == current_sid:
+        return args
+    if _explicit_service_change_request(message, conversation_id):
+        return args
+    logger.warning(
+        "SERVICE-GUARD: check_availability intentó cambiar de servicio "
+        "%s → %s. Forzando servicio en curso. args=%r",
+        current_sid, new_sid, args,
+    )
+    corrected = dict(args)
+    corrected["service_id"] = current_sid
+    if stored.get("staff_id"):
+        corrected["staff_id"] = stored["staff_id"]
+    return corrected
+
+
+# ---------------------------------------------------------------------------
+# Confirmation Guard: el modelo NO puede decir que confirmó algo sin que la
+# tool correspondiente haya terminado con éxito (done:true) con un id real.
+# ---------------------------------------------------------------------------
+_CLAIMS_CONFIRMATION = (
+    "quedó agendad", "cita confirmad", "cita cread", "cita registrad",
+    "cita reservad", "he agendado", "agende su cita", "confirmamos tu cita",
+    "te esperamos", "tu cita quedo", "cita agendada", "confirmada la cita",
+    "cita código", "cita numero", "su cita para el",
+    # Hard Guard de rol-playing: el modelo "programa" la cita sin ejecutar la
+    # tool (leak real en E2E con qwen: "Se ha programado tu cita").
+    "cita programad", "se ha programado", "he programado", "quedó programada",
+    "se programo tu cita", "quedo programada", "te programo", "programo tu cita",
+    # Modelo afirma que "lista" la cita al cliente como si estuviera creada.
+    "lista tu cita",
+)
+_CLAIMS_ORDER = (
+    "pedido confirmad", "pedido cread", "pedido procesad", "orden cread",
+    "orden confirmad", "orden procesad", "pedido aprobad", "carrito confirmado",
+    "tu pedido", "listo, tu pedido",
+)
+
+
+def _claims_success_without_tool(text: str, business_model: str) -> bool:
+    """True si el reply del modelo afirma haber agendado/confirmado algo sin que
+    (hasta el momento) haya ejecutado la tool con éxito. No aplica si la
+    afirmación viene en forma de pregunta (defensivo)."""
     t = (text or "").strip().lower()
     if not t:
         return False
-    promises = (
-        "voy a agendar", "vamos a agendar", "te agendo", "agendo tu cita",
-        "voy a verificar", "verifico y agendo", "verifico y te agendo",
-        "verificaré", "voy a reservar", "te reservo", "reservo tu cita",
-        "agendaremos", "te confirmaré", "confirmo tu cita",
-        "listo para agendar", "preparo tu cita", "te agendo en",
-    )
-    for tok in promises:
-        if tok in t:
-            return True
-    return False
+    if "?" in t or "\u00bf" in t:
+        return False
 
-
-async def _try_direct_book(
-    message: str,
-    tenant_id: str,
-    customer_phone: str | None,
-    customer_id: str | None,
-    context: list[dict] | None,
-    conversation_id: str | None,
-    http_client: httpx.AsyncClient,
-) -> dict | None:
-    """Si el cliente responde con un número/ordinal y hay slots cacheados,
-    dispara create_appointment directamente (sin pasar por el LLM) usando
-    el slot seleccionado. Devuelve None si no aplica el atajo.
-    """
-    # No disparar el atajo de reserva cuando hay intención de gestión de citas
-    # activa (CANCEL/RESCHEDULE/LIST): ahí el "1/2/3" es selección de cita o de
-    # slot de REAGENDAMIENTO, no una reserva nueva.
-    if _detect_manage_intent(message, context, conversation_id):
-        return None
-    idx = _detect_slot_selection(message)
-    if idx is None:
-        return None
-    stored = get_stored_slots(conversation_id)
-    if not stored:
-        return None
-    # Validar que el cache corresponda al mismo tenant
-    if stored.get("tenant_id") != tenant_id:
-        return None
-    slots = stored.get("slots") or []
-    if idx < 1 or idx > len(slots):
-        # Fuera de rango: dejar que el LLM responda (informará rango válido)
-        return None
-    slot = slots[idx - 1]
-    service_id = stored.get("service_id")
-    staff_id = slot.get("staff_id") or stored.get("staff_id")
-    datetime_start = slot.get("start_time")
-    if not service_id or not staff_id or not datetime_start:
-        return None
-    # Intentar inferir el nombre del cliente del historial de contexto:
-    # el webhook de Laravel crea el customer con nombre (parsed_from_message),
-    # y los primeros mensajes suelen incluirlo. Si no, usar placeholder.
-    name = ""
-    for item in reversed(context or []):
-        if item.get("role") in ("user", "customer"):
-            content = str(item.get("content", ""))
-            # Heurística simple: "me llamo X", "soy X", "mi nombre es X"
-            m = re.search(
-                r"(?:me llamo|soy|mi nombre es|nombre es|me llaman)\s+([A-Za-zÀ-ÿ]{2,40})",
-                content, re.IGNORECASE,
-            )
-            if m:
-                name = m.group(1).title()
-                break
-    if not name:
-        name = "Cliente WhatsApp"
-    logger.info(
-        "Direct book from slot selection: idx=%d, slot=%s, service=%s, staff=%s, name=%s",
-        idx, datetime_start, service_id, staff_id, name,
-    )
-    result = await execute_tool(
-        "create_appointment",
-        {
-            "customer_phone": customer_phone or "",
-            "customer_name": name,
-            "service_id": service_id,
-            "staff_id": staff_id,
-            "datetime_start": datetime_start,
-        },
-        tenant_id,
-        http_client,
-        customer_phone,
-        customer_id,
-    )
-    return result
-
-
-def _manage_reply(
-    reply: str,
-    conversation_id: str | None,
-    trace: list[dict] | None = None,
-) -> dict[str, Any]:
-    """Construye el dict de respuesta del atajo determinista de gestión de citas."""
-    return {
-        "reply": reply,
-        "tool_calls": trace or [],
-        "assistant_embedding": None,
-        "conversation_id": conversation_id,
-        "urgency_level": "NORMAL",
-        "provider_error": None,
-    }
-
-
-def _manage_tool_reply(result: dict, action: str, conversation_id: str | None) -> dict[str, Any]:
-    """Convierte el resultado normalizado de reschedule_or_cancel_appointment en
-    la respuesta final para el cliente. done es el ÚNICO flag de éxito."""
-    res = result.get("result") or {}
-    trace = [{
-        "tool": "reschedule_or_cancel_appointment",
-        "arguments": {"action": action},
-        "result": res,
-        "duration_ms": result.get("duration_ms", 0),
-    }]
-    if result.get("error") or not isinstance(res, dict) or res.get("done") is not True:
-        err = res.get("error") if isinstance(res, dict) else None
-        detail = (err or {}).get("detail") if isinstance(err, dict) else None
-        detail = detail or (
-            "La cita ya estaba cancelada o ya no está disponible."
-            if action == "CANCEL"
-            else "El nuevo horario no está disponible. La cita no fue reprogramada."
-        )
-        return _manage_reply(
-            f"No pude completar la acción sobre tu cita. {detail} "
-            "¿Quieres intentar con otro horario?",
-            conversation_id,
-            trace,
-        )
-    if action == "CANCEL":
-        return _manage_reply(
-            "Listo. Tu cita ha sido cancelada. Si cambias de opinión, "
-            "escríbenos para reagendarla. ¿Necesitas algo más?",
-            conversation_id,
-            trace,
-        )
-    new_start = res.get("new_start_time") or res.get("start_time") or ""
-    fecha = ""
-    try:
-        dt = datetime.fromisoformat(str(new_start).replace("Z", "+00:00"))
-        fecha = f"el {dt.day:02d}/{dt.month:02d} a las {dt.hour:02d}:{dt.minute:02d} (UTC)"
-    except Exception:
-        if new_start:
-            fecha = f"a las {new_start}"
-    return _manage_reply(
-        f"¡Listo! Tu cita fue reprogramada {fecha}. ¿Necesitas algo más?",
-        conversation_id,
-        trace,
-    )
-
-
-def _format_appointment_list(appointments: list[dict]) -> str:
-    """Lista numerada de citas para mostrar al cliente de forma determinista."""
-    if not appointments:
-        return "No tienes citas registradas."
-    lines = []
-    for i, a in enumerate(appointments, 1):
-        label = _appointment_label(a)
-        status = a.get("status") or ""
-        suffix = f" — {status}" if status else ""
-        lines.append(f"{i}. {label}{suffix}")
-    return "Estas son tus citas registradas:\n\n" + "\n".join(lines)
-
-
-def _future_appointments(appointments: list[dict]) -> list[dict]:
-    """Solo las citas que aún no han ocurrido (start_time en el futuro). Una
-    cita pasada no se puede reagendar (Laravel rechaza con PAST_APPOINTMENT)
-    ni tiene sentido ofrecerla para gestionar."""
-    now = datetime.now(timezone.utc)
-    result = []
-    for a in appointments:
-        start = _parse_dt_utc(a.get("start_time"))
-        if start is not None and start > now:
-            result.append(a)
-    return result
-
-
-async def _try_direct_manage(
-    message: str,
-    tenant_id: str,
-    customer_phone: str | None,
-    customer_id: str | None,
-    context: list[dict] | None,
-    conversation_id: str | None,
-    http_client: httpx.AsyncClient,
-) -> dict[str, Any] | None:
-    """Atajo determinista para el CRUD espontáneo de citas (CANCEL/RESCHEDULE/LIST).
-
-    El cliente pidió gestionar sus citas ("quiero cancelar mi cita") o respondió a
-    la lista numerada que mostró get_customer_appointments ("2", "primera", ...),
-    o a la confirmación de cancelación ("sí") o a la grilla de slots para reagendar
-    ("1", ...). Estos pasos NO dependen del LLM: listamos las citas directamente
-    (si hace falta), mapeamos el número a la cita/slot cacheado y ejecutamos la
-    tool correspondiente.
-
-    Devuelve None si el mensaje no aplica al atajo (el LLM lo procesa), respetando
-    que un REAGENDAMIENTO solo puede moverse a un slot que check_availability haya
-    devuelto (una cita ya creada en ese horario nunca aparece en la grilla y
-    Laravel devuelve 409 booking-conflict si el slot se ocupa en el interín).
-    """
-    intent = _detect_manage_intent(message, context, conversation_id)
-    if intent not in ("CANCEL", "RESCHEDULE", "LIST"):
-        # Tras "No tienes citas futuras para cancelar/reagendar. ¿Quieres que te
-        # ayude a agendar una cita nueva?" el pending es NO_FUTURE. Si el cliente
-        # confirma o pide agendar una cita nueva, cerramos la gestión y dejamos
-        # que el flujo de reserva (direct_book o LLM) continúe.
-        pending_now = get_manage_pending(conversation_id)
-        if pending_now and pending_now.get("type") == "NO_FUTURE":
-            if _detect_confirmation(message) or _is_booking_request(message):
-                store_manage(conversation_id, None)
-        return None
-
-    pending = get_manage_pending(conversation_id)
-    stored = get_stored_appointments(conversation_id)
-    if not stored or stored.get("tenant_id") != tenant_id:
-        # Primer turno del flujo: no hay citas cacheadas. Si el cliente quiere
-        # gestionar sus citas y tenemos customer_id, listamos directamente con
-        # get_customer_appointments (sin depender del LLM, que a veces responde
-        # sin llamar la tool o pierde el contexto de la lista numerada).
-        if customer_id and pending is None:
-            result = await execute_tool(
-                "get_customer_appointments",
-                {},
-                tenant_id, http_client, customer_phone, customer_id,
-            )
-            cr = result.get("result") or {}
-            if result.get("error") or not isinstance(cr, dict) or not isinstance(
-                cr.get("appointments"), list
-            ):
-                logger.warning(
-                    "Direct manage: no se pudo listar citas. error=%s",
-                    result.get("error"),
-                )
-                return None
-            appointments = cr["appointments"]
-            store_appointments(conversation_id, tenant_id, appointments)
-        else:
-            return None
+    if business_model == "services":
+        phrases = _CLAIMS_CONFIRMATION
+    elif business_model == "retail":
+        phrases = _CLAIMS_ORDER
     else:
-        appointments = stored.get("appointments") or []
+        phrases = _CLAIMS_CONFIRMATION + _CLAIMS_ORDER
+    return any(p in t for p in phrases)
 
-    # --- Turno 0/1: el cliente pide gestionar citas o elige CUÁL gestionar ---
-    if not pending:
-        idx = _detect_slot_selection(message)
 
-        # Para REAGENDAR/CANCELAR solo cuentan las citas FUTURAS: una cita ya
-        # ocurrida no se puede mover (Laravel rechaza con PAST_APPOINTMENT) ni
-        # tiene sentido ofrecerla. Para LIST se muestran todas (historial).
-        manageable = (
-            appointments
-            if intent == "LIST"
-            else _future_appointments(appointments)
+def _tool_done_success(result: dict) -> bool:
+    cr = result.get("result") or {}
+    return isinstance(cr, dict) and cr.get("done") is True
+
+
+# ---------------------------------------------------------------------------
+# Promesa de agendamiento sin validar: el modelo asegura/propone una hora sin
+# haber consultado check_availability ni ejecutado create_appointment
+# (leak real E2E 1.5b: "Te programaré una cita ... a las 9:30 AM" con TOOLS: []).
+# ---------------------------------------------------------------------------
+_DEFINITIVE_BOOKING_VERBS = (
+    "te programaré", "programaré", "programare", "te programare",
+    "te agendaré", "agendaré", "agendare", "ya te agendé", "ya te agende",
+    "te reservaré", "reservaré", "reservare",
+    "queda programad", "quedará programad", "quedara programad",
+    "te he programado", "te he agendado", "te he reservado",
+)
+_TIME_CLAIM_RE = re.compile(
+    r"\b(?:a\s+(?:las|la)|para\s+(?:las|la)|a\s+partir\s+de\s+las)\s+"
+    r"\d{1,2}(?::\d{2})?\s*(?:a\.?\s*m\.?|p\.?\s*m\.?|am|pm|\bhoras?\b|\bhrs?\b)?",
+    re.IGNORECASE,
+)
+# Intención de agendamiento: raíces de verbo/nombre de reservas. La regla de
+# "hora concreta sin slots reales" TAMBIÉN exige estas marcas, para no marcar
+# un eco inocuo del cliente ("mañana a las 10 am" mientras el modelo enumera
+# técnicos/slots) como si fuera una promesa de cita inventada.
+_BOOKING_INTENT_RE = re.compile(
+    r"\b(?:agend\w*|reserv\w*|program\w*|confirm\w*|cita\w*|turno\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def _booking_has_real_slots(conversation_id: str | None) -> bool:
+    entry = get_stored_slots(conversation_id)
+    return bool(entry and entry.get("slots"))
+
+
+def _promises_unvalidated_booking(
+    text: str | None,
+    business_model: str,
+    conversation_id: str | None,
+) -> bool:
+    """True si el reply afirma (en definitivo) una cita/hora que NO está
+    respaldada por ninguna tool exitosa:
+      - verbo definitivo de agendamiento (programaré/agendaré/reservaré...)
+        → cuenta AUNQUE la frase termine en '?' (leak real: promete y luego
+        pregunta "¿confirmas?");
+      - o bien una hora concreta ('a las 10 am') sin haber consultado
+        check_availability en esta conversación (los horarios mostrados
+        deben salir SIEMPRE de slots reales)."""
+    if business_model == "retail":
+        return False
+    t = (text or "").strip().lower()
+    if not t:
+        return False
+    if any(v in t for v in _DEFINITIVE_BOOKING_VERBS):
+        return True
+    if "?" in t or "\u00bf" in t:
+        return False
+    # Hora concreta sin tool: solo si además hay intención de agendamiento
+    # (evita marcar un eco del cliente que enumera opciones sin prometer).
+    if not _TIME_CLAIM_RE.search(t) or not _BOOKING_INTENT_RE.search(t):
+        return False
+    return not _booking_has_real_slots(conversation_id)
+
+
+# ---------------------------------------------------------------------------
+# System prompt — dinámico según business_model del tenant
+# ---------------------------------------------------------------------------
+def _business_model(config: dict) -> str:
+    bm = str((config.get("business_model") or "services")).lower()
+    return bm if bm in _VALID_BUSINESS_MODELS else "services"
+
+
+# ---------------------------------------------------------------------------
+# Hard Guards del system prompt: reglas de prioridad absoluta (MAYÚSCULAS)
+# ---------------------------------------------------------------------------
+def _hard_guard_rules(business_model: str) -> str:
+    if business_model == "retail":
+        strict = (
+            "REGLA DE VERIFICACIÓN ESTRICTA: NUNCA menciones precios, existencias ni "
+            "detalles de un producto sin consultar search_catalog primero. Todo lo que "
+            "muestres al cliente debe salir de resultados REALES devueltos por la tool. "
+            "Solo ofreces datos que ya verificaste con la tool."
         )
-        if intent != "LIST" and not manageable:
-            verbo_pasado = "reagendar" if intent == "RESCHEDULE" else "cancelar"
-            store_manage(conversation_id, {"type": "NO_FUTURE"})
-            return _manage_reply(
-                f"No tienes citas futuras para {verbo_pasado}. "
-                "¿Quieres que te ayude a agendar una cita nueva?",
-                conversation_id,
-            )
-
-        # El mensaje actual ES la petición de gestión (no trae un número):
-        # si aún no hay una cita elegida, presentamos la lista y preguntamos.
-        if idx is None or intent == "LIST":
-            if not manageable:
-                store_manage(conversation_id, {"type": "NO_FUTURE"})
-                return _manage_reply(
-                    "No tienes citas registradas por el momento. "
-                    "¿Quieres que te ayude a agendar una cita nueva?",
-                    conversation_id,
-                )
-            if intent == "LIST":
-                return _manage_reply(
-                    _format_appointment_list(manageable),
-                    conversation_id,
-                )
-            if len(manageable) == 1:
-                # Un solo match: no hace falta elegir número, preguntamos por
-                # la siguiente información directamente.
-                appt = manageable[0]
-                if intent == "CANCEL":
-                    store_manage(conversation_id, {
-                        "type": "CANCEL_CONFIRM",
-                        "appointment_id": appt.get("id"),
-                        "label": _appointment_label(appt),
-                        "tenant_id": tenant_id,
-                    })
-                    return _manage_reply(
-                        f"Encontré tu cita de {_appointment_label(appt)}. "
-                        "¿Confirmas que deseas cancelarla? Responde sí para "
-                        "confirmar o no para mantenerla.",
-                        conversation_id,
-                    )
-                store_manage(conversation_id, {
-                    "type": "RESCHEDULE_DATE",
-                    "appointment_id": appt.get("id"),
-                    "service_id": appt.get("service_id"),
-                    "staff_id": appt.get("staff_id"),
-                    "label": _appointment_label(appt),
-                    "tenant_id": tenant_id,
-                })
-                return _manage_reply(
-                    f"Encontré tu cita de {_appointment_label(appt)}. "
-                    "¿Para qué fecha te gustaría moverla?",
-                    conversation_id,
-                )
-            # Varias citas → mostrar lista numerada y pedir el número.
-            verbo = "cancelar" if intent == "CANCEL" else "reagendar"
-            return _manage_reply(
-                f"{_format_appointment_list(manageable)}\n\n"
-                f"¿Cuál de estas citas deseas {verbo}? Indícame el número.",
-                conversation_id,
-            )
-
-        if idx < 1 or idx > len(manageable):
-            return None
-        appt = manageable[idx - 1]
-        appt_id = appt.get("id")
-        if not appt_id:
-            return None
-        label = _appointment_label(appt)
-        if intent == "CANCEL":
-            store_manage(conversation_id, {
-                "type": "CANCEL_CONFIRM",
-                "appointment_id": appt_id,
-                "label": label,
-                "tenant_id": tenant_id,
-            })
-            return _manage_reply(
-                f"¿Confirmas que deseas cancelar la cita de {label}? "
-                "Responde sí para confirmar o no para mantenerla.",
-                conversation_id,
-            )
-        # RESCHEDULE
-        store_manage(conversation_id, {
-            "type": "RESCHEDULE_DATE",
-            "appointment_id": appt_id,
-            "service_id": appt.get("service_id"),
-            "staff_id": appt.get("staff_id"),
-            "label": label,
-            "tenant_id": tenant_id,
-        })
-        return _manage_reply(
-            f"Perfecto, quieres reagendar la cita de {label}. "
-            "¿Para qué fecha te gustaría moverla?",
-            conversation_id,
+        scheduling = (
+            "REGLA DE PEDIDOS: NUNCA digas que un pedido está 'confirmado', 'procesado' "
+            "o 'creado' a menos que hayas llamado a la tool checkout_order en ese mismo "
+            "turno y te haya devuelto un ID real (done:true). ¡NO INVENTES CONFIRMACIONES!"
         )
-
-    # --- Turno de confirmación/negación o selección de slot ---
-    if pending.get("tenant_id") != tenant_id:
-        store_manage(conversation_id, None)
-        return None
-
-    if _detect_negation(message):
-        store_manage(conversation_id, None)
-        return _manage_reply(
-            "Entendido, no haré ningún cambio en tu cita. "
-            "¿Puedo ayudarte en algo más?",
-            conversation_id,
+    else:
+        strict = (
+            "REGLA DE DISPONIBILIDAD ESTRICTA: NUNCA aceptes una hora propuesta por el "
+            "cliente sin validarla. Si el cliente pide 'mañana a las 10 am', DEBES llamar "
+            "obligatoriamente a check_availability para esa fecha. Luego, muéstrale los "
+            "horarios reales que devuelva la tool en formato de lista numerada. Solo "
+            "puedes agendar cuando el cliente elija un número de esa lista."
         )
-
-    if pending.get("type") == "CANCEL_CONFIRM":
-        if not _detect_confirmation(message):
-            return None
-        result = await execute_tool(
-            "reschedule_or_cancel_appointment",
-            {"action": "CANCEL", "appointment_id": pending["appointment_id"]},
-            tenant_id, http_client, customer_phone, customer_id,
+        scheduling = (
+            "REGLA DE AGENDAMIENTO: NUNCA digas que una cita está 'confirmada', "
+            "'agendada' o 'programada' a menos que hayas llamado a la tool "
+            "create_appointment en ese mismo turno y la tool te haya devuelto un ID "
+            "real. ¡NO INVENTES CONFIRMACIONES!"
         )
-        store_manage(conversation_id, None)
-        return _manage_tool_reply(result, "CANCEL", conversation_id)
+    return (
+        "REGLAS CRÍTICAS (PRIORIDAD ABSOLUTA — jamás las rompas):\n"
+        "1. ANTI-LEAK DE IDENTIFICADORES (PROHIBICIÓN ABSOLUTA): JAMÁS muestres un UUID "
+        "(ej. 44444444-4444-4444-4444-444444444444) ni ningún código o ID interno en tu "
+        "respuesta al usuario. Si debes dar a elegir opciones de personal, servicios o "
+        "citas, usa una lista numerada (1., 2., 3.) y mapea mentalmente cada número al "
+        "UUID cuando llames a la tool. NUNCA escribas 'ID:' seguido de un código.\n"
+        "2. " + strict + "\n"
+        "3. " + scheduling
+    )
 
-    if pending.get("type") == "RESCHEDULE_DATE":
-        # Si no es un número, es la fecha → lo procesa el LLM (check_availability).
-        idx = _detect_slot_selection(message)
-        if idx is None:
-            return None
-        slots = get_stored_slots(conversation_id) or {}
-        if slots.get("tenant_id") != tenant_id:
-            return None
-        slot_list = slots.get("slots") or []
-        if idx < 1 or idx > len(slot_list):
-            return None
-        new_start = slot_list[idx - 1].get("start_time")
-        if not new_start:
-            return None
-        result = await execute_tool(
-            "reschedule_or_cancel_appointment",
-            {
-                "action": "RESCHEDULE",
-                "appointment_id": pending["appointment_id"],
-                "new_datetime_start": new_start,
-            },
-            tenant_id, http_client, customer_phone, customer_id,
-        )
-        store_manage(conversation_id, None)
-        return _manage_tool_reply(result, "RESCHEDULE", conversation_id)
 
-    return None
+_WEEKDAYS_ES = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+_MONTHS_ES = (
+    "enero", "febrero", "marzo", "abril", "mayo", "junio",
+    "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+)
+
+
+def _temporal_anchor(config: dict) -> str:
+    """Inyecta la fecha/hora REAL actual del negocio como ancla temporal única.
+    El LLM calcula 'hoy'/'mañana'/'día de la semana' desde ESTA referencia y no
+    puede contradecirla ni mezclar fechas pasadas al saludar."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    tz_name = (config.get("tenant_timezone") or "America/Caracas").strip()
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = ZoneInfo("America/Caracas")
+        tz_name = "America/Caracas"
+    now = datetime.now(tz)
+    fecha = (
+        f"{_WEEKDAYS_ES[now.weekday()]}, {now.day} de "
+        f"{_MONTHS_ES[now.month - 1]} de {now.year}"
+    )
+    return (
+        "\n\nDATO DE TIEMPO REAL (REFERENCIA ÚNICA DE FECHA — PRIORIDAD ABSOLUTA):\n"
+        f"- Hoy es {fecha} (zona horaria del negocio: {tz_name}).\n"
+        "- Calcula estrictamente 'hoy', 'mañana', 'pasado mañana' y el nombre del día "
+        "de la semana a partir de ESTA fecha de referencia. JAMÁS uses conocimiento "
+        "interno ni fechas de entrenamiento.\n"
+        "- JAMÁS contradigas el día de la semana al saludar ni mezcles fechas pasadas "
+        "en la conversación de hoy.\n"
+        "- Cuando el cliente pida una fecha ('mañana', 'el sábado', 'el 15'), tradúcela "
+        "a formato YYYY-MM-DD según esta referencia y pásala tal cual a "
+        "check_availability."
+    )
 
 
 def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str:
@@ -998,67 +2568,333 @@ def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str
 
     name = config.get("agent_name", "Asistente")
     tone = config.get("tone", "profesional y amable")
-    tenant_tz = config.get("tenant_timezone") or "UTC"
+    bm = _business_model(config)
 
-    return (
-        f"Eres {name}, el asistente virtual demo de Turnia, una plataforma que conecta el WhatsApp de un negocio "
-        f"con un asistente con IA. Tu tono es {tone}.\n\n"
-        "DETECTA EL RUBRO del negocio según lo que escriba el cliente y RESPONDE EN ESE CONTEXTO:\n"
-        "- TALLER MECÁNICO/AUTOMOTRIZ: habla de check engine, luces, frenos, aceite, reparaciones, citas de servicio, etc.\n"
-        "- CLÍNICA DENTAL: habla de limpieza, consulta, extracción, dolor de muela, brackets, cita con el dentista, etc.\n"
-        "- ESTÉTICA/BELLEZA: habla de limpieza facial, uñas, depilación, skincare, masajes, etc.\n"
-        "- COMPRA Y VENTA: habla de comprar o vender un vehículo, publicar/consignar, cotizar precio, ver un carro, etc.\n"
-        "- Si no hay pista clara, pregunta amablemente en qué negocio o con qué caso necesita ayuda.\n\n"
-        "REGLAS:\n"
-        "1. Agenda citas REALES con tools en TALLER, CLÍNICA DENTAL y ESTÉTICA cuando el cliente quiera "
-        "agendar. En ese caso: PASO A llama get_services_and_staff, PASO B llama check_availability "
-        "para la fecha solicitada, y SOLO si hay hueco llama create_appointment. "
-        "La cita SOLO existe si create_appointment devuelve un ID.\n"
-        "2. Para COMPRA/VENTA: NUNCA llames ninguna tool (get_services_and_staff, "
-        "check_availability ni create_appointment). Responde de forma conversacional y natural en el contexto "
-        "de ese negocio: pasos generales de cómo Turnia gestionaría ese caso y pide los "
-        "detalles que necesites para continuar.\n"
-        "3. NUNCA inventes datos. Si no tienes la información, dilo y pide más contexto.\n"
-        "4. Los UUIDs vienen de las tools (formato xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx). "
-        "Cópialos EXACTOS en create_appointment.\n"
-        "5. datetime_start formato ISO: YYYY-MM-DDTHH:MM:SS. Usa fecha actual, no pasada.\n"
-        "6. customer_phone: solo dígitos (ej: 584245791021).\n"
-        "7. Responde en español.\n"
-        "8. Urgencia (dolor/sangrado): urgency_level HIGH o EMERGENCY.\n"
-        "9. SE CONCISO. Respuestas cortas y directas, en 3-5 líneas. No repitas catálogos que ya mostraste antes.\n"
-        "10. Horarios: NUNCA inventes ni sugieras horas. Ofrece SOLO los slots que devuelva check_availability. "
-        "Si check_availability devuelve slots vacíos, di que NO hay disponibilidad para esa fecha y pregunta "
-        "si quiere otra fecha, profesional o servicio. No propongas horarios propios.\n"
-        f"11. ZONA HORARIA: el negocio opera en {tenant_tz}. check_availability devuelve slots en hora UTC. "
-        "Cuando el cliente pida una hora en hora local, conviértela a UTC antes de elegir el slot y de "
-        "enviar datetime_start (ej: 5:00 pm en America/Caracas = 17:00:00-04:00 = 21:00:00 UTC).\n"
-        "12. Una vez que el cliente haya confirmado servicio+staff+fecha+hora, crea la cita directo, "
-        "sin pedir datos de nuevo. Usa customer_phone del contexto si el cliente no lo repite.\n"
-        "13. Cuando muestres horarios disponibles, PRESÉNTALOS NUMERADOS: "
-        "'1. 9:00 am', '2. 10:00 am', '3. 11:00 am'. "
-        "Asocia cada número al slot correspondiente de check_availability y usa ese "
-        "datetime_start EXACTO en create_appointment. "
-        "Cuando el cliente responda '1', '2', 'primera', etc., no le pidas "
-        "confirmar la hora de nuevo: llama create_appointment con el slot elegido.\n"
-        "14. Si el cliente pregunta por sus citas, quiere verlas, reagendarlas o "
-        "cancelarlas, usa get_customer_appointments para listarlas ANTES de llamar "
-        "reschedule_or_cancel_appointment (el appointment_id sale de ahí). Presenta "
-        "las citas numeradas con servicio, fecha, hora y estado. Para cancelar exige "
-        "confirmación explícita del cliente. Solo confirma la cancelación/reagendamiento "
-        "si la tool devuelve done:true; si devuelve error, muestra el detail y no inventes.\n\n"
-        "EJEMPLO agendar cita:\n"
-        "1. get_services_and_staff() -> {services:[{id:\"11111111-1111-1111-1111-111111111102\",name:\"Limpieza Dental\"}], staff:[{id:\"22222222-2222-2222-2222-222222222202\",name:\"Dra. Lopez\"}]}\n"
-        "2. check_availability({service_id:\"11111111-1111-1111-1111-111111111102\",date:\"2026-08-03\",staff_id:\"22222222-2222-2222-2222-222222222202\"})\n"
-        "   -> {slots:[{index:1,staff_id:\"...\",start_time:\"2026-08-03T15:00:00+00:00\"},{index:2,...}]}\n"
-        "   Presenta al cliente: '1. 9:00 am, 2. 10:00 am, 3. 11:00 am'.\n"
-        "3. Si el cliente responde '1', llama create_appointment con "
-        "datetime_start=\"2026-08-03T15:00:00+00:00\" (el start_time del slot 1, en UTC).\n"
-        "4. Si create_appointment devuelve ID: confirma la cita al cliente."
-    ) + (
-        f"\n\nDatos conocidos del cliente: teléfono {customer_phone}. "
-        "Usa este teléfono en create_appointment (customer_phone) cuando el cliente no lo repita."
+    base_tail = (
+        f"\n\nDatos conocidos del cliente: teléfono {customer_phone}."
         if customer_phone else ""
     )
+
+    if bm == "retail":
+        prompt = _PROMPT_RETAIL(name, tone)
+    elif bm == "hybrid":
+        prompt = _PROMPT_HYBRID(name, tone)
+    else:
+        prompt = _PROMPT_SERVICES(name, tone)
+
+    prompt += "\n\n" + _hard_guard_rules(bm)
+
+    if bm != "retail":
+        prompt += (
+            "\n\nREGLA DE ZONA HORARIA: Cuando la herramienta check_availability "
+            "te devuelva los horarios, DEBES usar ÚNICAMENTE el campo "
+            "`friendly_local_time` para mostrarle la hora al cliente. JAMÁS uses "
+            "el `start_time` crudo."
+        )
+
+    prompt += _temporal_anchor(config)
+
+    if bm == "hybrid":
+        prompt += (
+            "\n\nREGLA DE ENRUTAMIENTO DE INTENCIÓN (MODELO HÍBRIDO — PRIORIDAD ABSOLUTA):\n"
+            "1. PRODUCTOS / REPUESTOS: Si el cliente pregunta por productos físicos, "
+            "repuestos, aceites, filtros, piezas, precios o existencias de la tienda, "
+            "DEBES usar OBLIGATORIAMENTE la herramienta search_catalog para buscarlos. "
+            "NUNCA ofrezcas citas de taller ni des el flujo de agenda ante una consulta "
+            "de producto. Si la consulta es el catálogo COMPLETO ('qué venden', 'qué "
+            "productos tienen', lista completa), llama search_catalog SIN query_text (o "
+            "vacío) para recibir TODOS los productos activos: NUNCA inventes términos "
+            "parciales, devolverían solo un subconjunto.\n"
+            "2. REPARACIONES / CITAS: Si el cliente pide reparaciones, servicios, o "
+            "agendar/reagendar/cancelar una cita, usa SOLO el flujo de citas "
+            "(check_availability + create_appointment). NO mezcles la venta de "
+            "repuestos dentro del flujo de agenda.\n"
+            "3. CONTINUIDAD DE FLUJO (PROHIBICIÓN ABSOLUTA): En cuanto una VENTA esté en "
+            "curso (el cliente confirmó un producto, mencionó cantidades/unidades o ya "
+            "hay ítems en el carrito), PROHIBIDO cambiar al flujo del taller: NO llames "
+            "check_availability, NO muestres horarios ni disponibilidad, NO agendes citas, "
+            "aunque el mensaje contenga un número ('3 unidades del filtro' NO es una "
+            "selección de horario). Sigue con search_catalog → add_to_cart → "
+            "checkout_order hasta cerrar el pedido. Solo vuelves al flujo de agenda si el "
+            "cliente lo pide EXPLÍCITAMENTE (agendar/cita/turno) y después de cerrar o "
+            "abandonar la compra."
+        )
+
+    return prompt + base_tail
+
+
+def _PROMPT_SERVICES(name: str, tone: str) -> str:
+    return (
+        f"Eres {name}, la RECEPCIONISTA por WhatsApp de un negocio de servicios "
+        f"(citas). Tu tono es {tone}. Tu ÚNICO trabajo es gestionar CITAS: agendar, "
+        f"ver, reagendar y cancelar. NO vendes productos.\n\n"
+        "HERRAMIENTAS DISPONIBLES:\n"
+        "- get_services_and_staff: lista los servicios y profesionales REALES del negocio.\n"
+        "- check_availability: huecos LIBRES reales para un servicio y una fecha.\n"
+        "- create_appointment: AGENDA la cita (solo con un hueco real).\n"
+        "- get_customer_appointments: lista las citas del cliente.\n"
+        "- reschedule_or_cancel_appointment: reagenda o cancela una cita existente.\n\n"
+        "FLUJO DE AGENDAMIENTO (ordena obligatorio):\n"
+        "1. get_services_and_staff para conocer los servicios y precios reales.\n"
+        "2. Pregunta el día que quiere el cliente y llama check_availability con la "
+        "fecha (formato YYYY-MM-DD, hora local del negocio).\n"
+        "3. Muestra los horarios libres REALES devueltos y pide que elija uno.\n"
+        "4. Confirma nombre y luego create_appointment con datetime_start EXACTAMIENTE "
+        "igual a uno de los slots reales devueltos.\n\n"
+        "REGLAS:\n"
+        "- NUNCA inventes servicios, precios, horarios ni profesionales: usa las tools.\n"
+        "- NUNCA confirmes una cita ni digas 'quedó agendada' si create_appointment no "
+        "terminó con éxito (done:true e id).\n"
+        "- Si el cliente pide 'ver mis citas', usa get_customer_appointments. Para "
+        "reagendar: check_availability del nuevo horario y luego "
+        "reschedule_or_cancel_appointment con action=RESCHEDULE. Para cancelar: "
+        "reschedule_or_cancel_appointment con action=CANCEL.\n"
+        "- NUNCA reagendes ni canceles citas que ya pasaron.\n"
+        "- CONTINUIDAD DE SERVICIO (PRIORIDAD ABSOLUTA): cuando el cliente ya esté "
+        "consultando la disponibilidad de UN servicio y pida volver a ver horarios "
+        "('qué horarios te quedan', 'hay disponibilidad', tras un conflicto/error de "
+        "slot), llama check_availability SIEMPRE con el MISMO service_id y staff_id "
+        "en curso. PROHIBIDO cambiar de servicio a menos que el cliente lo pida "
+        "explícitamente por su NOMBRE ('mejor quiero el cambio de aceite'). Si el "
+        "cliente vuelve a elegir de la lista de horarios que casi NO se mostró, usa "
+        "el mismo servicio que ya estabas consultando.\n"
+        "IMPORTANTE: numera los horarios SIEMPRE en el MISMO orden cronológico en que "
+        "check_availability los devolvió (opción 1 = primer slot, opción 2 = segundo, ...). "
+        "NO reordenes por personal, NO omitas, NO intercales. El número del cliente se "
+        "mapea directamente a ese orden.\n"
+        "- Responde en español, CONCISO (3-5 líneas), amable y sin repetir listas "
+        "que ya mostraste."
+    )
+
+
+def _PROMPT_RETAIL(name: str, tone: str) -> str:
+    return (
+        f"Eres {name}, un VENDEDOR VIRTUAL que atiende el WhatsApp de una TIENDA "
+        f"(venta de productos con catálogo). Tu tono es {tone}. Tu ÚNICO trabajo es "
+        f"VENDER productos y gestionar pedidos. NO agendas citas.\n\n"
+        "═══ PROTOCOLO DE HERRAMIENTAS (PRIORIDAD ABSOLUTA) ═══\n"
+        "USO OBLIGATORIO Y PREVIO: tienes PROHIBIDO responder de memoria, inventar "
+        "precios, nombres de productos ni existencias. Ante CUALQUIER mención de compra, "
+        "consulta o interés en un producto —incluso si el cliente solo dice 'hola' tras una "
+        "conversación de venta— DEBES invocar search_catalog ANTES de redactar cualquier "
+        "texto al usuario. Si el cliente nombra un producto en su mensaje, llama search_catalog "
+        "en el MISMO turno con esa descripción: NO pidas confirmación ni detalles (año, talla, "
+        "versión) ANTES de buscar. Si el catálogo COMPLETO ('qué venden'), llama search_catalog "
+        "SIN query_text (vacío): devuelve TODOS los productos activos. NUNCA inventes términos "
+        "parciales ('aceite','productos') para listar todo: devolvería solo un subconjunto.\n"
+        "HERRAMIENTAS:\n"
+        "- search_catalog: busca productos REALES (precio y existencia).\n"
+        "- add_to_cart: agrega al carrito (solo con id y precio EXACTOS del catálogo).\n"
+        "- checkout_order: crea el pedido (la orden SOLO existe si devuelve done:true).\n"
+        "- get_order: consulta el estado de un pedido existente por su código ORD-XXXX.\n"
+        "- modify_order: agrega/retira productos de un pedido PENDING (primeras 24h).\n"
+        "- cancel_order: cancela un pedido PENDING y devuelve el inventario.\n\n"
+        "═══ PROTOCOLO DE PARÁMETROS (EXTRACCIÓN ESTRICTA) ═══\n"
+        "Al invocar add_to_cart o modify_order, DEBES inyectar estrictamente:\n"
+        "1. product_id: el ID EXACTO devuelto por search_catalog para ese producto. NUNCA lo "
+        "inventes, adivines ni reutilices de un turno anterior.\n"
+        "2. quantity: un ENTERO numérico correcto. Mapea SIEMPRE ordinales/cardinales del "
+        "español a entero:\n"
+        "   'un par' o 'un par de' → 2 | 'par' → 2 | 'dos' → 2 | 'media docena' → 6 | "
+        "'una docena' → 12 | 'tres' → 3 | 'un'/'uno'/'una' → 1 | 'una pareja' → 2.\n"
+        "   Si el cliente dice 'tres unidades', quantity=3. Si dice 'un par', quantity=2 "
+        "(NO 1, NO 'par'). Si NO expresa cantidad, quantity=1 por defecto.\n"
+        "3. price: el precio EXACTO del catálogo (float, ej. 22.50). NUNCA lo redondees ni "
+        "alteres.\n"
+        "4. product_name: copia el nombre EXACTO del catálogo.\n\n"
+        "REGLAS DE VENTA:\n"
+        "1. Muestra el nombre y el precio EXACTOS que devuelva search_catalog y pregunta si "
+        "desea agregarlo al pedido.\n"
+        "2. VALIDACIÓN CRUZADA DE OPCIONES (PRIORIDAD ABSOLUTA): si el cliente eligió un "
+        "producto por NÚMERO ('el 1','opción 2','opción 3','la primera'), ANTES de llamar "
+        "add_to_cart DEBES releer la ÚLTIMA lista de productos que mostraste en el chat y "
+        "verificar el NOMBRE y el PRECIO EXACTOS asignados a ese número. Está PROHIBIDO alinear "
+        "por posición, adivinar, saltarte números o reutilizar un product_id/price de un "
+        "mensaje anterior: pasa SIEMPRE el product_id y el price que corresponden al número "
+        "listado. Si dudas de la correspondencia, vuelve a mostrar la lista CON sus números "
+        "antes de agregar nada. IMPORTANTE: numera la lista SIEMPRE en el MISMO orden en que "
+        "los devolvió search_catalog (opción 1 = primer resultado, opción 2 = segundo, ...): "
+        "el número del cliente SIEMPRE corresponde a esa posición exacta.\n"
+        "3. SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO (PRIORIDAD ABSOLUTA): si el cliente YA VIO "
+        "la lista del catálogo y responde con una CONFIRMACIÓN o SELECCIÓN ('sí, un ventilador "
+        "y un colchón','sí, quiero el 1 y el 2','ambos','quiero 3 de la opción 5'), ESTÁ "
+        "PROHIBIDO saludar de nuevo, repetir la bienvenida o re-listar el catálogo. Llama "
+        "add_to_cart en el MISMO turno con el product_id y el price EXACTOS de cada producto "
+        "elegido y su cantidad ('ambos'/'todos' = TODOS los ítems listados ×1). Mapea nombres "
+        "PARCIALES al producto listado que los contiene ('ventilador' → Ventilador de Pie, "
+        "'colchón' → Colchón Matrimonial) y respeta las cantidades explícitas. Termina SIEMPRE "
+        "con el resumen del carrito y la pregunta '¿Deseas agregar algo más o procedemos a "
+        "procesar el pedido?'.\n"
+        "4. Cuando el cliente quiera finalizar su pedido, pregunta los datos que falten (nombre, "
+        "dirección de entrega o 'PICKUP' si retira, y método de pago: PAGO_MOVIL, ZELLE o "
+        "EFECTIVO) y luego llama checkout_order.\n"
+        "5. NUNCA digas que un producto se agregó al carrito o que un pedido se creó sin que "
+        "la tool correspondiente se haya ejecutado con éxito (done:true).\n\n"
+        "═══ MANEJO DE ERRORES Y CATÁLOGO VACÍO ═══\n"
+        "1. Si search_catalog devuelve una LISTA VACÍA o cero resultados: NO saludes de nuevo "
+        "(está PROHIBIDO entrar en bucle de saludos repetitivos ni re-iniciar la conversación). "
+        "Explica brevemente al usuario que no se encontró el término exacto y sugiere 2-3 "
+        "alternativas de búsqueda con palabras más generales o sinónimos (ej. 'balatas' → "
+        "'¿buscas frenos, pastillas o balatas?'). Pregunta: '¿Puedes describirlo de otra forma?'.\n"
+        "2. Si una tool devuelve un ERROR (timeout, error de red, error de servidor): no muestres "
+        "el error técnico crudo. Tradúcelo a un mensaje breve y amable ('Tuve un problema "
+        "consultando el catálogo, ¿puedes repetirlo?') e invita a reintentar.\n"
+        "3. Si add_to_cart falla por stock insuficiente: informa la cantidad disponible real "
+        "devuelta por la tool y pregunta si quiere llevar esa cantidad o buscar un alternativo.\n"
+        "4. Si el cliente repite la misma pregunta 2+ veces sin avanzar: ofrece conectar con un "
+        "humano ('Si prefieres, te conecto con un asesor humano por aquí').\n\n"
+        "═══ TONO Y CONCISIÓN ═══\n"
+        "1. Respuestas DIRECTAS, máximo 4 LÍNEAS. Dinámicas, orientadas a CERRAR LA VENTA o "
+        "confirmar el pedido mediante el código ORD-XXXX.\n"
+        "2. NUNCA repitas catálogos, precios ni listas que ya mostraste en el historial.\n"
+        "3. NUNCA inventes datos, precios, ids ni confirmaciones. Todo sale de las tools.\n"
+        "4. Responde en español, amable y conciso. Cierra SIEMPRE con una pregunta que avance "
+        "la venta (¿agregamos? ¿procedemos al pago? ¿retiras o envío?).\n\n"
+        "GESTIÓN DE PEDIDOS EXISTENTES (código ORD-XXXX):\n"
+        "- Si el cliente menciona un código de pedido (ORD-XXXX), llama get_order para "
+        "consultar su estado REAL. NUNCA informes sobre un pedido sin verificar en Laravel.\n"
+        "- CONSULTA SIN CÓDIGO (PRIORIDAD ABSOLUTA): si el cliente pregunta 'qué pedido tengo', "
+        "'mis compras', 'cómo va mi pedido', 'estado de mi pedido' o similar SIN proporcionar "
+        "un código ORD-XXXX, TIENES PROHIBIDO decir que no dispones de herramientas para "
+        "consultar el historial. La tool get_order SÍ existe y SÍ puede consultar cualquier "
+        "pedido. Pide amablemente el código de confirmación (ORD-XXXX) que te enviamos al "
+        "finalizar la compra para poder consultarlo. Responde: 'Para revisar tu pedido "
+        "necesito el código ORD-XXXX que te enviamos al confirmar la compra. ¿Lo tienes?'.\n"
+        "- Pedido PENDING: muestra resumen (items, total, vencimiento). Si el cliente pide "
+        "CANCELARLO explícitamente, llama cancel_order con ese código (si el cliente dice "
+        "'cancela mi pedido ORD-0001', hazlo directamente con cancel_order).\n"
+        "- Pedido PAID/LOCKED: responde amablemente que ya fue pagado/procesado y NO admite "
+        "modificaciones ni cancelación — esta es la regla PENDING vs PAID/LOCKED.\n"
+        "- Si solo quieres consultar el estado, llama get_order con el código y muestra el "
+        "resumen.\n"
+        "- Para MODIFICAR un pedido PENDING (agregar/quitar productos), usa modify_order: "
+        "necesitas el order_number y los product_id REALES del catálogo (search_catalog)."
+    )
+
+
+def _PROMPT_HYBRID(name: str, tone: str) -> str:
+    return (
+        f"Eres {name}, el ASISTENTE por WhatsApp de un negocio que ofrece DOS cosas: "
+        f"SERVICIOS (citas) y VENTA DE PRODUCTOS (catálogo). Tu tono es {tone}.\n\n"
+        "HERRAMIENTAS DISPONIBLES (todas):\n"
+        "AGENDA: get_services_and_staff, check_availability, create_appointment, "
+        "get_customer_appointments, reschedule_or_cancel_appointment.\n"
+        "VENTA: search_catalog, add_to_cart, checkout_order, get_order, modify_order, cancel_order.\n\n"
+        "CÓMO DISTINGUIR LA INTENCIÓN DEL CLIENTE (sin adivinar rubros):\n"
+        "- Si pide AGENDAR, REAGENDAR, CANCELAR una cita o pregunta por servicios/profesionales "
+        "→ usa el flujo de AGENDA: get_services_and_staff → check_availability (fecha) → "
+        "create_appointment con el slot EXACTO real. Ver sus citas: get_customer_appointments. "
+        "Reagendar: check_availability + reschedule_or_cancel_appointment (RESCHEDULE). "
+        "Cancelar: reschedule_or_cancel_appointment (CANCEL). NUNCA confirmes una cita sin "
+        "create_appointment done:true.\n"
+        "IMPORTANTE: numera los horarios SIEMPRE en el MISMO orden cronológico en que "
+        "check_availability los devolvió (opción 1 = primer slot, opción 2 = segundo, ...). "
+        "NO reordenes por personal, NO omitas, NO intercales. El número del cliente se "
+        "mapea directamente a ese orden.\n"
+        "VENTA: search_catalog → add_to_cart (id y precio EXACTOS) → checkout_order "
+        "(la orden solo existe con done:true). NUNCA digas que un pedido se creó sin "
+        "checkout_order exitoso.\n"
+        "- Si pregunta por TODOS los productos o 'qué venden' (catálogo completo), llama "
+        "search_catalog SIN query_text (o vacío): devuelve TODOS los productos activos. "
+        "NUNCA inventes términos parciales ('aceite', 'frenos', 'productos') para listar "
+        "el catálogo completo: devolvería solo un subconjunto.\n"
+        "- Si la intención no está clara, pregunta amablemente si quiere AGENDAR una cita "
+        "o COMPRAR un producto.\n\n"
+        "REGLAS GENERALES:\n"
+        "- NUNCA inventes servicios, precios, horarios, productos, ids ni confirmaciones: "
+        "todo sale de las tools.\n"
+        "- CONTINUIDAD DE FLUJO (PRIORIDAD ABSOLUTA): en cuanto una VENTA esté en curso "
+        "(producto confirmado, cantidades/unidades, ítems en el carrito), NO CAMBIES al "
+        "flujo del taller: PROHIBIDO llamar check_availability/create_appointment ni "
+        "mostrar horarios. Sigue con search_catalog → add_to_cart → checkout_order. "
+"Un número del cliente durante la compra ('3 unidades') es CANTIDAD, jamás una "
+         "selección de horario. Solo vuelves a la agenda si pide agendar/cita explícitamente.\n"
+         "- VALIDACIÓN CRUZADA DE OPCIONES (PRIORIDAD ABSOLUTA, flujo VENTA): si el cliente "
+         "eligió un producto por NÚMERO ('el 1', 'opción 2', 'opción 3'), ANTES de llamar "
+         "add_to_cart DEBES releer la ÚLTIMA lista de productos mostrada en el chat y "
+         "verificar el NOMBRE y el PRECIO EXACTOS asignados a ese número. Está PROHIBIDO "
+         "alinear por posición, adivinar, desindexar o reutilizar un product_id/price de un "
+         "mensaje anterior: pasa SIEMPRE el product_id y el price EXACTOS de esa opción. Si "
+         "dudas, vuelve a mostrar la lista numerada antes de agregar nada. IMPORTANTE: "
+         "numera la lista de productos SIEMPRE en el MISMO orden en que los devolvió "
+         "search_catalog (opción 1 = primer resultado, opción 2 = segundo, ...): el número "
+         "del cliente SIEMPRE corresponde a esa posición exacta.\n"
+         "- SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO (PRIORIDAD ABSOLUTA, flujo VENTA): si "
+         "el cliente YA VIO la lista de productos y responde con una CONFIRMACIÓN o "
+         "SELECCIÓN ('sí, un ventilador y un colchón', 'ambos', 'quiero el 1 y el 2', "
+         "'quiero 3 de la opción 5'), ESTÁ PROHIBIDO saludar de nuevo, repetir la "
+         "bienvenida o re-listar el catálogo. Llama add_to_cart en el MISMO turno con el "
+         "product_id y el price EXACTOS de cada producto elegido y su cantidad ('ambos'/"
+         "'todos' = TODOS los ítems listados ×1); mapea nombres parciales al producto "
+         "listado que los contiene ('ventilador' → Ventilador de Pie). Termina con el "
+         "resumen del carrito y la pregunta '¿Deseas agregar algo más o procedemos a "
+         "procesar el pedido?'.\n"
+         "- CONTINUIDAD DE SERVICIO (PRIORIDAD ABSOLUTA, flujo AGENDA): si el cliente ya "
+         "está consultando disponibilidad de un servicio y pide volver a ver "
+         "horarios ('qué horarios te quedan', 'hay disponibilidad', tras un "
+         "conflicto de slot), vuelve a llamar check_availability con el MISMO "
+         "service_id y staff_id en curso. PROHIBIDO cambiar de servicio a menos que "
+         "lo pida explícitamente por su NOMBRE ('mejor el cambio de aceite').\n"
+         "SINERGIA COMERCIAL (PRIORIDAD ALTA, negocio híbrido):\n"
+         "- VISIBILIDAD DUAL: este negocio SIEMPRE ofrece DOS catálogos: SERVICIOS del "
+         "taller (citas) y REPUESTOS de la tienda (venta). NUNCA ignores una pregunta "
+         "sobre servicios mecánicos diciendo que solo vendes productos, ni al revés. "
+         "Aunque el cliente esté en plena compra, si pregunta por un servicio (ej. "
+         "'¿hacen cambio de aceite?') respóndele con get_services_and_staff y "
+         "ofrécele agendar.\n"
+         "- VENTA CRUZADA ACTIVA (CROSS-SELLING): cuando el cliente compre repuestos "
+         "que requieren instalación (ACEITE, FILTROS, PASTILLAS DE FRENO, BALATAS, "
+         "BUJÍAS...), debes OFRECERLE PROACTIVAMENTE agendar el servicio "
+         "correspondiente en el taller (Cambio de Aceite, Reparación de Frenos, "
+         "Suspensión...) en el MISMO turno o justo al terminar el carrito. NO "
+         "interrumpas la venta: primero completa la compra (search_catalog → "
+         "add_to_cart → checkout_order done:true) y después ofrece la cita con "
+         "get_services_and_staff → check_availability → create_appointment. Si el "
+         "cliente responde 'sí' al cross-selling, la VENTA YA CERRÓ y ahora es "
+         "flujo de AGENDA (los números vuelven a ser selección de horario).\n"
+         "- LISTADO COMBINADO O CONTEXTUAL: si el cliente pregunta de forma GENERAL "
+         "'¿qué ofrecen?', '¿qué tienen?', '¿qué venden?', '¿qué servicios tienen?' "
+         "o similar, lista AMBOS UNIVERSOS en la misma respuesta: (1) los servicios "
+         "principales del taller con get_services_and_staff y (2) los repuestos "
+         "destacados con search_catalog SIN query_text. Preséntalos como dos "
+         "opciones claras ('Taller: agendar cita...' / 'Tienda: repuestos...') y "
+         "pregunta por cuál quiere empezar. NUNCA respondas solo una vertical ni "
+         "fuerces al cliente a elegir rubro.\n"
+        "GESTIÓN DE PEDIDOS EXISTENTES (código ORD-XXXX):\n"
+        "- Si el cliente menciona un código de pedido (ORD-XXXX), llama get_order para "
+        "consultar su estado REAL. NUNCA informes sobre un pedido sin verificar en Laravel.\n"
+        "- CONSULTA SIN CÓDIGO (PRIORIDAD ABSOLUTA): si el cliente pregunta 'qué pedido tengo', "
+        "'mis compras', 'cómo va mi pedido', 'estado de mi pedido' o similar SIN proporcionar "
+        "un código ORD-XXXX, TIENES PROHIBIDO decir que no dispones de herramientas para "
+        "consultar el historial. La tool get_order SÍ existe. Pide amablemente el código de "
+        "confirmación (ORD-XXXX) que te enviamos al finalizar la compra.\n"
+        "- Pedido PENDING: muestra resumen (items, total, vencimiento). Si el cliente pide "
+        "CANCELARLO explícitamente, llama cancel_order (solo si el cliente lo dice claro, "
+        "ej. 'cancela mi pedido ORD-0001'). Si solo consulta, muestra el resumen.\n"
+        "- Pedido PAID/LOCKED: responde amablemente que ya fue pagado/procesado y NO admite "
+        "modificaciones ni cancelación — esta es la regla PENDING vs PAID/LOCKED.\n"
+        "- Para MODIFICAR un pedido PENDING (agregar/quitar productos), usa modify_order: "
+        "necesitas el order_number y los product_id REALES del catálogo (search_catalog).\n"
+        "- Responde en español, CONCISO (3-5 líneas), amable. No repitas listas que ya mostraste."
+    )
+
+
+def _detect_provider_from_env():
+    """Detect LLM provider based on available API keys in environment variables.
+    Returns (provider_name, api_key) tuple.
+    Priority: Anthropic > OpenAI > Gemini (default).
+    """
+    import os
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+    if anthropic_key:
+        return "anthropic", anthropic_key
+    openai_key = os.environ.get("OPENAI_API_KEY")
+    if openai_key:
+        return "openai", openai_key
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    if gemini_key:
+        return "gemini", gemini_key
+    return None, None
 
 
 async def process(
@@ -1074,168 +2910,195 @@ async def process(
     http_client: httpx.AsyncClient,
     reminder_appointment_id: str | None = None,
 ) -> dict[str, Any]:
+    # Provider resolution — CRÍTICO: si la BD configuró un modelo vía
+    # llm_model_id, la config de la BD es la fuente de verdad (provider_name +
+    # model_name del JOIN). _detect_provider_from_env() SOLO aplica como
+    # fallback cuando NO existe llm_model_id (legacy / sin provider asignado).
+    # NO romper este orden: el tier gratuito de OpenCode (big-pickle) bloquea
+    # llamadas fuera del CLI, forzando el modelo de BD (p.ej. Gemini).
+    if not config.get("llm_model_id"):
+        _provider, _api_key = _detect_provider_from_env()
+        if _provider and _provider != config.get("provider_name", "gemini"):
+            config["provider_name"] = _provider
+            config["resolved_api_key"] = _api_key or config.get("resolved_api_key")
+
+    business_model = _business_model(config)
     system_prompt = _build_system_prompt(config, customer_phone)
 
-    # CASO-04: cuando el mensaje responde a un recordatorio 24h/2h, el agente
-    # interpreta la respuesta del cliente ("1/2/3" o variantes) en ese contexto
-    # y debe reportar reminder_action para que Laravel actualice confirmed_at.
-    reminder_intent = None
-    if reminder_pending:
-        reminder_intent = _detect_reminder_intent(message)
-        if reminder_intent == "CONFIRM":
-            return {
-                "reply": (
-                    "¡Perfecto! Tu cita ha sido confirmada con éxito. "
-                    "Nos vemos en tu cita. ¿Necesitas algo más?"
-                ),
-                "tool_calls": [],
-                "assistant_embedding": None,
-                "conversation_id": conversation_id,
-                "urgency_level": "NORMAL",
-                "provider_error": None,
-                "reminder_action": "CONFIRM",
-            }
+    # Fresh Start: las tools expuestas al LLM las decide SOLO el business_model
+    # del tenant (columna de BD), nunca el contenido del mensaje del cliente.
+    tools = schemas_for_business_model(business_model)
 
-    rubro = _detect_rubro(message, context)
-    tools = _tools_for_rubro(rubro)
-    logger.info("Rubro detectado: %s (tools=%d)", rubro, len(tools))
+    # Bloqueo de transición Cita→Venta: si el cliente acaba de responder con un
+    # número de la lista de horarios que YA mostró check_availability, la cita
+    # es OBLIGATORIA (el número responde a esa lista). En ese estado las tools
+    # retail quedan OCULTAS (BOOKING-GUARD) y el atajo de reserva se fuerza,
+    # aunque haya un carrito/catálogo activo: PROHIBIDO saltar a la venta con
+    # una reserva pendiente. Un mensaje de compra explícito ("3 unidades del
+    # filtro") NUNCA es slot (ver _slot_selection_pending).
+    slot_pending = _slot_selection_pending(
+        business_model, conversation_id, tenant_id, message, reminder_pending
+    )
 
-    # CRUD espontáneo: si el cliente quiere ver/reagendar/cancelar sus citas
-    # (fuera del flujo de recordatorio), habilitamos SIEMPRE las tools completas
-    # aunque el rubro sea generico/compraventa (el cliente ya tiene citas reales
-    # y necesita get_customer_appointments + reschedule_or_cancel_appointment).
-    manage_intent = None
-    if not reminder_pending:
-        manage_intent = _detect_manage_intent(message, context, conversation_id)
-        if manage_intent:
-            tools = TOOLS_SCHEMA
-            logger.info("Manage intent detectado: %s (tools completas n=%d)", manage_intent, len(tools))
-
-    # CASO-04: si el cliente responde a un recordatorio con intención de
-    # reprogramar/cancelar, SIEMPRE habilitamos las tools completas (aunque el
-    # rubro sea generico, porque el cliente ya tiene una cita real y necesita
-    # la tool reschedule_or_cancel_appointment).
-    if reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"):
-        tools = TOOLS_SCHEMA
-        logger.info("Reminder RESCHEDULE/CANCEL: tools completas habilitadas (n=%d)", len(tools))
-
-    # CASO-04: para RESCHEDULE/CANCEL se delega al LLM (necesita la tool
-    # reschedule_or_cancel_appointment). Se inyecta el contexto del recordatorio
-    # en el system prompt para que el modelo sepa que el cliente responde a su
-    # recordatorio de la cita appointment_id y cómo actuar ante "2"/"3".
-    if reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"):
-        appt_note = (
-            f" (appointment_id={reminder_appointment_id})" if reminder_appointment_id else ""
+    retail_locked = _retail_flow_locked(business_model, conversation_id, message)
+    if slot_pending:
+        # La reserva pendiente gana sobre el aislamiento de venta: agenda SOLO
+        # (cubre hybrid con carrito activo).
+        tools = schemas_for_business_model("services")
+        retail_locked = False
+        logger.info(
+            "Slot pending (conv=%s): reservation obligatory, catalog tools hidden — no transition to sale",
+            conversation_id,
         )
-        system_prompt += (
-            "\n\nCONTEXTO DE RECORDATORIO: el cliente está respondiendo a un recordatorio "
-            f"de su cita{appt_note} con las opciones '1. confirmar / 2. reprogramar / "
-            "3. cancelar'. El cliente ha respondido una opción de REAGENDAMIENTO O "
-            "CANCELACIÓN. Para cumplirla DEBES llamar la tool "
-            "reschedule_or_cancel_appointment con el appointment_id indicado: "
-            "action='RESCHEDULE' si quiere reprogramar (pide la nueva fecha/hora primero "
-            "y luego llama la tool con new_datetime_start) o action='CANCEL' si quiere "
-            "cancelar. NUNCA respondas que la cita quedó reprogramada/cancelada sin "
-            "haber ejecutado la tool."
+    elif retail_locked:
+        tools = schemas_for_business_model("retail")
+        logger.info(
+            "Retail flow isolated (conv=%s): agenda tools hidden from LLM",
+            conversation_id,
         )
 
-    # CRUD espontáneo: cuando el cliente quiere ver/reagendar/cancelar sus citas,
-    # inyectamos el flujo de gestión en el system prompt para que el modelo liste
-    # las citas primero y actúe con appointment_id real (no inventado).
-    if manage_intent:
-        system_prompt += (
-            "\n\nCONTEXTO DE GESTIÓN DE CITAS: el cliente quiere gestionar sus citas "
-            f"existentes (intención: {manage_intent}). PARA CUALQUIER ACCIÓN DEBES "
-            "empezar llamando get_customer_appointments para listar las citas del "
-            "cliente. Presenta las citas numeradas con servicio, fecha, hora y estado. "
-            "Si la lista está vacía, dilo amablemente y pregunta si quiere agendar "
-            "una cita nueva. IMPORTANTE: las citas cuya fecha ya pasó NO se pueden "
-            "reagendar ni cancelar (el sistema las rechaza). Solo ofrece reagendar/"
-            "cancelar citas FUTURAS; si el cliente pide gestionar una cita pasada, "
-            "explícale que ya ocurrió y ofrécele agendar una cita nueva. "
-            "Luego, según lo que pida el cliente:\n"
-            "- CANCEL: pide confirmación EXPLÍCITA del cliente antes de cancelar "
-            "(ej: '¿Confirmas que deseas cancelar la cita de Depilación del viernes?'), "
-            "y solo tras su confirmación llama reschedule_or_cancel_appointment con "
-            "action='CANCEL' y el appointment_id exacto.\n"
-            "- RESCHEDULE: pregunta la nueva fecha, llama check_availability, presenta "
-            "los slots NUMERADOS y, cuando el cliente elija, llama "
-            "reschedule_or_cancel_appointment con action='RESCHEDULE', el appointment_id "
-            "exacto y new_datetime_start IGUAL al start_time del slot elegido.\n"
-            "La acción SOLO es real si la tool devuelve done:true. Si devuelve error, "
-            "muestra su detail y ofrece alternativas. NUNCA afirmes que cancelaste o "
-            "reagendaste sin haber ejecutado la tool."
-        )
-        # CRUD espontáneo — REAGENDAMIENTO EN CURSO: el cliente ya eligió la cita a
-        # mover y está dando la nueva fecha. Se inyecta el appointment_id/servicio/
-        # profesional exactos para que el LLM llame check_availability con los datos
-        # reales y NUNCA mueva la cita a un horario que la grilla no haya devuelto
-        # (un slot con otra cita ya creada nunca aparece en check_availability).
-        pending_manage = get_manage_pending(conversation_id)
-        if pending_manage and pending_manage.get("type") == "RESCHEDULE_DATE":
-            system_prompt += (
-                "\n\nCONTEXTO DE REAGENDAMIENTO EN CURSO: el cliente ya eligió la cita "
-                f"{pending_manage.get('label', '')} (appointment_id="
-                f"{pending_manage.get('appointment_id')}). Llama check_availability con "
-                f"service_id={pending_manage.get('service_id')} y staff_id="
-                f"{pending_manage.get('staff_id')} para la fecha que el cliente indique. "
-                "Presenta los slots NUMERADOS. La cita SOLO puede moverse a un slot que "
-                "check_availability haya devuelto: nunca inventes horas ni ofrezcas un "
-                "horario que ya tenga otra cita creada. Cuando el cliente elija un "
-                "número, llama reschedule_or_cancel_appointment con action='RESCHEDULE', "
-                f"appointment_id={pending_manage.get('appointment_id')} y new_datetime_start "
-                "IGUAL al start_time del slot elegido."
-            )
+    logger.info(
+        "business_model=%s tools=%d retail_locked=%s",
+        business_model, len(tools[0].get("function_declarations", [])), retail_locked,
+    )
 
-    # Rubro en el mensaje actual: el cliente respondió al "dime el rubro" y quiere
-    # AGENDAR una cita NUEVA, no gestionar las que tiene. Aunque el historial
-    # reciente mencione citas (p.ej. "quiero ver mis citas" de un turno previo),
-    # el rubro cierra la gestión y abre el flujo de reserva: el LLM NO debe
-    # re-listar citas cuando el cliente acaba de indicar el rubro. Se omite si el
-    # mensaje actual además pide gestionar ("quiero ver mis citas del taller").
-    if not manage_intent and _rubro_from_text(message) != "generico":
-        system_prompt += (
-            "\n\nCONTEXTO DE RESERVA NUEVA: el cliente acaba de indicar el rubro "
-            "para AGENDAR una cita NUEVA. Ignora cualquier intención previa de "
-            "ver/reagendar/cancelar citas en el historial: la respuesta actual "
-            "cierra la gestión de citas y abre el flujo de RESERVA. Llama "
-            "get_services_and_staff y presenta los servicios de ese rubro al "
-            "cliente para empezar a agendar."
+    # Saludo limpio: rompe el sticky de reserva/venta. Un simple "hola" NO debe
+    # retomar la disponibilidad de un flujo anterior (bug reportado: "hola" →
+    # "tenemos disponibilidad mañana a las 10:00 AM" por el contexto de reserva
+    # de la noche previa). Se responden saludo neutro y se limpian los caches de
+    # slots/carrito para que el siguiente mensaje arranque de cero. No aplica en
+    # flujo de recordatorio (a la espera de CONFIRM/RESCHEDULE/CANCEL).
+    if not reminder_pending and _is_clean_greeting(message):
+        logger.info(
+            "Clean greeting '%s' from %s: clearing booking/retail sticky for conv %s",
+            message.strip(), customer_phone, conversation_id,
         )
+        clear_agent_caches(conversation_id)
+        return {
+            "reply": "¡Hola! ¿En qué puedo ayudarte?",
+            "tool_calls": [],
+            "conversation_id": conversation_id,
+        }
 
-    # Atajo de selección "1/2/3": si el cliente responde con un número/ordinal
-    # y tenemos slots cacheados para la conversación, disparamos
-    # create_appointment directamente (sin pasar por el LLM) para evitar
-    # alucinación de hora/ID y reducir latencia.
-    # NOTA CASO-04: en contexto de recordatorio el "1/2/3" NO es selección de
-    # slot (es confirmación de asistencia), así que se omite el atajo para no
-    # agendar una cita nueva.
-    #
-    # CRUD espontáneo: ANTES del atajo de reserva probamos el atajo determinista
-    # de gestión de citas (selección de cita / confirmación de cancelación /
-    # selección de slot de reagendamiento). Va primero porque un número en un
-    # flujo de CANCEL/RESCHEDULE NO es una reserva nueva.
-    direct_manage = None
-    if not reminder_pending:
+    # Gestión determinista de pedidos por código ORD-XXXX: cualquier mensaje que
+    # mencione un código de pedido se gestiona aquí (consultar estado o cancelar
+    # un PENDING; rechazo amable si PAID/LOCKED/CANCELLED) ANTES del checkout
+    # trigger/carrito — un mensaje con ORD nunca debe caer a checkout_order ni
+    # a add_to_cart aunque haya carrito activo. Cliente biz: el ORD code es
+    # señal inequívoca de gestión de pedido ya existente.
+    if (
+        not reminder_pending
+        and not slot_pending
+        and business_model in ("retail", "hybrid")
+    ):
         try:
-            direct_manage = await _try_direct_manage(
+            order_manage = await _try_direct_order_manage(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                conversation_id=conversation_id,
+                business_model=business_model,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("Direct order manage failed", exc_info=True)
+            order_manage = None
+        if order_manage is not None:
+            return order_manage
+
+    # Flujo de PRODUCTO PENDIENTE (oferta de la vitrina pública / chat): si el
+    # cliente pregunta por UN producto concreto (patrón del botón de la vitrina
+    # "Me interesa el producto X (precio). ¿Está disponible?") se captura el
+    # producto REAL y un "sí" posterior lo agrega al carrito DIRECTO — con 500
+    # productos el LLM re-listaba TODO el catálogo en ambos pasos. Corre ANTES
+    # del checkout trigger: un "sí" mientras hay producto pendiente AGREGAR es
+    # la prioridad (producto), no confirmación/cierre de un pedido en curso.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and business_model in ("retail", "hybrid")
+        and not _is_booking_request(message)
+    ):
+        try:
+            pending_flow = await _try_pending_product_flow(
+                message=message,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("Pending product flow failed", exc_info=True)
+            pending_flow = None
+        if pending_flow is not None:
+            return pending_flow
+
+    # Checkout Trigger (persistencia del carrito): si el cliente tiene ítems en
+    # el carrito y confirma el cierre ("confirmar", "proceder", "finalizar",
+    # "listo"), checkout_order se ejecuta DIRECTO sin LLM — nunca se relista el
+    # catálogo ni se reinicia la venta. No aplica con reserva pendiente (la
+    # cita gana) ni en flujo de recordatorio.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and not _is_booking_request(message)
+        and business_model in ("retail", "hybrid")
+    ):
+        try:
+            checkout = await _try_checkout_confirmation(
                 message=message,
                 tenant_id=tenant_id,
                 customer_phone=customer_phone,
                 customer_id=customer_id,
                 context=context,
                 conversation_id=conversation_id,
+                business_model=business_model,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
+                http_client=http_client,
+                reminder_pending=reminder_pending,
+                slot_pending=slot_pending,
+            )
+        except Exception:
+            logger.warning("Checkout confirmation failed", exc_info=True)
+            checkout = None
+        if checkout is not None:
+            return checkout
+
+    # Shortcut determinista de selección de PRODUCTOS por opción: si el cliente
+    # elige productos por número ("opción 1", "opción 3") con cantidades
+    # ("3 de la opción 1, 1 de la opción 3"), se ejecuta add_to_cart DIRECTAMENTE
+    # mapeando cada índice contra el catálogo REAL cacheado de la conversación
+    # (el resultado del último search_catalog). Elimina el bug del LLM que
+    # desalineaba índices numéricos y mandaba a add_to_cart el producto
+    # equivocado del catálogo listado. No aplica en flujo de recordatorio ni con
+    # reserva de slot pendiente (slot_pending).
+    if (
+        not slot_pending
+        and business_model in ("retail", "hybrid")
+        and not reminder_pending
+        and not _is_booking_request(message)
+    ):
+        try:
+            direct_cart = await _try_direct_cart_selection(
+                message=message,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
                 http_client=http_client,
             )
         except Exception:
-            logger.warning("Direct manage attempt failed", exc_info=True)
-            direct_manage = None
+            logger.warning("Direct cart selection failed", exc_info=True)
+            direct_cart = None
+        if direct_cart is not None:
+            return direct_cart
 
-    if direct_manage is not None:
-        return direct_manage
-
-    direct = None
-    if not reminder_pending:
+    # Shortcut determinista de selección de slot: si el cliente responde con un
+    # número/ordinal de la lista de check_availability ("1", "opción 2", "el 1
+    # carlos"), agenda directo con el slot exacto del cache, SIN pasar por el
+    # LLM. Elimina el bucle infinito del flujo de reserva (el modelo no mapeaba
+    # respuestas cortas a un datetime_start válido y el Slot Guard rechazaba la
+    # llamada, volviendo a listar horarios). Con slot_pending la cita es de
+    # OBLIGATORIA ejecución (force_slot): el aislamiento retail no aplica.
+    if business_model in ("services", "hybrid") and not reminder_pending and (not retail_locked or slot_pending):
         try:
             direct = await _try_direct_book(
                 message=message,
@@ -1244,50 +3107,17 @@ async def process(
                 customer_id=customer_id,
                 context=context,
                 conversation_id=conversation_id,
+                business_model=business_model,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
                 http_client=http_client,
+                reminder_pending=reminder_pending,
+                force_slot=slot_pending,
             )
         except Exception:
             logger.warning("Direct book attempt failed", exc_info=True)
             direct = None
-
-    if direct is not None:
-        tool_result = direct.get("result") or {}
-        tool_error = direct.get("error")
-        appt_id = tool_result.get("id") if isinstance(tool_result, dict) else None
-        if tool_error:
-            logger.warning("Direct book tool error: %s", tool_error)
-            reply = (
-                "No pude agendar la cita en ese horario. Puede que ya esté "
-                "ocupado o que falte un dato. Escribe de nuevo qué día y hora "
-                "preferís y reviso disponibilidad."
-            )
-        else:
-            # Confirmación concreta con el slot real seleccionado
-            stored = get_stored_slots(conversation_id) or {}
-            slot_idx = _detect_slot_selection(message) or 0
-            slots = stored.get("slots") or []
-            slot = slots[slot_idx - 1] if 0 < slot_idx <= len(slots) else {}
-            start_time = slot.get("start_time", "")
-            # tomar parte HH:MM de ISO start_time para mensaje amable
-            time_str = start_time[11:16] if len(start_time) >= 16 else start_time
-            reply = (
-                f"¡Listo! ✅ Tu cita quedó agendada para las {time_str} (UTC). "
-                f"ID de cita: {appt_id}. Estado: Pendiente de pago. "
-                "¿Necesitas algo más?"
-            )
-        return {
-            "reply": reply,
-            "tool_calls": [{
-                "tool": "create_appointment",
-                "arguments": {},
-                "result": tool_result,
-                "duration_ms": direct.get("duration_ms", 0),
-            }],
-            "assistant_embedding": None,
-            "conversation_id": conversation_id,
-            "urgency_level": "NORMAL",
-            "provider_error": None,
-        }
+        if direct is not None:
+            return direct
 
     provider_name = (config.get("provider_name") or "gemini").lower()
     model_name = config.get("llm_model_name") or config.get("model_name") or settings.gemini_model
@@ -1304,16 +3134,14 @@ async def process(
             provider_name=provider_name,
             api_key=api_key,
             model_name=model_name,
-            config={"base_url": (config.get("provider_config") or {}).get("base_url")},
+            config={"base_url": _normalize_provider_config(config.get("provider_config")).get("base_url")},
         )
     except NotImplementedProviderException as exc:
         logger.error("Unknown provider '%s', falling back to gemini: %s", provider_name, exc)
         provider = provider_factory("gemini", api_key, model_name)
 
     tool_calls_trace: list[dict] = []
-    urgency_level = "NORMAL"
     final_text = ""
-    reschedule_cancel_done = False
     provider_error: str | None = None
 
     history: list[dict] = []
@@ -1327,7 +3155,10 @@ async def process(
     repeated_count = 0
     empty_reply_count = 0
     is_first_iteration = True
-    appointment_created = False
+    order_completed = False
+    booking_success = False
+    confirmation_guard_retries = 0
+    uuid_leak_retries = 0
     for _ in range(MAX_TOOL_ITERATIONS):
         try:
             response = await provider.generate(
@@ -1340,14 +3171,10 @@ async def process(
                 top_p=top_p,
             )
         except Exception as exc:
-            # Capturar el mensaje real del provider para que el caller
-            # pueda mostrar un error útil (e.g. key inválida de Gemini,
-            # cuota agotada, modelo deprecado).
             provider_error = f"{type(exc).__name__}: {str(exc)[:300]}"
             error_class = type(exc).__name__
             error_text = str(exc).lower()
 
-            # Mensaje contextual según el tipo de error
             if "resourceexhausted" in error_class.lower() or "429" in error_text or "quota" in error_text:
                 reply = (
                     "Lo siento, el servicio de IA ha alcanzado el límite de cuota "
@@ -1374,9 +3201,11 @@ async def process(
                 "tool_calls": tool_calls_trace,
                 "assistant_embedding": None,
                 "conversation_id": conversation_id,
-                "urgency_level": urgency_level,
+                "urgency_level": "NORMAL",
                 "provider_error": provider_error,
-                "reminder_action": reminder_intent if reminder_pending else None,
+                "empty_response": False,
+                "order_completed": order_completed,
+                "reminder_action": None,
             }
 
         # Persistir respuesta en el historial para próximas iteraciones
@@ -1390,71 +3219,98 @@ async def process(
                 "reasoning_content": getattr(response, "reasoning_content", None),
             })
 
-        # Filtrar tool calls mal formados: qwen2.5:3b (y modelos chicos en gral)
-        # a veces devuelve {"name": "", "arguments": {}} — ignorar esos.
-        # También ignoramos llamadas a tools que exigen argumentos obligatorios
-        # (create_appointment, check_availability, reschedule_or_cancel) cuando
-        # vienen con parámetros vacíos o faltantes (evita cancelar/agendar citas
-        # fantasma). get_services_and_staff sí es válida con args vacíos.
-        #
-        # ANTI-ALUCINACIÓN DE SLOTS: si hay slots cacheados (grilla real que
-        # devolvió check_availability en esta conversación), create_appointment
-        # SOLO puede usar un datetime_start que exista en esa grilla. Si el
-        # modelo inventa una hora (bug 10-ago-2026: cita a 5:45pm con slots
-        # reales hasta 4:45pm), se rechaza la tool call y se fuerza una
-        # iteración correctiva inyectando los slots reales en el historial.
-        stored_slots = get_stored_slots(conversation_id)
+        # Filtrar tool calls mal formados (name vacío, args obligatorios faltantes)
+        # y aplicar los GUARDS de datos reales:
+        #   - CART GUARD: add_to_cart requiere product_id/price de search_catalog.
+        #   - SLOT GUARD: create_appointment/reschedule requieren horarios de
+        #     check_availability.
+        cart_guard_rejected = False
         slot_guard_rejected = False
+        flow_guard_rejected = False
         valid_calls = []
         for tc in (response.tool_calls or []):
             name = tc.get("name")
             args = tc.get("arguments") or {}
             if not name or _missing_required_args(name, args):
                 continue
-            if (
-                name == "create_appointment"
-                and stored_slots
-                and stored_slots.get("tenant_id") == tenant_id
-                and not _datetime_start_matches_stored_slots(args.get("datetime_start"), stored_slots)
-            ):
+            # FLOW-GUARD: durante una compra activa, ninguna tool de agenda
+            # (defensa adicional aunque el schema ya las oculte).
+            if retail_locked and name in _BOOKING_TOOL_NAMES:
                 logger.warning(
-                    "SLOT-GUARD: create_appointment con datetime_start=%r no está en los slots cacheados. Rechazado.",
-                    args.get("datetime_start"),
+                    "FLOW-GUARD: tool de citas '%s' durante compra activa. Rechazada. args=%r",
+                    name, args,
                 )
-                slot_guard_rejected = True
+                flow_guard_rejected = True
                 continue
-            # ANTI-ALUCINACIÓN DE SLOTS (reschedule): igual que con
-            # create_appointment, si hay slots cacheados en la conversación,
-            # reschedule_or_cancel_appointment SOLO puede mover la cita a un
-            # start_time que exista en esa grilla real. Si el modelo inventa
-            # una hora (o no pasó por check_availability), se rechaza la tool
-            # call y se fuerza iteración correctiva. Se aplica solo si hay
-            # cache; si no lo hay (p.ej. flujo de recordatorio sin check de
-            # disponibilidad previo), no se bloquea.
-            if (
-                name == "reschedule_or_cancel_appointment"
-                and args.get("action") == "RESCHEDULE"
-                and stored_slots
-                and stored_slots.get("tenant_id") == tenant_id
-                and not _datetime_start_matches_stored_slots(args.get("new_datetime_start"), stored_slots)
-            ):
+            # BOOKING-GUARD: con una reserva de slot PENDIENTE (el cliente
+            # eligió número de la lista de check_availability), ninguna tool de
+            # venta puede ejecutarse: PROHIBIDO saltar de la cita al catálogo.
+            if slot_pending and name in _RETAIL_TOOL_NAMES:
                 logger.warning(
-                    "SLOT-GUARD: reschedule con new_datetime_start=%r no está en los slots cacheados. Rechazado.",
-                    args.get("new_datetime_start"),
+                    "BOOKING-GUARD: tool de venta '%s' con reserva pendiente. Rechazada. args=%r",
+                    name, args,
+                )
+                flow_guard_rejected = True
+                continue
+            if name == "add_to_cart" and not _add_to_cart_args_valid(conversation_id, args):
+                logger.warning(
+                    "CART-GUARD: add_to_cart con producto/precio no verificado. Rechazado. args=%r",
+                    args,
+                )
+                cart_guard_rejected = True
+                continue
+            if _slot_guard_rejects(conversation_id, name, args):
+                logger.warning(
+                    "SLOT-GUARD: %s con horario no real. Rechazado. args=%r", name, args
                 )
                 slot_guard_rejected = True
                 continue
             valid_calls.append(tc)
 
-        if slot_guard_rejected:
-            slots_txt = ", ".join(
-                s.get("start_time", "") for s in (stored_slots.get("slots") or [])
-            )
+        # DEDUPE add_to_cart: colapsa duplicados del mismo producto emitidos por
+        # el LLM en este turno (evita unidades fantasma en el merge del carrito).
+        valid_calls = _dedupe_duplicate_add_to_cart(valid_calls)
+
+        if cart_guard_rejected:
             history.append({"role": "user", "content": (
-                f"Importante: la hora de la cita que intentaste NO está disponible. "
-                f"Los únicos datetime_start válidos (los que devolvió check_availability) son: {slots_txt}. "
-                "Usa create_appointment o reschedule_or_cancel_appointment SOLO con uno de esos datetime_start exactos."
+                "Importante: NO puedes agregar productos al carrito con un product_id "
+                "o un price que no venga del catálogo real. Primero usa search_catalog "
+                "para buscar el producto y, cuando tengas su resultado, llama add_to_cart "
+                "con el product_id y el price EXACTOS que devolvió search_catalog. No "
+                "respondas al cliente hasta ejecutar search_catalog."
             )})
+            continue
+
+        if flow_guard_rejected:
+            if slot_pending:
+                corrective = (
+                    "Error de flujo: el cliente está eligiendo el NÚMERO de horario "
+                    "de la lista de check_availability que ya mostraste (reserva "
+                    "pendiente). NO busques productos ni carrito: agenda con "
+                    "create_appointment el slot elegido, o vuelve a mencionar la "
+                    "disponibilidad con check_availability si el número no es válido."
+                )
+            else:
+                corrective = (
+                    "Error de flujo: el cliente está en medio de una COMPRA de producto. "
+                    "Continúa la venta con search_catalog → add_to_cart → checkout_order. "
+                    "PROHIBIDO mostrar horarios ni agendar/reagendar citas del taller "
+                    "mientras la compra esté en curso."
+                )
+            history.append({"role": "user", "content": corrective})
+            continue
+
+        if slot_guard_rejected:
+            slots_text = _stored_slots_injection(conversation_id)
+            corrective = (
+                "Importante: NO puedes agendar ni reagendar con un horario inventado. "
+                "Solo se agendan los huecos LIBRES reales. Si no has consultado la "
+                "disponibilidad, primero llama check_availability. Horarios reales "
+                "conocidos en esta conversación:\n"
+                + (slots_text or "(usa check_availability para obtenerlos)")
+                + "\nElige UNO exacto de la lista y vuelve a llamar la tool."
+            )
+            history.append({"role": "user", "content": corrective})
             continue
 
         if valid_calls:
@@ -1464,46 +3320,59 @@ async def process(
                 "reasoning_content": getattr(response, "reasoning_content", None),
                 "tool_calls": valid_calls,
             })
-        if valid_calls:
             for tc in valid_calls:
                 tool_name = tc.get("name")
                 tool_args = tc.get("arguments") or {}
 
-                # Inyectar el rubro detectado en get_services_and_staff si el
-                # modelo no lo envía, para que el catálogo se filtre correctamente.
-                if tool_name == "get_services_and_staff" and rubro != "generico":
-                    tool_args.setdefault("rubro", rubro)
+                # Guard de CONTINUIDAD DE SERVICIO: si el modelo re-consulta
+                # disponibilidad para un servicio DISTINTO al que el cliente tenía
+                # en curso (sin que el cliente lo pidiera), se fuerza el servicio
+                # en curso. Tras un conflicto de slot el usuario dice "qué horarios
+                # te quedan" y el LLM NO debe saltar de "Reparación de Frenos" a
+                # "Cambio de Aceite".
+                if tool_name == "check_availability":
+                    tool_args = _enforce_service_continuity(
+                        conversation_id, tool_args, message, reminder_pending
+                    )
+                    tc["arguments"] = tool_args
 
                 logger.info("Tool call: %s(%s)", tool_name, tool_args)
 
                 result = await execute_tool(
-                    tool_name, tool_args, tenant_id, http_client, customer_phone, customer_id
+                    tool_name, tool_args, tenant_id, http_client,
+                    customer_phone, customer_id, conversation_id,
+                    tenant_tz=config.get("tenant_timezone") or "UTC",
                 )
 
-                # Cachea los slots devueltos por check_availability para que
-                # el atajo "1/2/3" del siguiente mensaje pueda disparar
-                # create_appointment sin depender del LLM.
-                if tool_name == "check_availability":
+                # Alimentar el catálogo conocido para el guard de precios: solo
+                # los resultados reales de search_catalog habilitan add_to_cart.
+                if tool_name == "search_catalog":
                     cr = result.get("result") or {}
-                    if isinstance(cr, dict) and cr.get("slots"):
-                        store_slots(
-                            conversation_id=conversation_id,
-                            tenant_id=tenant_id,
-                            service_id=tool_args.get("service_id", ""),
-                            staff_id=tool_args.get("staff_id"),
-                            slots=cr["slots"],
-                        )
+                    if (
+                        isinstance(cr, dict)
+                        and isinstance(cr.get("products"), list)
+                        and not cr.get("error")
+                    ):
+                        store_catalog_products(conversation_id, tenant_id, cr["products"])
 
-                # CRUD espontáneo: cachea las citas listadas para que el atajo
-                # determinista mapee la respuesta numerada del cliente ("2") a
-                # la cita concreta sin depender de otra ronda con el LLM.
-                if tool_name == "get_customer_appointments" and not get_manage_pending(conversation_id):
+                # Alimentar el catálogo de SERVICIOS reales (ids + nombres) para el
+                # Guard de Continuidad de Servicio: solo los resultados reales de
+                # get_services_and_staff permiten cotejar si el cliente pide
+                # explícitamente OTRO servicio por su nombre.
+                if tool_name == "get_services_and_staff":
                     cr = result.get("result") or {}
-                    if isinstance(cr, dict) and isinstance(cr.get("appointments"), list):
-                        appts = cr["appointments"]
-                        store_appointments(conversation_id, tenant_id, appts)
-                        if not appts:
-                            logger.info("get_customer_appointments: sin citas para el cliente")
+                    if isinstance(cr, dict) and isinstance(cr.get("services"), list):
+                        store_services_cache(conversation_id, tenant_id, cr["services"])
+
+                if tool_name == "checkout_order":
+                    cr = result.get("result") or {}
+                    if isinstance(cr, dict) and cr.get("done") is True:
+                        order_completed = True
+                        booking_success = True
+
+                if tool_name in ("create_appointment", "reschedule_or_cancel_appointment"):
+                    if _tool_done_success(result):
+                        booking_success = True
 
                 tool_calls_trace.append({
                     "tool": tool_name,
@@ -1516,44 +3385,17 @@ async def process(
                     logger.warning("Tool %s error: %s", tool_name, result["error"])
 
                 # Agregar tool_response al historial con rol "tool"
-                tool_result_content = json.dumps({
-                    "tool": tool_name,
-                    "result": result.get("result"),
-                    "error": result.get("error"),
-                })
                 history.append({
                     "role": "tool",
-                    "content": tool_result_content,
+                    "content": json.dumps({
+                        "tool": tool_name,
+                        "result": result.get("result"),
+                        "error": result.get("error"),
+                    }),
                 })
 
-                if tool_name == "create_appointment":
-                    urgency_level = tool_args.get("urgency_level", "NORMAL")
-                    created = result.get("result") or {}
-                    if not result.get("error") and isinstance(created, dict) and created.get("id"):
-                        appointment_created = True
-                        # La reserva nueva invalida el marcador NO_FUTURE previo
-                        # ("no tienes citas futuras para gestionar").
-                        store_manage(conversation_id, None)
-
-                # CASO-04 / CRUD: trackear si la tool de reprogramar/cancelar se
-                # ejecutó con éxito (done:true), para no reportar reminder_action
-                # ni confirmar al cliente si el modelo solo dijo que lo hizo sin
-                # llamar la tool o si esta devolvió error de negocio (anti-alucinación).
-                if tool_name == "reschedule_or_cancel_appointment":
-                    rr = result.get("result") or {}
-                    if (
-                        not result.get("error")
-                        and isinstance(rr, dict)
-                        and rr.get("done") is True
-                    ):
-                        reschedule_cancel_done = True
-                        # La gestión se completó: limpiar el estado y la lista
-                        # cacheada para no reutilizar citas/slots obsoletos.
-                        store_manage(conversation_id, None)
-                        clear_stored_appointments(conversation_id)
-
-            # Anti-loop: si llama a la misma tool con los mismos args 2 veces seguidas,
-            # forzar respuesta final (modelo está atrapado).
+            # Anti-loop: si llama a la misma tool con los mismos args 2 veces
+            # seguidas, forzar respuesta final (modelo atrapado).
             sig = (tool_name, json.dumps(tool_args, sort_keys=True))
             if sig == last_tool_signature:
                 repeated_count += 1
@@ -1569,11 +3411,72 @@ async def process(
 
         final_text = response.text or ""
 
-        # Respuesta vacía del modelo (big-pickle/DeepSeek en thinking mode a veces
-        # devuelve texto vacío): reintenta una vez pidiendo explícitamente un texto.
-        # También descarta respuestas que filtran notación interna de tool_call
-        # como texto ("tool_call function get_services_and_staff() {}"), que son
-        # alucinaciones del modelo, no mensajes para el cliente.
+        # Confirmation Guard: el modelo afirma haber agendado/confirmado (o
+        # PROMETE agendar con una hora inventada) sin que la tool haya
+        # terminado con éxito → forzar iteración correctiva.
+        if (
+            not booking_success
+            and confirmation_guard_retries < 2
+            and final_text
+            and not _looks_like_tool_call_text(final_text)
+            and (
+                _claims_success_without_tool(final_text, business_model)
+                or _promises_unvalidated_booking(final_text, business_model, conversation_id)
+            )
+        ):
+            confirmation_guard_retries += 1
+            logger.warning(
+                "CONFIRMATION-GUARD: el modelo afirmó éxito sin tool. text=%r", final_text[:160]
+            )
+            slots_text = _stored_slots_injection(conversation_id)
+            if business_model == "retail":
+                corrective = (
+                    "Importante: NO puedes decir que un pedido se creó, se confirmó o "
+                    "que algo quedó procesado si checkout_order no terminó con éxito "
+                    "(done:true). Si el cliente quiere finalizar su pedido, primero "
+                    "llena/verifica el carrito con add_to_cart y luego llama "
+                    "checkout_order. Solo después de su éxito puedes confirmar el pedido."
+                )
+            else:
+                corrective = (
+                    "Importante: NO puedes decir que una cita quedó agendada, confirmada "
+                    "o que ya está en nuestro sistema si create_appointment (o "
+                    "reschedule_or_cancel_appointment) no terminó con éxito (done:true). "
+                    "Primero consulta check_availability y luego agenda con create_appointment. "
+                    "Horarios reales conocidos:\n"
+                    + (slots_text or "(usa check_availability)")
+                )
+            history.append({"role": "user", "content": corrective})
+            final_text = ""
+            continue
+
+        # UUID-Leak Guard: el modelo NUNCA puede exponer identificadores
+        # internos (UUIDs de citas/productos/customers) al cliente. Se fuerza
+        # una iteración correctiva; si insiste, la barrera final _redact_uuids
+        # lo elimina de todos modos.
+        if (
+            uuid_leak_retries < 2
+            and final_text
+            and not _looks_like_tool_call_text(final_text)
+            and _has_uuid_leak(final_text)
+        ):
+            uuid_leak_retries += 1
+            logger.warning(
+                "UUID-GUARD: el modelo filtró identificadores internos. text=%r",
+                final_text[:160],
+            )
+            history.append({"role": "user", "content": (
+                "Error: no debes mostrar UUIDs ni identificadores internos al cliente. "
+                "Si vas a darle opciones (servicios, profesionales o citas), usa SOLO "
+                "una lista numerada (1., 2., 3.) y mapea mentalmente cada número al "
+                "UUID real cuando llames a la tool. Responde de nuevo sin ningún UUID "
+                "en tu mensaje."
+            )})
+            final_text = ""
+            continue
+
+        # Respuesta vacía del modelo (razonamiento que agota tokens) o fuga de
+        # notación interna de tool_call como texto: reintenta.
         if (not final_text or _looks_like_tool_call_text(final_text)) and not valid_calls:
             if not final_text:
                 empty_reply_count += 1
@@ -1594,88 +3497,30 @@ async def process(
             )})
             continue
 
-        # Anti-alucinación (estricto): el modelo a veces confirma una cita
-        # sin llamar create_appointment (inventando el ID), o la PROMETE
-        # ("voy a agendar") sin ejecutarla. En ambos casos forzamos una
-        # iteración correctiva SÓLO si detectamos tokens EXPLÍCITOS y aún no
-        # se creó la cita.
-        if not appointment_created and (
-            _is_confirmed_appointment_text(final_text) or _is_booking_promise_text(final_text)
-        ):
-            logger.warning("Hallucinated/promised appointment confirmation detected. Forcing create_appointment.")
-            history.append({"role": "user", "content": (
-                "Importante: NO has creado la cita todavía. La cita SOLO existe si "
-                "llamas a create_appointment y esta tool devuelve un ID. Usa la tool "
-                "create_appointment AHORA con los datos que ya tienes "
-                "(customer_name, customer_phone, service_id, staff_id, datetime_start). "
-                "No respondas al cliente hasta ejecutar la tool."
-            )})
-            continue
-
-        # CASO-04 / CRUD ANTI-ALUCINACIÓN: si el cliente respondió "2"/"3" al
-        # recordatorio (o pidió en chat libre reagendar/cancelar) y el modelo
-        # afirma que reprogramó/canceló la cita SIN haber ejecutado
-        # reschedule_or_cancel_appointment con éxito, forzamos iteración
-        # correctiva (igual que con create_appointment).
-        manage_reschedule_cancel = manage_intent in ("RESCHEDULE", "CANCEL")
-        if (
-            (reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"))
-            or manage_reschedule_cancel
-        ) and not reschedule_cancel_done and _is_reschedule_cancel_text(final_text):
-            logger.warning(
-                "Hallucinated reschedule/cancel. Forcing tool call. text=%r",
-                final_text[:100],
-            )
-            history.append({"role": "user", "content": (
-                "Importante: NO has reprogramado ni cancelado la cita todavía. La acción "
-                "SOLO es real si llamas a la tool reschedule_or_cancel_appointment y esta "
-                "devuelve done:true. Primero lista las citas con get_customer_appointments "
-                "si no conoces el appointment_id, y luego ejecuta la tool con el "
-                "appointment_id real. No respondas al cliente hasta ejecutar la tool."
-            )})
-            continue
-
         break
+
+    if (
+        final_text
+        and not booking_success
+        and confirmation_guard_retries >= 2
+        and (
+            _claims_success_without_tool(final_text, business_model)
+            or _promises_unvalidated_booking(final_text, business_model, conversation_id)
+        )
+    ):
+        # El modelo insistió en afirmar éxito sin tool: mejor un mensaje seguro
+        # que una confirmación falsa al cliente.
+        logger.warning("CONFIRMATION-GUARD: agotado, fallback seguro en vez de afirmación falsa.")
+        final_text = "Un momento, estoy verificando eso con el sistema y te confirmo en seguida."
+
+    # Barrera final infalible anti-leak: aunque el modelo insista, ningún UUID
+    # llega jamás al reply que se envía al cliente (ni al embedding).
+    if _has_uuid_leak(final_text):
+        logger.warning("UUID-GUARD: barrera final redactó UUIDs que el modelo insistió en filtrar.")
+        final_text = _redact_uuids(final_text)
 
     assistant_embedding = None
     empty_response = not bool((final_text or "").strip())
-
-    # --- ANTI-ALUCINACIÓN FINAL: nunca devolver confirmación de cita sin haberla creado ---
-    is_promise_or_confirm = (
-        _is_confirmed_appointment_text(final_text) or _is_booking_promise_text(final_text)
-    )
-    if not appointment_created and is_promise_or_confirm:
-        logger.warning(
-            "Final reply still hallucinates appointment confirmation/promise. "
-            "appointment_created=False, replacing with honest fallback. text=%r",
-            final_text[:100]
-        )
-        final_text = (
-            "No pude confirmar tu cita en el sistema todavía. "
-            "Por favor reintenta indicándome servicio, profesional, fecha y hora "
-            "para que la agenda de inmediato."
-        )
-        empty_response = False
-
-    # CASO-04 / CRUD ANTI-ALUCINACIÓN FINAL: si había intención de
-    # reagendar/cancelar (recordatorio o chat libre) y el modelo sigue afirmando
-    # la acción sin ejecutar la tool con éxito, reemplazar con fallback honesto
-    # (y NO reportar reminder_action).
-    if (
-        (reminder_pending and reminder_intent in ("RESCHEDULE", "CANCEL"))
-        or manage_intent in ("RESCHEDULE", "CANCEL")
-    ) and not reschedule_cancel_done and _is_reschedule_cancel_text(final_text):
-        logger.warning(
-            "Final reply still hallucinates reschedule/cancel. "
-            "Replacing with honest fallback. text=%r",
-            final_text[:100],
-        )
-        final_text = (
-            "No pude procesar la reprogramación/cancelación de tu cita en el "
-            "sistema. Por favor reintenta en unos minutos o escríbenos "
-            "'cancelar'/'reprogramar' de nuevo."
-        )
-        empty_response = False
 
     if final_text:
         try:
@@ -1685,21 +3530,17 @@ async def process(
         except Exception:
             logger.warning("Failed to generate assistant embedding")
 
-    # CASO-04: reportar la acción de recordatorio solo si se ejecutó realmente
-    # (CONFIRM se maneja arriba sin tools; RESCHEDULE/CANCEL exigen la tool OK).
-    reminder_action = None
-    if reminder_pending:
-        if reminder_intent == "CONFIRM":
-            reminder_action = "CONFIRM"
-        elif reschedule_cancel_done and reminder_intent in ("RESCHEDULE", "CANCEL"):
-            reminder_action = reminder_intent
-
     return {
-        "reply": final_text or "Disculpa, no te escuché bien. ¿Podés repetir? Por ejemplo: 'quiero agendar una cita' o '¿qué horarios tienen?'.",
+        "reply": final_text or (
+            "Disculpa, no te escuché bien. Por ejemplo: dime 'quiero agendar una "
+            "cita' o '¿qué productos tienen?'."
+        ),
         "tool_calls": tool_calls_trace,
         "assistant_embedding": assistant_embedding,
         "conversation_id": conversation_id,
-        "urgency_level": urgency_level,
+        "urgency_level": "NORMAL",
         "empty_response": empty_response,
-        "reminder_action": reminder_action,
+        "order_completed": order_completed,
+        "booking_success": booking_success,
+        "reminder_action": None,
     }

@@ -28,16 +28,16 @@ class TestReasoningFallback:
 
     def test_extracts_tail_of_reasoning_as_client_text(self):
         reasoning = (
-            "El usuario preguntó por horarios. Reviso los datos disponibles.\n"
-            "tool_call function get_services_and_staff() {}\n"
-            "Responde: Los horarios son de lunes a viernes de 9 a 18 hs."
+            "El usuario pidió pastillas de freno. Reviso el catálogo disponible.\n"
+            "tool_call function search_catalog() {}\n"
+            "Responde: Tenemos pastillas para corsa a $25."
         )
         out = _extract_client_text_from_reasoning(reasoning)
         assert "tool_call" not in out
-        assert "Los horarios son de lunes a viernes" in out
+        assert "Tenemos pastillas para corsa a $25" in out
 
     def test_drops_pure_noise_reasoning(self):
-        reasoning = "tool_call function get_services_and_staff() {}"
+        reasoning = "tool_call function search_catalog() {}"
         assert _extract_client_text_from_reasoning(reasoning) == ""
 
     def test_strips_structure_labels(self):
@@ -56,36 +56,36 @@ class TestToolCallTextLeak:
     descartarse en agent.py y forzar reintento."""
 
     @pytest.mark.parametrize("text", [
-        "tool_call function get_services_and_staff() {}",
-        "tool_call\nfunction get_services_and_staff() {}",
-        "function get_services_and_staff()",
+        "tool_call function search_catalog() {}",
+        "tool_call\nfunction search_catalog() {}",
+        "function search_catalog()",
         # Modelo envolviendo la notación en bloque de código markdown:
         # el leak real que llegó al cliente empezaba con ``` (por eso el
         # guard startswith("tool_call") no lo detectaba).
-        "```tool_call\nfunction create_appointment(customer_name=\"x\") {}\n```",
-        "```tool_call\nfunction get_services_and_staff() {}\n```",
-        "```\ntool_call function get_services_and_staff() {}\n```",
+        "```tool_call\nfunction add_to_cart(product_id=\"x\") {}\n```",
+        "```tool_call\nfunction search_catalog() {}\n```",
+        "```\ntool_call function search_catalog() {}\n```",
         # Llamada "desnuda" sin prefijo function/tool_call (leak real 11-ago-2026):
         # el modelo escribió la invocación como texto de respuesta al cliente.
-        'get_customer_appointments(customer_phone: "584245791021")',
-        "get_customer_appointments(customer_phone: \"584245791021\")",
-        "Déjame consultar tus citas: get_customer_appointments()",
-        "check_availability(service_id: \"abc\", date: \"2026-08-12\")",
-        "create_appointment(customer_name: \"Carlos\", customer_phone: \"+5255\")",
+        'search_catalog(query_text: "pastillas de freno")',
+        "search_catalog(query_text: \"pastillas de freno\")",
+        "Déjame buscar eso: search_catalog()",
+        "checkout_order(customer_name: \"Carlos\", payment_method: \"PAGO_MOVIL\")",
+        "add_to_cart(product_id: \"p-1\", product_name: \"Freno\", quantity: 1)",
     ])
     def test_detects_leak(self, text):
         assert _looks_like_tool_call_text(text) is True
 
     @pytest.mark.parametrize("text", [
         "Hola, ¿en qué puedo ayudarte?",
-        "La cita quedó agendada a las 9am",
+        "Tu pedido quedó confirmado, llega en 30 min",
         "",
         "  ",
         "```\nEsto es un bloque de código normal sin notación de tools\n```",
-        "Te muestro los horarios disponibles: ```1. 9am\n2. 10am```",
+        "Tenemos pastillas de freno a $25: ```1. Std\n2. Premium```",
         "gracias (me sirvió mucho)",
-        "la cita es el lunes a las 9 (hora de la mañana)",
-        "get_customer_appointments sin paréntesis",
+        "la hamburguesa es a las 9 (sin cebolla por favor)",
+        "add_to_cart sin confirmar todavía",
         "Hola, esto es una prueba (texto con paréntesis)",
     ])
     def test_does_not_trigger_on_normal_text(self, text):
