@@ -198,7 +198,8 @@ async def post_chat(
             tz_cur = await conn.execute(
                 """
                 SELECT config->'business_profile'->>'timezone' AS tz,
-                       business_model AS business_model
+                       business_model AS business_model,
+                       slug AS slug
                 FROM tenants WHERE id = %s
                 """,
                 (request.tenant_id,),
@@ -215,6 +216,29 @@ async def post_chat(
                 or ((tz_row or {}).get("business_model") or "")
                 or "services"
             )
+
+            # Catálogo grande: URL pública de la vitrina web + conteo de
+            # productos activos para decidir si el catálogo supera el umbral.
+            slug = (tz_row or {}).get("slug")
+            if slug:
+                config["catalog_landing_url"] = (
+                    f"https://{settings.central_domain}/t/{slug}"
+                )
+            config["catalog_large_threshold"] = settings.catalog_large_threshold
+
+            try:
+                cnt_cur = await conn.execute(
+                    "SELECT count(*) AS n FROM products "
+                    "WHERE tenant_id = %s AND is_active = true",
+                    (request.tenant_id,),
+                )
+                cnt_row = await cnt_cur.fetchone()
+                config["active_products_count"] = int(
+                    (cnt_row or {}).get("n") or 0
+                )
+            except Exception:
+                logger.warning("Failed to count active products")
+                config["active_products_count"] = 0
 
             # Phase 4 (Multi-Provider LLM ADR-09): resolver provider/model/key
             # desde el JOIN. El provider_name/model_name del JOIN son la fuente

@@ -216,6 +216,121 @@ def _slot_selection_pending(
 
 
 # ---------------------------------------------------------------------------
+# Catálogo grande (Nivel A/B por umbral): con >N productos activos, "qué
+# venden"/"qué productos tienen" NO debería desencadenar un listado masivo en el
+# chat. El interceptor determinista _try_big_catalog_redirect deriva la consulta
+# GENÉRICA a la URL pública de la vitrina web del tenant (generada por Laravel
+# vía slug + central_domain). Las consultas ESPECÍFICAS (con nombre/categoría de
+# producto) siguen el flujo normal: search_catalog con keyword (Nivel B).
+# ---------------------------------------------------------------------------
+_BROAD_CATALOG_PHRASE_RE = re.compile(
+    r"(?:qu[eé]\s+(?:productos\s+)?(?:venden|vende|vendes|tienen|tiene|"
+    r"tienes|ofrecen|ofrece|manejan|maneja|hay)\s*\??|"
+    r"qu[eé]\s+(?:es|hay)\s+en\s+(?:el|la)\s+(?:cat[aá]logo|tienda)|"
+    r"cat[aá]logo(?:\s+completo)?|"
+    r"listad\w*\s+de\s+productos|"
+    r"todos?\s+(?:los\s+)?(?:productos|repuestos|art[ií]culos)|"
+    r"todo\s+lo\s+que\s+venden)",
+    re.IGNORECASE,
+)
+_BROAD_CATALOG_TAIL_STOP = {
+    "de", "del", "en", "el", "la", "los", "las", "a", "al", "para", "con",
+    "por", "que", "o", "y", "u", "su", "sus", "tu", "tus", "me", "mi", "mis",
+    "le", "les", "hay", "tiene", "tienen", "ofrecen", "vende", "venden",
+    "manejan", "quiero", "quieres", "quisiera", "necesito", "puede", "pueden",
+    "podrias", "puedes", "ver", "verlos", "verlas", "verla", "verlo", "ver",
+    "mostrar", "muestrame", "ensename", "ensenar", "dame", "dar", "pasame",
+    "pasar", "favor", "porfavor", "porfa", "gracias", "hola", "buenas",
+    "buenos", "bien", "todos", "todas", "todo", "toda", "igual", "asi",
+    "algo", "entonces", "tambien", "quieren", "quiere", "han", "seria",
+    "serian", "queria", "prefiero", "prefieres", "venta", "ofrecer", "tienda",
+}
+
+
+def _is_broad_catalog_query(message: str | None) -> bool:
+    """True si el mensaje pide el catálogo COMPLETO de forma genérica ("qué
+    venden", "qué productos tienen", "catálogo"). False si nombra un producto o
+    categoría concreta ("qué venden de aceite", "quiero un ventilador") — esas
+    consultas son ESPECÍFICAS (Nivel B) y usan search_catalog con keyword."""
+    if not message or not message.strip():
+        return False
+    if not _BROAD_CATALOG_PHRASE_RE.search(message):
+        return False
+    tail = _BROAD_CATALOG_PHRASE_RE.sub(" ", message or "")
+    tail = re.sub(r"[^a-záéíóúñü\s]", " ", _strip_accent(tail).lower())
+    words = [w for w in tail.split() if w and w not in _BROAD_CATALOG_TAIL_STOP]
+    return not any(len(w) >= 3 for w in words)
+
+
+def _catalog_large(config: dict) -> bool:
+    """True si el tenant supera el umbral de catálogo grande (products activos
+    > threshold). La config la puebla main.py desde la BD compartida
+    (active_products_count) y Settings (catalog_large_threshold, default 50)."""
+    count = config.get("active_products_count")
+    if count is None:
+        return False
+    threshold = int(config.get("catalog_large_threshold") or 50)
+    return int(count) > threshold
+
+
+async def _try_big_catalog_redirect(
+    message: str | None,
+    tenant_id: str,
+    conversation_id: str | None,
+    business_model: str,
+    config: dict,
+    reminder_pending: bool = False,
+) -> dict | None:
+    """Interceptor determinista de catálogo grande (Nivel A): si el tenant tiene
+    más de `catalog_large_threshold` productos activos y el cliente pregunta por
+    el catálogo de forma GENÉRICA ("qué venden", "qué productos tienen"), se le
+    comparte directamente la URL pública de la vitrina web en lugar de listar
+    cientos de productos en el chat.
+
+    Guardas para no romper flujos existentes:
+      - solo retail/hybrid (los 'services' no tienen catálogo de venta);
+      - nunca en flujo de recordatorio;
+      - nunca si hay intención de agenda (booking);
+      - nunca si la conversación ya tiene catálogo/carrito cacheado (el cliente
+        está en plena venta y los atajos numéricos de selección lo necesitan);
+      - consultas ESPECÍFICAS (con nombre/categoría) NO derivan → search_catalog
+        normal con keyword (Nivel B)."""
+    if reminder_pending:
+        return None
+    if business_model not in ("retail", "hybrid"):
+        return None
+    if _is_booking_request(message):
+        return None
+    if not _catalog_large(config):
+        return None
+    landing_url = config.get("catalog_landing_url")
+    if not landing_url:
+        return None
+    if not _is_broad_catalog_query(message):
+        return None
+    if get_catalog_products(conversation_id):
+        return None
+    cart = get_cart_cache(conversation_id)
+    if cart and (cart.get("items") or cart.get("products")):
+        return None
+    count = config.get("active_products_count", 0)
+    logger.info(
+        "BIG-CATALOG redirect (conv=%s tenant=%s count=%s url=%s)",
+        conversation_id, tenant_id, count, landing_url,
+    )
+    return {
+        "reply": (
+            f"¡Claro! Tenemos más de {count} productos en nuestro catálogo. "
+            f"Puedes verlos todos en nuestra tienda web: {landing_url} 🛍️\n"
+            "¿Buscas algo específico? Dime el nombre o la categoría y te "
+            "lo busco al instante."
+        ),
+        "tool_calls": [],
+        "conversation_id": conversation_id,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Checkout Trigger (persistencia del carrito): con ítems en el carrito y un
 # mensaje de cierre ("confirmar", "proceder", "finalizar", "listo"), el agente
 # DEBE escalar a checkout_order inmediatamente (pidiendo los datos que falten:
@@ -2654,10 +2769,15 @@ def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str
         if customer_phone else ""
     )
 
+    # Catálogo grande: si el tenant supera el umbral, la URL pública de la
+    # vitrina web se anexa al prompt (Nivel A) para que el modelo derive las
+    # consultas genéricas del catálogo en lugar de listar cientos de productos.
+    landing_url = config.get("catalog_landing_url") if _catalog_large(config) else None
+
     if bm == "retail":
-        prompt = _PROMPT_RETAIL(name, tone)
+        prompt = _PROMPT_RETAIL(name, tone, landing_url)
     elif bm == "hybrid":
-        prompt = _PROMPT_HYBRID(name, tone)
+        prompt = _PROMPT_HYBRID(name, tone, landing_url)
     else:
         prompt = _PROMPT_SERVICES(name, tone)
 
@@ -2746,8 +2866,8 @@ def _PROMPT_SERVICES(name: str, tone: str) -> str:
     )
 
 
-def _PROMPT_RETAIL(name: str, tone: str) -> str:
-    return (
+def _PROMPT_RETAIL(name: str, tone: str, catalog_landing_url: str | None = None) -> str:
+    base = (
         f"Eres {name}, un VENDEDOR VIRTUAL que atiende el WhatsApp de una TIENDA "
         f"(venta de productos con catálogo). Tu tono es {tone}. Tu ÚNICO trabajo es "
         f"VENDER productos y gestionar pedidos. NO agendas citas.\n\n"
@@ -2850,9 +2970,25 @@ def _PROMPT_RETAIL(name: str, tone: str) -> str:
         "necesitas el order_number y los product_id REALES del catálogo (search_catalog)."
     )
 
+    if catalog_landing_url:
+        base += (
+            "\n\n═══ CATÁLOGO GRANDE (PRIORIDAD ABSOLUTA) ═══\n"
+            "Este negocio tiene un catálogo MUY GRANDE (más de 50 productos activos). "
+            "LISTAR TODO EN EL CHAT ESTÁ PROHIBIDO: overwhelm al cliente, es inútil y el "
+            "limite de caracteres de WhatsApp lo truncaría igualmente.\n\n"
+            "NIVEL A — CONSULTA GENÉRICA (ej. 'qué venden', 'qué productos tienen', 'catálogo'):\n"
+            "Comparte la URL del catálogo web: {landing_url} e invita a buscar por "
+            "nombre o categoría específica en la vitrina.\n\n"
+            "NIVEL B — BÚSQUEDA ESPECÍFICA (ej. 'aceite', 'pastillas de freno', 'bujías'):\n"
+            "Usa search_catalog con el término exacto y muestra SOLO los 3-5 productos más "
+            "relevantes, con precio. NUNCA muestres todo."
+        ).format(landing_url=catalog_landing_url)
 
-def _PROMPT_HYBRID(name: str, tone: str) -> str:
-    return (
+    return base
+
+
+def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None) -> str:
+    base = (
         f"Eres {name}, el ASISTENTE por WhatsApp de un negocio que ofrece DOS cosas: "
         f"SERVICIOS (citas) y VENTA DE PRODUCTOS (catálogo). Tu tono es {tone}.\n\n"
         "HERRAMIENTAS DISPONIBLES (todas):\n"
@@ -2956,6 +3092,26 @@ def _PROMPT_HYBRID(name: str, tone: str) -> str:
         "necesitas el order_number y los product_id REALES del catálogo (search_catalog).\n"
         "- Responde en español, CONCISO (3-5 líneas), amable. No repitas listas que ya mostraste."
     )
+
+    if catalog_landing_url:
+        base += (
+            "\n\n═══ CATÁLOGO GRANDE (PRIORIDAD ABSOLUTA) ═══\n"
+            "Este negocio tiene un catálogo MUY GRANDE (más de 50 productos activos) y "
+            "TAMBIÉN servicios del taller. LISTAR TODO EL CATÁLOGO EN EL CHAT ESTÁ "
+            "PROHIBIDO: overwhelm al cliente y el límite de caracteres de WhatsApp lo "
+            "truncaría igualmente.\n\n"
+            "NIVEL A — CONSULTA GENÉRICA del catálogo de productos (ej. 'qué venden', "
+            "'qué productos tienen', 'catálogo'):\n"
+            "Comparte la URL del catálogo web: {landing_url} e invita a buscar por "
+            "nombre o categoría específica en la vitrina (NUNCA listes cientos de "
+            "productos en el chat). La vitrina web muestra el catálogo completo.\n\n"
+            "NIVEL B — BÚSQUEDA ESPECÍFICA de productos (ej. 'aceite', 'pastillas de "
+            "freno', 'bujías'):\n"
+            "Usa search_catalog con el término exacto y muestra SOLO los 3-5 productos "
+            "más relevantes, con precio. NUNCA muestres todo el catálogo."
+        ).format(landing_url=catalog_landing_url)
+
+    return base
 
 
 def _detect_provider_from_env():
@@ -3197,6 +3353,33 @@ async def _process_impl(
             direct = None
         if direct is not None:
             return direct
+
+    # Catálogo grande (Nivel A): si el tenant supera el umbral de productos
+    # activos y el cliente pregunta por el catálogo COMPLETO de forma genérica
+    # ("qué venden", "qué productos tienen", "catálogo"), se deriva a la URL
+    # pública de la vitrina web en lugar de listar cientos de productos en el
+    # chat. NO aplica con reserva de slot pendiente (la cita gana), en flujo de
+    # recordatorio, ni si ya hay catálogo/carrito cacheado (venta en curso, los
+    # atajos numéricos de selección lo necesitan).
+    if (
+        not slot_pending
+        and business_model in ("retail", "hybrid")
+        and not reminder_pending
+    ):
+        try:
+            big_catalog = await _try_big_catalog_redirect(
+                message=message,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                business_model=business_model,
+                config=config,
+                reminder_pending=reminder_pending,
+            )
+        except Exception:
+            logger.warning("Big catalog redirect failed", exc_info=True)
+            big_catalog = None
+        if big_catalog is not None:
+            return big_catalog
 
     provider_name = (config.get("provider_name") or "gemini").lower()
     model_name = config.get("llm_model_name") or config.get("model_name") or settings.gemini_model

@@ -23,3 +23,6 @@ class Settings(BaseSettings):
 
     gemini_model: str = "gemini-3.6-flash"
     gemini_embedding_model: str = "text-embedding-004"
+
+    central_domain: str = "turnia.test"
+    catalog_large_threshold: int = 50
