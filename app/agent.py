@@ -36,6 +36,9 @@ from .tools import (
     clear_pending_product,
     get_pending_product,
     store_pending_product,
+    store_cart_snapshot,
+    persist_conversation_state,
+    hydrate_conversation_state,
 )
 
 logger = logging.getLogger(__name__)
@@ -2973,7 +2976,7 @@ def _detect_provider_from_env():
     return None, None
 
 
-async def process(
+async def _process_impl(
     message: str,
     tenant_id: str,
     customer_id: str | None,
@@ -3620,3 +3623,65 @@ async def process(
         "booking_success": booking_success,
         "reminder_action": None,
     }
+
+
+async def process(
+    message: str,
+    tenant_id: str,
+    customer_id: str | None,
+    customer_phone: str | None,
+    context: list[dict] | None,
+    conversation_id: str | None,
+    reminder_pending: bool,
+    config: dict,
+    settings: Settings,
+    http_client: httpx.AsyncClient,
+    reminder_appointment_id: str | None = None,
+) -> dict[str, Any]:
+    """Punto de entrada público: envuelve _process_impl con la persistencia del
+    estado de compra (carrito + checkout + producto pendiente) para que la venta
+    multi-turno sobreviva el restart/sleep del proceso agente (Render free:
+    sleep ~15 min y rebuild en cada deploy).
+
+    Solo aplica en flujos de VENTA (business_model retail/hybrid) con teléfono
+    identificado; en agenda pura (services) o recordatorio el carrito no existe
+    y la persistencia no se toca. HIDRATA al inicio (restaura el carrito si la
+    RAM quedó vacía tras un restart) y PERSISTE al final del turno — en un
+    try/finally para que se ejecute incluso si _process_impl lanza o hace early
+    returns (saludo limpio limpia el carrito y eso DEBE persistirse en BD).
+
+    Ambas llamadas son best-effort (nunca rompen el turno): si Laravel está
+    caído o el customer no existe dichos, el flujo cae al comportamiento actual.
+    """
+    bm = _business_model(config)
+    should_persist = (
+        bm in ("retail", "hybrid")
+        and bool(_normalize_phone_digits(customer_phone))
+        and bool(conversation_id)
+        and not reminder_pending
+    )
+
+    if should_persist:
+        await hydrate_conversation_state(
+            http_client, tenant_id, customer_phone, customer_id, conversation_id
+        )
+
+    try:
+        return await _process_impl(
+            message=message,
+            tenant_id=tenant_id,
+            customer_id=customer_id,
+            customer_phone=customer_phone,
+            context=context,
+            conversation_id=conversation_id,
+            reminder_pending=reminder_pending,
+            config=config,
+            settings=settings,
+            http_client=http_client,
+            reminder_appointment_id=reminder_appointment_id,
+        )
+    finally:
+        if should_persist:
+            await persist_conversation_state(
+                http_client, tenant_id, customer_phone, customer_id, conversation_id
+            )

@@ -1937,3 +1937,158 @@ async def _get_customer_orders(
         for o in orders
     ]
     return {"done": True, "orders": summary, "total": data.get("total", len(summary))}
+
+
+# ---------------------------------------------------------------------------
+# Persistencia del estado de compra en Laravel (anti-amnesia reinicios/sleep)
+# ---------------------------------------------------------------------------
+# El agente corre en Render free: el proceso duerme (~15 min) y SE RECONSTRUYE
+# en cada deploy → los caches RAM (_CART_CACHE, _CHECKOUT_STATE_CACHE,
+# _PENDING_PRODUCT_CACHE) se pierden y la venta multi-turno moría en pleno flujo
+# (el LLM respondía "¿qué productos deseas comprar?" sin contexto). Este respaldo
+# en Postgres vía Laravel (tabla cart_states, keyed by tenant+customer) permite:
+#   - persist_conversation_state(): al FINAL de cada turno, sube el SNAPSHOT
+#     completo del estado RAM → GET/PUT/DELETE /customers/{id}/cart de Laravel.
+#   - hydrate_conversation_state(): al INICIO de cada turno, si el proceso
+#     arrancó con RAM vacía, trae el carrito/estado/pending desde la BD.
+# Best-effort garantizado: si Laravel no responde (offline/migración no aplicada/
+# tenant sin customer), TODO se degrada a la RAM actual sin romper el turno.
+
+
+async def persist_conversation_state(
+    client: httpx.AsyncClient,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+) -> None:
+    """Sube a Laravel el estado de compra completo de la conversación (SNAPSHOT).
+    - Si la RAM tiene carrito/checkout/pending → PUT reemplaza el snapshot.
+    - Si la RAM NO tiene nada → DELETE (limpia fila de un turno anterior: p.ej.
+      el saludo limpio limpió el carrito; en BD no debe resucitar).
+    Sin teléfono identificado (fail-closed) no se escribe NADA. Best-effort:
+    cualquier error HTTP se loguea y se ignora (la RAM sigue siendo la fuente
+    de verdad intra-turno)."""
+    if not _normalize_phone_digits(customer_phone) or not conversation_id:
+        return
+
+    tenant_cart = get_cart_cache(conversation_id)
+    checkout = get_checkout_state(conversation_id)
+    pending = get_pending_product(conversation_id)
+
+    url = (
+        f"/tenants/{tenant_id}/customers/{_safe_urlencode(customer_id or 'me')}/cart"
+    )
+    # El controller de Laravel lee '?phone=' (query param) para resolver el
+    # customer (fail-closed): mismo contrato que las tools de appointments.
+    params = {"phone": _normalize_phone_digits(customer_phone)}
+
+    # Nada que guardar → el estado RAM coincide con "sin carrito": se limpia la
+    # fila en BD (si existía) para que no resucite tras la próxima hidratación.
+    if not tenant_cart and not checkout and not pending:
+        try:
+            resp = await client.delete(url, params=params, timeout=20.0)
+            if resp.status_code not in (200, 204):
+                logger.debug(
+                    "persist_conversation_state: DELETE %s -> %s",
+                    resp.status_code, resp.text[:120],
+                )
+        except Exception as exc:  # noqa: BLE001 — best-effort
+            logger.warning("persist_conversation_state delete error: %s", exc)
+        return
+
+    valid = str((tenant_cart or {}).get("tenant_id") or "") == str(tenant_id)
+    payload: dict[str, Any] = {
+        "items": tenant_cart.get("items") or [] if tenant_cart and valid else [],
+    }
+
+    checkout = get_checkout_state(conversation_id)
+    if checkout and str((checkout.get("tenant_id") or "")) == str(tenant_id):
+        payload["checkout_state"] = {
+            key: checkout.get(key)
+            for key in ("name", "payment", "delivery")
+            if checkout.get(key) is not None
+        }
+
+    pending_entry = _PENDING_PRODUCT_CACHE.get(conversation_id) if conversation_id else None
+    if pending_entry and str((pending_entry.get("tenant_id") or "")) == str(tenant_id):
+        pending_product = pending_entry.get("product") or {}
+        if pending_product.get("id"):
+            payload["pending_product"] = pending_product
+
+    try:
+        resp = await client.put(url, params=params, json=payload, timeout=20.0)
+        if resp.status_code not in (200, 204):
+            logger.warning(
+                "persist_conversation_state: PUT %s -> %s", resp.status_code, resp.text[:200]
+            )
+    except Exception as exc:  # noqa: BLE001 — best-effort, nunca rompe el turno
+        logger.warning("persist_conversation_state error: %s", exc)
+
+
+async def hydrate_conversation_state(
+    client: httpx.AsyncClient,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+) -> None:
+    """Al inicio del turno, si la RAM NO tiene carrito para esta conversación y
+    hay teléfono identificado, intenta restaurar el carrito/estado/pending desde
+    Postgres vía Laravel. Best-effort: si la BD no tiene nada o el API falla, la
+    RAM queda vacía (comportamiento actual sin regresión)."""
+    if not _normalize_phone_digits(customer_phone) or not conversation_id:
+        return
+    # Ya hay carrito en RAM (proceso vivo, mismo turno en curso): no tocar.
+    if get_cart_cache(conversation_id):
+        return
+
+    try:
+        resp = await client.get(
+            f"/tenants/{tenant_id}/customers/{_safe_urlencode(customer_id or 'me')}/cart",
+            params={"phone": _normalize_phone_digits(customer_phone)},
+            timeout=20.0,
+        )
+    except Exception as exc:  # noqa: BLE001 — best-effort
+        logger.warning("hydrate_conversation_state get error: %s", exc)
+        return
+
+    if resp.status_code != 200:
+        return
+    data = _safe_json(resp)
+    if not isinstance(data, dict):
+        return
+
+    items = data.get("items")
+    if isinstance(items, list) and items:
+        store_cart_snapshot(conversation_id, tenant_id, items)
+
+    checkout = data.get("checkout_state")
+    if isinstance(checkout, dict):
+        store_checkout_state(
+            conversation_id,
+            tenant_id,
+            name=checkout.get("name"),
+            payment=checkout.get("payment"),
+            delivery=checkout.get("delivery"),
+        )
+
+    pending = data.get("pending_product")
+    if isinstance(pending, dict) and pending.get("id"):
+        store_pending_product(conversation_id, tenant_id, pending)
+
+
+def store_cart_snapshot(
+    conversation_id: str | None,
+    tenant_id: str,
+    items: list[dict],
+) -> None:
+    """Restaura los ítems del carrito en RAM (tras hydrate desde Postgres)."""
+    if not conversation_id:
+        return
+    _CART_CACHE[conversation_id] = {
+        "items": items,
+        "tenant_id": tenant_id,
+        "products": [],
+        "ts": _now_ts(),
+    }
