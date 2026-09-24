@@ -60,7 +60,7 @@ def _settings():
         db_dsn="postgresql://chatbot:secret@localhost:5432/chatbot_test",
         laravel_api_url="http://testserver/api/v1",
         gemini_model="gemini-2.0-flash-exp",
-        gemini_embedding_model="text-embedding-004",
+        gemini_embedding_model="gemini-embedding-2",
     )
 
 

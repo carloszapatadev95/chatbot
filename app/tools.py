@@ -1930,6 +1930,10 @@ async def _get_customer_orders(
                     "product_name": it.get("product_name"),
                     "quantity": it.get("quantity"),
                     "unit_price": _as_float(it.get("unit_price"), 0.0),
+                    "subtotal": _as_float(
+                        it.get("subtotal"),
+                        _as_float(it.get("unit_price"), 0.0) * _as_int(it.get("quantity"), 0),
+                    ),
                 }
                 for it in (o.get("items") or [])
             ],

@@ -78,6 +78,11 @@ def _extract_client_text_from_reasoning(reasoning: str) -> str:
 
 class OpenAIProvider(LLMProvider):
     name = "openai"
+    # OpenAI y compatibles (OpenRouter, Groq) cachean el prefijo automáticamente:
+    # no hay que crear recursos; el adaptador solo mide (y OpenRouter/Groq no
+    # descuentan la caché, así que el ahorro real es solo con la API directa).
+    supports_prompt_cache = True
+    prompt_cache_strategy = "automatic"
 
     async def generate(
         self,
@@ -88,6 +93,7 @@ class OpenAIProvider(LLMProvider):
         temperature: float = 0.7,
         max_output_tokens: int = 1024,
         top_p: float = 0.95,
+        cache: dict | None = None,
     ) -> ProviderResponse:
         try:
             from openai import AsyncOpenAI

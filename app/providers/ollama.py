@@ -32,6 +32,7 @@ class OllamaProvider(LLMProvider):
         temperature: float = 0.7,
         max_output_tokens: int = 1024,
         top_p: float = 0.95,
+        cache: dict | None = None,
     ) -> ProviderResponse:
         try:
             from ollama import AsyncClient

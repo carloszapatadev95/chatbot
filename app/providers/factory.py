@@ -14,6 +14,7 @@ _REGISTRY: dict[str, type[LLMProvider]] = {
     "gemini": GeminiProvider,
     "anthropic": AnthropicProvider,
     "openai": OpenAIProvider,
+    "openrouter": OpenAIProvider,
     "cohere": CohereProvider,
     "ollama": OllamaProvider,
 }

@@ -238,7 +238,7 @@ async def test_process_redacts_uuid_when_model_insists():
         db_dsn="postgresql://chatbot:secret@localhost:5432/chatbot_test",
         laravel_api_url="http://testserver/api/v1",
         gemini_model="gemini-2.0-flash-exp",
-        gemini_embedding_model="text-embedding-004",
+        gemini_embedding_model="gemini-embedding-2",
     )
     # El modelo insiste 3 veces en filtrar el UUID sin citas reales (sin tool).
     leak = "Los servicios son: ID: 44444444-4444-4444-4444-444444444401."
@@ -277,7 +277,7 @@ async def test_process_recovers_after_corrective_iteration():
         db_dsn="postgresql://chatbot:secret@localhost:5432/chatbot_test",
         laravel_api_url="http://testserver/api/v1",
         gemini_model="gemini-2.0-flash-exp",
-        gemini_embedding_model="text-embedding-004",
+        gemini_embedding_model="gemini-embedding-2",
     )
     leak = "Tu cita quedó agendada. ID: 44444444-4444-4444-4444-444444444401"
     clean = "Perfecto, te muestro lo que necesitas en una lista numerada."
@@ -314,7 +314,7 @@ async def test_process_safe_fallback_when_model_insists_fake_confirmation():
         db_dsn="postgresql://chatbot:secret@localhost:5432/chatbot_test",
         laravel_api_url="http://testserver/api/v1",
         gemini_model="gemini-2.0-flash-exp",
-        gemini_embedding_model="text-embedding-004",
+        gemini_embedding_model="gemini-embedding-2",
     )
     lie = "Se ha programado tu cita para el jueves a las 10 am."
     fake = _FakeProvider([ProviderResponse(text=lie)] * 5)
@@ -351,7 +351,7 @@ async def test_promise_with_invented_time_never_reaches_client():
         db_dsn="postgresql://chatbot:secret@localhost:5432/chatbot_test",
         laravel_api_url="http://testserver/api/v1",
         gemini_model="gemini-2.0-flash-exp",
-        gemini_embedding_model="text-embedding-004",
+        gemini_embedding_model="gemini-embedding-2",
     )
     # El modelo "programa" una cita con hora inventada sin llamar a ninguna
     # tool y repite la promesa aunque se le corrija.

@@ -8,7 +8,11 @@ pydantic>=2.9.0
 pydantic-settings>=2.5.0
 
 # --- Gemini AI ---
-google-generativeai==0.7.0
+# google-generativeai==0.7.0 ELIMINADO (23-sep-2026): el SDK legacy quedó roto
+# contra la API 3.x (401 ACCESS_TOKEN_TYPE_UNSUPPORTED con keys formato AQ. y
+# 404 en text-embedding-004). El agente llama al REST v1beta directamente via
+# httpx (app/embeddings.py + app/providers/gemini.py); ya no se importa en
+# ningún módulo.
 
 # --- Multi-provider LLM (ADR-09) ---
 anthropic>=0.40.0

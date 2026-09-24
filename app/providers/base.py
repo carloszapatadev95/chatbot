@@ -15,6 +15,17 @@ class LLMProvider(ABC):
 
     name: str = "abstract"
 
+    # Registro de capacidades del adaptador de caché de prompt (Opción B).
+    #  - supports_prompt_cache: el provider puede cachear el prefijo estable.
+    #  - prompt_cache_strategy: cómo se inyecta la caché:
+    #      * "none"      → sin caché de prefijo (Groq, Cohere, Ollama, ...)
+    #      * "automatic" → el proveedor cachea solo (OpenAI) — el adaptador no
+    #                      hace nada más que medir.
+    #      * "explicit"  → requiere recursos de caché gestionados explícitamente
+    #                      (Gemini cachedContent, Anthropic cache_control).
+    supports_prompt_cache: bool = False
+    prompt_cache_strategy: str = "none"
+
     def __init__(
         self,
         api_key: str | None,
@@ -35,10 +46,17 @@ class LLMProvider(ABC):
         temperature: float = 0.7,
         max_output_tokens: int = 1024,
         top_p: float = 0.95,
+        cache: dict | None = None,
     ) -> "ProviderResponse":
         """Run a single LLM turn. Implementations should call the underlying SDK
         asynchronously and return either a `text` answer or `tool_calls` to be
         dispatched by the agent orchestrator.
+
+        `cache` (opcional, hint no autoritativo) trae la key derivada y el
+        núcleo estable del prompt para que los providers con
+        supports_prompt_cache usen su caché nativa; los demás lo ignoran y
+        envían el request plano. La caché NUNCA es obligatoria: cualquier fallo
+        debe degradar a request plano sin romper la ejecución.
         """
         raise NotImplementedError
 

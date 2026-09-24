@@ -8,6 +8,33 @@ from datetime import datetime, timezone
 # "Tool call: ..." y demás trazas INFO se perdían en `docker compose logs agent`.
 logging.basicConfig(level=logging.INFO)
 
+# Persistencia rotativa de TODAS las trazas del agente (INFO+) en
+# agent-python/logs/agent.log — sin esto, `docker compose logs agent` solo
+# muestra lo que quedó en el buffer del Docker daemon y se pierde al reiniciar
+# el contenedor (esto enterraba el marcador AHORRO_TOKEN que cuantifica cuántas
+# veces evitamos llamar al LLM con un atajo determinista).
+try:
+    import os
+    from logging.handlers import RotatingFileHandler
+    _log_dir = os.path.join(os.path.dirname(__file__), os.pardir, "logs")
+    os.makedirs(_log_dir, exist_ok=True)
+    _rfh = RotatingFileHandler(
+        os.path.join(_log_dir, "agent.log"),
+        maxBytes=5 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    _rfh.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"
+        )
+    )
+    logging.getLogger().addHandler(_rfh)
+except Exception:
+    # Nunca impedir el arranque por un problema de logging.
+    logging.getLogger(__name__).exception("RotatingFileHandler no disponible")
+
+
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -24,6 +51,32 @@ from .security import verify_agent_token
 from .tools import execute_tool
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Vitrina pública del tenant
+# ---------------------------------------------------------------------------
+def _get_tenant_landing_url(central_domain: str, slug: str) -> str:
+    """URL pública de la vitrina web del tenant (prompt Nivel A/B).
+
+    - central_domain puede traer puerto ('localhost:8082'): se respeta tal cual.
+    - Esquema: http:// para hosts locales (dev/túnel), https:// para dominios
+      reales. El commit original hardcodeaba https://, roto en local.
+    """
+    domain = (central_domain or "").strip().rstrip("/")
+    if not domain or not slug:
+        return ""
+    # Ya trae esquema completo (http(s)://...): no reescribir.
+    if domain.startswith(("http://", "https://")):
+        return f"{domain}/t/{slug}"
+    local = (
+        "localhost" in domain
+        or domain.startswith(("127.", "0.0.0.0"))
+        or domain.endswith(".local")
+    )
+    scheme = "http" if local else "https"
+    return f"{scheme}://{domain}/t/{slug}"
+
 
 app = FastAPI(
     title="chatbot-whashat Agent API",
@@ -106,7 +159,7 @@ class AgentConfig(BaseModel):
     temperature: float = 0.7
     max_output_tokens: int = 1024
     top_p: float = 0.95
-    embedding_model: str = "text-embedding-004"
+    embedding_model: str = "gemini-embedding-2"
     system_prompt_override: str | None = None
     updated_at: str | None = None
 
@@ -136,6 +189,84 @@ class HealthStatus(BaseModel):
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
+@app.get("/metrics/token-savings", tags=["Metrics"])
+async def get_token_savings(
+    _token: str = Depends(verify_agent_token),
+):
+    """Mide el AHORRO REAL de tokens del agente (super-admin ONLY — lo llama Laravel con este token).
+
+    Fuente honesta: el MISMO agent.log rotativo que el RotatingFileHandler ya escribe
+    (agent-python/logs/agent.log). El medidor NO inventa tablas ni contadores: cuenta
+    los marcadores `AHORRO_TOKEN` que agent.py deja en cada atajo determinista
+    (clean_greeting / direct_manage / pending_product / checkout_confirmation /
+    direct_cart_selection / ...) y agrega:
+      - sin_LLM=True  → una llamada al modelo EVITADA (tokens que el LLM no gastó)
+      - tokens_saved = N (cuando agent.py midió el ahorro concreto del shortcut)
+    Si HOY no hay marcadores en runtime, devuelve totales en 0 con `log_lines_seen: 0`
+    honesto — el panel lo muestra como "en arranque", no como un número inventado.
+    """
+    import os
+    import re
+    from glob import glob
+
+    _log_dir = os.path.join(os.path.dirname(__file__), os.pardir, "logs")
+    _log_file = os.path.join(_log_dir, "agent.log")
+
+    entries = []
+    for path in sorted(glob(_log_file), reverse=True):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "AHORRO_TOKEN" not in line:
+                        continue
+                    m = re.search(
+                        r"AHORRO_TOKEN\s+"
+                        r"(?:route=(?P<route>\S+))?\s*"
+                        r"(?:tenant=(?P<tenant>\S+))?\s*"
+                        r"(?:conv=(?P<conv>\S+))?\s*"
+                        r"(?:sin_LLM=(?P<sin_llm>\w+))?\s*"
+                        r"(?:tokens=(?P<tokens>[0-9]+(?:\.[0-9]+)?))?",
+                        line,
+                    )
+                    if not m:
+                        continue
+                    d = m.groupdict()
+                    if not d.get("route"):
+                        continue
+                    entries.append(
+                        {
+                            "route": d["route"] or "unknown",
+                            "tenant": d["tenant"] or "unknown",
+                            "conv": d["conv"] or "unknown",
+                            "sin_llm": d["sin_llm"] == "True",
+                            "tokens_saved": float(d["tokens"] or 0),
+                            "raw": line.rstrip(),
+                        }
+                    )
+        except OSError:
+            continue
+
+    by_route = {}
+    by_tenant = {}
+    for e in entries:
+        by_route[e["route"]] = by_route.get(e["route"], 0) + 1
+        by_tenant[e["tenant"]] = by_tenant.get(e["tenant"], 0) + 1
+
+    return {
+        "log_file": _log_file,
+        "log_lines_seen": len(entries),
+        "calls_avoided": sum(1 for e in entries if e["sin_llm"]),
+        "total_tokens_saved": round(sum(e["tokens_saved"] for e in entries), 2),
+                "by_route": {
+                    "total": by_route,
+                },
+        "by_tenant": {
+            "total": by_tenant,
+        },
+        "last_entry_raw": entries[-1]["raw"] if entries else None,
+    }
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
@@ -221,8 +352,8 @@ async def post_chat(
             # productos activos para decidir si el catálogo supera el umbral.
             slug = (tz_row or {}).get("slug")
             if slug:
-                config["catalog_landing_url"] = (
-                    f"https://{settings.central_domain}/t/{slug}"
+                config["catalog_landing_url"] = _get_tenant_landing_url(
+                    settings.central_domain, slug
                 )
             config["catalog_large_threshold"] = settings.catalog_large_threshold
 
@@ -262,10 +393,16 @@ async def post_chat(
             # + settings.gemini_api_key. Las columnas provider_name/provider_config
             # de Phase 1 se respetan.
 
-            context_items = [
+            # Ahorro de tokens: el historial que manda Laravel (últimas 20) puede
+            # pesar decenas de miles de caracteres en conversaciones largas y
+            # domina el coste por mensaje. _cap_context recorta a una ventana fija
+            # de turnos y limita el largo de cada mensaje (los flujos
+            # deterministas viven en caches, no en este historial).
+            from .agent import _cap_context
+            context_items = _cap_context([
                 {"role": c.role, "content": c.content}
                 for c in request.context
-            ]
+            ])
 
             # UC-09 — RAG: retrieve semantically similar past messages (long-term memory).
             # Cuando ya viene historial lineal reciente (context), la RAG se omite para
@@ -275,7 +412,10 @@ async def post_chat(
                 memory_context = []
                 try:
                     query_embedding = await generate_embedding(
-                        request.message, settings, task_type="RETRIEVAL_QUERY"
+                        request.message,
+                        settings,
+                        task_type="RETRIEVAL_QUERY",
+                        embedding_model=config.get("embedding_model"),
                     )
                     rows = await retrieve_top_k(
                         conn,
@@ -314,7 +454,10 @@ async def post_chat(
 
             try:
                 user_embedding = await generate_embedding(
-                    request.message, settings, task_type="RETRIEVAL_QUERY"
+                    request.message,
+                    settings,
+                    task_type="RETRIEVAL_QUERY",
+                    embedding_model=config.get("embedding_model"),
                 )
                 await insert_message(
                     conn,

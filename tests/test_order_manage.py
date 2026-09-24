@@ -126,6 +126,9 @@ async def test_order_history_query_without_code_lists_by_phone(message):
     assert res is not None
     assert "ORD-0001" in res["reply"]
     assert "Ventilador" in res["reply"]
+    # El subtotal del ítem debe mostrarse con el precio real (regresión del
+    # "$0.00" en vivo: el summary del tool descartaba subtotal de la API).
+    assert "— $60.00" in res["reply"]
     # Ya no pide el código: se resuelve por el teléfono del remitente.
     assert "necesito el código" not in res["reply"]
     mock_client.get.assert_awaited()

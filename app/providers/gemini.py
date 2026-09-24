@@ -15,7 +15,9 @@ REST v1beta (generateContent) y conserva las firmas RAW que devuelve el modelo:
     el rol "tool" con 400).
   - Retries suaves ante 429/500/503.
 
-Las embeddings se mantienen con google-generativeai legacy (text-embedding-004).
+Las embeddings se delegan a `app/embeddings.py` (REST puro): el SDK legacy
+google-generativeai 0.7.0 quedó roto contra la API 3.x (401 con keys `AQ.`),
+así que `embed()` reutiliza el mismo proveedor REST `embedContent`.
 """
 
 from __future__ import annotations
@@ -23,16 +25,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import time
 from typing import Any
 
 import httpx
 
 from .base import LLMProvider, ProviderResponse
-
-try:
-    import google.generativeai as _legacy_genai  # type: ignore [import-not-found]
-except Exception:  # pragma: no cover - entorno sin embeddings legacy
-    _legacy_genai = None
 
 logger = logging.getLogger(__name__)
 
@@ -41,9 +40,25 @@ _API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 _RETRY_STATUSES = {429, 500, 503}
 _MAX_RETRIES = 3
 
+# --- Adaptador de caché de prompt (piloto Gemini, Opción B) ---
+# La caché vive en la API de Google (cachedContent). En este proceso solo
+# llevamos un registro efímero (key derivada → resource name + expiración) para
+# no recrear el recurso en cada request. La key se DERIVA (tenant|provider|
+# modelo|hash del core), jamás se persiste ni se liga al hilo de conversación:
+# cambiar de proveedor = frío en el nuevo, sin romper nada.
+_CACHED_CONTENT_REGISTRY: dict[str, dict] = {}
+_MIN_CACHEABLE_CHARS = 1000
+_DEFAULT_CACHE_TTL_S = 3600
+
 
 class GeminiProvider(LLMProvider):
     name = "gemini"
+    # Piloto del adaptador de caché: Gemini requiere recursos explícitos
+    # (cachedContent). Se activa SOLO con env WHASHAT_PROMPT_CACHE=1 (por defecto
+    # OFF para no cambiar el comportamiento en producción): cuando está ON, el
+    # núcleo estable se cachea y la cola volátil viaja en systemInstruction.
+    supports_prompt_cache = True
+    prompt_cache_strategy = "explicit"
 
     def __init__(
         self,
@@ -159,8 +174,8 @@ class GeminiProvider(LLMProvider):
     # ------------------------------------------------------------------
     # Llamada HTTP + parseo
     # ------------------------------------------------------------------
-    async def _post_with_retry(self, client: httpx.AsyncClient, body: dict) -> dict:
-        url = f"{_API_BASE}/models/{self.model_name}:generateContent"
+    async def _post_with_retry(self, client: httpx.AsyncClient, body: dict, url: str | None = None) -> dict:
+        url = url or f"{_API_BASE}/models/{self.model_name}:generateContent"
         headers = {"x-goog-api-key": self.api_key or ""}
         for attempt in range(_MAX_RETRIES + 1):
             resp = await client.post(url, json=body, headers=headers)
@@ -212,6 +227,63 @@ class GeminiProvider(LLMProvider):
     # ------------------------------------------------------------------
     # Interfaz LLMProvider
     # ------------------------------------------------------------------
+    @staticmethod
+    def _cache_enabled(config: dict | None) -> bool:
+        """Puerta del piloto de caché: config['prompt_cache'] si lo pasa el
+        orquestador, o el env WHASHAT_PROMPT_CACHE. Default OFF — para activar:
+        `WHASHAT_PROMPT_CACHE=1` en el contenedor agent (o el orquestador puede
+        inyectar `prompt_cache` por tenant/plan)."""
+        val = (config or {}).get("prompt_cache")
+        if val is None:
+            val = os.environ.get("WHASHAT_PROMPT_CACHE", "0")
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "on", "yes")
+        return bool(val)
+
+    async def _ensure_cached_content(
+        self, client: httpx.AsyncClient, cache_key: str, core: str
+    ) -> str | None:
+        """Devuelve el `name` del cachedContent para esta key derivada. Si el
+        registro en proceso está fresco, reutiliza; si no, crea el recurso en
+        Google (POST /cachedContents) con el núcleo estable como
+        systemInstruction cacheable. Cualquier fallo propaga (el llamador hace
+        fail-open a request plano)."""
+        now = time.time()
+        entry = _CACHED_CONTENT_REGISTRY.get(cache_key)
+        if (
+            entry
+            and entry.get("model") == self.model_name
+            and entry.get("expires_at", 0) > now
+        ):
+            return entry["name"]
+
+        ttl = int(
+            self.config.get("cache_ttl_seconds")
+            or os.environ.get("WHASHAT_CACHE_TTL", _DEFAULT_CACHE_TTL_S)
+        )
+        body = {
+            "model": f"models/{self.model_name}",
+            "contents": [{"role": "user", "parts": [{"text": core}]}],
+            "ttl": f"{int(ttl)}s",
+        }
+        data = await self._post_with_retry(
+            client, body, url=f"{_API_BASE}/cachedContents"
+        )
+        name = data.get("name")
+        if not name:
+            logger.warning("PROMPT_CACHE action=write provider=gemini responded without name")
+            return None
+        # TTL del cliente = TTL del servidor: los recursos expiran solos en
+        # Google; si el proceso se reinicia se recrea (una sola escritura por
+        # ventana, coste acotado y nunca bloqueante del hilo).
+        _CACHED_CONTENT_REGISTRY[cache_key] = {
+            "name": name,
+            "model": self.model_name,
+            "expires_at": time.time() + ttl,
+        }
+        logger.info("PROMPT_CACHE action=write provider=gemini key=%s", cache_key)
+        return name
+
     async def generate(
         self,
         system_prompt: str,
@@ -221,10 +293,14 @@ class GeminiProvider(LLMProvider):
         temperature: float = 0.7,
         max_output_tokens: int = 1024,
         top_p: float = 0.95,
+        cache: dict | None = None,
     ) -> ProviderResponse:
         if not self.api_key:
             raise RuntimeError("GeminiProvider requires api_key")
 
+        # Request plano (comportamiento actual, 100% preservado cuando la caché
+        # está OFF o falla).
+        tool_blocks = self._tools_block(tools)
         body: dict[str, Any] = {
             "contents": self._build_contents(history, user_message),
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -234,33 +310,78 @@ class GeminiProvider(LLMProvider):
                 "topP": top_p,
             },
         }
-        tool_blocks = self._tools_block(tools)
         if tool_blocks:
             body["tools"] = tool_blocks
 
         timeout = httpx.Timeout(self._timeout_s, connect=15)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            data = await self._post_with_retry(client, body)
+
+        # Adaptador de caché (piloto): el núcleo estable va DENTRO del
+        # cachedContent (systemInstruction) y la cola volátil viaja en el
+        # systemInstruction del request. Si algo falla, reintento plano.
+        cache_key: str | None = None
+        cache_core: str | None = None
+        if self._cache_enabled(self.config):
+            hint = cache or {}
+            core = str(hint.get("core") or "")
+            if len(core) >= _MIN_CACHEABLE_CHARS and system_prompt.startswith(core):
+                cache_core = core
+                cache_key = hint.get("key")
+
+        data: dict | None = None
+        if cache_key and cache_core:
+            cached_body = dict(body)
+            tail = system_prompt[len(cache_core):]
+            if tail:
+                cached_body["systemInstruction"] = {"parts": [{"text": tail}]}
+            else:
+                cached_body.pop("systemInstruction", None)
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    name = await self._ensure_cached_content(client, cache_key, cache_core)
+                    if not name:
+                        raise RuntimeError("cachedContent missing name")
+                    cached_body["cachedContent"] = {"name": name}
+                    logger.info("PROMPT_CACHE action=read provider=gemini key=%s", cache_key)
+                    data = await self._post_with_retry(client, cached_body)
+                    um = data.get("usageMetadata") or {}
+                    logger.info(
+                        "PROMPT_CACHE action=usage provider=gemini key=%s prompt_tokens=%s cached_tokens=%s",
+                        cache_key,
+                        um.get("promptTokenCount"),
+                        um.get("cachedContentTokenCount"),
+                    )
+            except Exception:
+                logger.warning(
+                    "PROMPT_CACHE fail-open provider=gemini key=%s — request plano",
+                    cache_key,
+                    exc_info=True,
+                )
+                data = None
+
+        if data is None:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                data = await self._post_with_retry(client, body)
+
         return self._parse(data)
 
     # ------------------------------------------------------------------
-    # Embeddings (legacy google-generativeai)
+    # Embeddings (REST puro — delegado a app/embeddings.py)
     # ------------------------------------------------------------------
     async def embed(self, text: str, task_type: str = "RETRIEVAL_DOCUMENT") -> list[float]:
-        if not self.api_key or _legacy_genai is None:
+        if not self.api_key:
             return []
         try:
-            _legacy_genai.configure(api_key=self.api_key)
-            result = _legacy_genai.embed_content(
-                model="text-embedding-004",
-                content=text,
+            from ..embeddings import generate_embedding
+            from ..config import Settings
+
+            settings = Settings()
+            return await generate_embedding(
+                text,
+                settings,
                 task_type=task_type,
+                provider_name="gemini",
+                api_key=self.api_key,
             )
-            emb = result.get("embedding", {})
-            if isinstance(emb, dict):
-                return list(emb.get("values", []))
-            values = getattr(emb, "values", None)
-            return list(values) if values else []
         except Exception as exc:  # pragma: no cover - red
             logger.warning("Gemini embed failed: %s", exc)
             return []

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -46,6 +47,57 @@ logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
 
 _VALID_BUSINESS_MODELS = ("services", "retail", "hybrid")
+
+# ---------------------------------------------------------------------------
+# Ahorro de tokens: ventanas y recortes aplicados SIEMPRE, en el agente
+# (defensivo, independiente de lo que mande Laravel) y en main.py.
+# ---------------------------------------------------------------------------
+# Historial máximo de turnos que se reenvía al LLM en cada request. Laravel
+# manda las últimas 20; una conversación WhatsApp larga puede pesar decenas de
+# miles de caracteres y domina el coste por mensaje (más que el system prompt).
+MAX_CONTEXT_TURNS = 16
+# Largo máximo por mensaje de historial (WhatsApp permite 4096; recortar el
+# contexto NUNCA afecta los flujos deterministas, que viven en caches).
+MAX_MESSAGE_CHARS = 900
+# Largo máximo del JSON de resultado de tool que se re-inyecta al historial
+# para la siguiente iteración (search_catalog con decenas de productos o
+# check_availability con muchos slots pueden pesar KBs que se re-cobran).
+MAX_TOOL_RESULT_CHARS = 3000
+
+
+def _cap_context(context: list[dict] | None) -> list[dict]:
+    """Acota el historial que se envía al LLM: últimas MAX_CONTEXT_TURNS
+    entradas, cada contenido truncado a MAX_MESSAGE_CHARS."""
+    if not context:
+        return []
+    capped = []
+    for item in context[-MAX_CONTEXT_TURNS:]:
+        item = dict(item)
+        content = item.get("content") or ""
+        if len(content) > MAX_MESSAGE_CHARS:
+            content = content[:MAX_MESSAGE_CHARS] + "…"
+        item["content"] = content
+        capped.append(item)
+    return capped
+
+
+def _compact_tool_result(tool_name: str, result: Any, error: str | None = None) -> str:
+    """Serializa el resultado de una tool para el historial recortando a
+    MAX_TOOL_RESULT_CHARS. Los datos completos viven en los caches del agente
+    (catálogo, slots, carrito) y los guards re-inyectan lo que el LLM necesita
+    para corregir, así que truncar no rompe los flujos deterministas."""
+    payload = json.dumps({
+        "tool": tool_name,
+        "result": result,
+        "error": error,
+    }, ensure_ascii=False)
+    if len(payload) > MAX_TOOL_RESULT_CHARS:
+        return (
+            payload[:MAX_TOOL_RESULT_CHARS]
+            + '… [resultado largo truncado: si necesitas más datos, '
+              'vuelve a llamar la tool]'
+        )
+    return payload
 
 # ---------------------------------------------------------------------------
 # Saludo limpio: rompe el sticky de reserva/venta
@@ -271,6 +323,45 @@ def _catalog_large(config: dict) -> bool:
         return False
     threshold = int(config.get("catalog_large_threshold") or 50)
     return int(count) > threshold
+
+
+def _catalog_large_section(business_model: str, landing_url: str) -> str:
+    """Sección Nivel A/B de catálogo grande (fuente ÚNICA de texto).
+
+    La usan _PROMPT_RETAIL/_PROMPT_HYBRID (cuando reciben landing_url directo,
+    p.ej. en tests) Y el particionador del prompt (_build_volatile_prompt_tail),
+    que la coloca en la COLA VOLÁTIL: depende de active_products_count
+    ('contadores') y de la URL, así que si quedara dentro del núcleo estable
+    invalidaría la caché de prefijo cuando el catálogo cruce el umbral."""
+    if business_model == "retail":
+        return (
+            "\n\n═══ CATÁLOGO GRANDE (PRIORIDAD ABSOLUTA) ═══\n"
+            "Este negocio tiene un catálogo MUY GRANDE (más de 50 productos activos). "
+            "LISTAR TODO EN EL CHAT ESTÁ PROHIBIDO: overwhelm al cliente, es inútil y el "
+            "limite de caracteres de WhatsApp lo truncaría igualmente.\n\n"
+            "NIVEL A — CONSULTA GENÉRICA (ej. 'qué venden', 'qué productos tienen', 'catálogo'):\n"
+            "Comparte la URL del catálogo web: {landing_url} e invita a buscar por "
+            "nombre o categoría específica en la vitrina.\n\n"
+            "NIVEL B — BÚSQUEDA ESPECÍFICA (ej. 'aceite', 'pastillas de freno', 'bujías'):\n"
+            "Usa search_catalog con el término exacto y muestra SOLO los 3-5 productos más "
+            "relevantes, con precio. NUNCA muestres todo."
+        ).format(landing_url=landing_url)
+    return (
+        "\n\n═══ CATÁLOGO GRANDE (PRIORIDAD ABSOLUTA) ═══\n"
+        "Este negocio tiene un catálogo MUY GRANDE (más de 50 productos activos) y "
+        "TAMBIÉN servicios del taller. LISTAR TODO EL CATÁLOGO EN EL CHAT ESTÁ "
+        "PROHIBIDO: overwhelm al cliente y el límite de caracteres de WhatsApp lo "
+        "truncaría igualmente.\n\n"
+        "NIVEL A — CONSULTA GENÉRICA del catálogo de productos (ej. 'qué venden', "
+        "'qué productos tienen', 'catálogo'):\n"
+        "Comparte la URL del catálogo web: {landing_url} e invita a buscar por "
+        "nombre o categoría específica en la vitrina (NUNCA listes cientos de "
+        "productos en el chat). La vitrina web muestra el catálogo completo.\n\n"
+        "NIVEL B — BÚSQUEDA ESPECÍFICA de productos (ej. 'aceite', 'pastillas de "
+        "freno', 'bujías'):\n"
+        "Usa search_catalog con el término exacto y muestra SOLO los 3-5 productos "
+        "más relevantes, con precio. NUNCA muestres todo el catálogo."
+    ).format(landing_url=landing_url)
 
 
 async def _try_big_catalog_redirect(
@@ -2681,37 +2772,34 @@ def _business_model(config: dict) -> str:
 def _hard_guard_rules(business_model: str) -> str:
     if business_model == "retail":
         strict = (
-            "REGLA DE VERIFICACIÓN ESTRICTA: NUNCA menciones precios, existencias ni "
-            "detalles de un producto sin consultar search_catalog primero. Todo lo que "
-            "muestres al cliente debe salir de resultados REALES devueltos por la tool. "
-            "Solo ofreces datos que ya verificaste con la tool."
+            "REGLA DE VERIFICACIÓN ESTRICTA: NUNCA menciones precios, existencias "
+            "ni detalles de un producto sin consultar search_catalog primero; todo "
+            "lo que muestres debe salir de resultados REALES devueltos por la tool."
         )
         scheduling = (
-            "REGLA DE PEDIDOS: NUNCA digas que un pedido está 'confirmado', 'procesado' "
-            "o 'creado' a menos que hayas llamado a la tool checkout_order en ese mismo "
-            "turno y te haya devuelto un ID real (done:true). ¡NO INVENTES CONFIRMACIONES!"
+            "REGLA DE PEDIDOS: NUNCA digas que un pedido está 'confirmado', "
+            "'procesado' o 'creado' a menos que hayas llamado checkout_order en "
+            "ese mismo turno con done:true. ¡NO INVENTES CONFIRMACIONES!"
         )
     else:
         strict = (
-            "REGLA DE DISPONIBILIDAD ESTRICTA: NUNCA aceptes una hora propuesta por el "
-            "cliente sin validarla. Si el cliente pide 'mañana a las 10 am', DEBES llamar "
-            "obligatoriamente a check_availability para esa fecha. Luego, muéstrale los "
-            "horarios reales que devuelva la tool en formato de lista numerada. Solo "
-            "puedes agendar cuando el cliente elija un número de esa lista."
+            "REGLA DE DISPONIBILIDAD ESTRICTA: NUNCA aceptes una hora propuesta por "
+            "el cliente sin validarla con check_availability. Muestra SOLO los "
+            "horarios reales en forma de lista numerada y agenda únicamente cuando "
+            "el cliente elija un número de esa lista."
         )
         scheduling = (
             "REGLA DE AGENDAMIENTO: NUNCA digas que una cita está 'confirmada', "
-            "'agendada' o 'programada' a menos que hayas llamado a la tool "
-            "create_appointment en ese mismo turno y la tool te haya devuelto un ID "
-            "real. ¡NO INVENTES CONFIRMACIONES!"
+            "'agendada' o 'programada' a menos que hayas llamado create_appointment "
+            "en ese mismo turno con done:true y un ID real. ¡NO INVENTES CONFIRMACIONES!"
         )
     return (
         "REGLAS CRÍTICAS (PRIORIDAD ABSOLUTA — jamás las rompas):\n"
-        "1. ANTI-LEAK DE IDENTIFICADORES (PROHIBICIÓN ABSOLUTA): JAMÁS muestres un UUID "
-        "(ej. 44444444-4444-4444-4444-444444444444) ni ningún código o ID interno en tu "
-        "respuesta al usuario. Si debes dar a elegir opciones de personal, servicios o "
-        "citas, usa una lista numerada (1., 2., 3.) y mapea mentalmente cada número al "
-        "UUID cuando llames a la tool. NUNCA escribas 'ID:' seguido de un código.\n"
+        "1. ANTI-LEAK DE IDENTIFICADORES (PROHIBICIÓN ABSOLUTA): JAMÁS muestres un "
+        "UUID ni un ID/código interno al usuario. Para dar opciones (personal, "
+        "servicios o citas) usa una lista numerada (1., 2., 3.) y mapea "
+        "mentalmente cada número al UUID cuando llames la tool. NUNCA escribas "
+        "'ID:' seguido de un código.\n"
         "2. " + strict + "\n"
         "3. " + scheduling
     )
@@ -2746,38 +2834,33 @@ def _temporal_anchor(config: dict) -> str:
         "\n\nDATO DE TIEMPO REAL (REFERENCIA ÚNICA DE FECHA — PRIORIDAD ABSOLUTA):\n"
         f"- Hoy es {fecha} (zona horaria del negocio: {tz_name}).\n"
         "- Calcula estrictamente 'hoy', 'mañana', 'pasado mañana' y el nombre del día "
-        "de la semana a partir de ESTA fecha de referencia. JAMÁS uses conocimiento "
-        "interno ni fechas de entrenamiento.\n"
-        "- JAMÁS contradigas el día de la semana al saludar ni mezcles fechas pasadas "
-        "en la conversación de hoy.\n"
+        "de la semana SOLO desde esta fecha. JAMÁS uses conocimiento interno, fechas "
+        "de entrenamiento ni las contradigas.\n"
         "- Cuando el cliente pida una fecha ('mañana', 'el sábado', 'el 15'), tradúcela "
-        "a formato YYYY-MM-DD según esta referencia y pásala tal cual a "
-        "check_availability."
+        "a formato YYYY-MM-DD según esta referencia y pásala a check_availability."
     )
 
 
-def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str:
-    if config.get("system_prompt_override"):
-        return config["system_prompt_override"]
+def _build_stable_prompt_core(config: dict) -> str:
+    """NÚCLEO ESTABLE del system prompt — la porción CACHEABLE del particionador.
 
+    Contiene SOLO lo que es idéntico entre requests del mismo tenant+modelo:
+    identidad, prompt base del modelo de negocio, hard guards y reglas fijas
+    (zona horaria, enrutamiento híbrido). NO incluye nada que dependa de:
+      - la FECHA (ancla temporal)      → _build_volatile_prompt_tail
+      - CONTADORES/URLs (Nivel A/B)     → _build_volatile_prompt_tail
+      - el CLIENTE (teléfono/datos)     → _build_volatile_prompt_tail
+    Garantiza que el hash del core sea estable entre mensajes de un mismo
+    tenant y permita la key derivada sin IDs de caché persistidos."""
     name = config.get("agent_name", "Asistente")
     tone = config.get("tone", "profesional y amable")
     bm = _business_model(config)
 
-    base_tail = (
-        f"\n\nDatos conocidos del cliente: teléfono {customer_phone}."
-        if customer_phone else ""
-    )
-
-    # Catálogo grande: si el tenant supera el umbral, la URL pública de la
-    # vitrina web se anexa al prompt (Nivel A) para que el modelo derive las
-    # consultas genéricas del catálogo en lugar de listar cientos de productos.
-    landing_url = config.get("catalog_landing_url") if _catalog_large(config) else None
-
+    # Sin landing_url → el prompt base NO embebe Nivel A/B (vive en la cola).
     if bm == "retail":
-        prompt = _PROMPT_RETAIL(name, tone, landing_url)
+        prompt = _PROMPT_RETAIL(name, tone)
     elif bm == "hybrid":
-        prompt = _PROMPT_HYBRID(name, tone, landing_url)
+        prompt = _PROMPT_HYBRID(name, tone)
     else:
         prompt = _PROMPT_SERVICES(name, tone)
 
@@ -2790,8 +2873,6 @@ def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str
             "`friendly_local_time` para mostrarle la hora al cliente. JAMÁS uses "
             "el `start_time` crudo."
         )
-
-    prompt += _temporal_anchor(config)
 
     if bm == "hybrid":
         prompt += (
@@ -2819,50 +2900,96 @@ def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str
             "abandonar la compra."
         )
 
-    return prompt + base_tail
+    return prompt
+
+
+def _build_volatile_prompt_tail(config: dict, customer_phone: str | None = None) -> str:
+    """COLA VOLÁTIL del system prompt — NUNCA debe entrar en la caché de prefijo.
+
+    Depende de la fecha/hora actual (ancla temporal), del conteo de productos y
+    URL del catálogo (Nivel A/B) y del teléfono del cliente. Cada uno invalida
+    la caché (por día, por cruce de umbral, por conversación), así que van
+    SIEMPRE al final, después del núcleo estable."""
+    bm = _business_model(config)
+
+    tail = ""
+    landing_url = config.get("catalog_landing_url")
+    if _catalog_large(config) and landing_url and bm in ("retail", "hybrid"):
+        tail += _catalog_large_section(bm, landing_url)
+
+    tail += _temporal_anchor(config)
+
+    if customer_phone:
+        tail += f"\n\nDatos conocidos del cliente: teléfono {customer_phone}."
+
+    return tail
+
+
+def _build_system_prompt(config: dict, customer_phone: str | None = None) -> str:
+    """Compone el system prompt como NÚCLEO ESTABLE + COLA VOLÁTIL. Si el admin
+    definió `system_prompt_override` se respeta tal cual (no se particiona)."""
+    if config.get("system_prompt_override"):
+        return config["system_prompt_override"]
+    return _build_stable_prompt_core(config) + _build_volatile_prompt_tail(
+        config, customer_phone
+    )
+
+
+def _derive_prompt_cache_key(
+    tenant_id: str,
+    provider_name: str,
+    model_name: str,
+    stable_core: str,
+    version: int = 1,
+) -> str:
+    """KEY DERIVADA (nunca persistida): sha256 determinista de la identidad del
+    tenant + provider + modelo + hash del núcleo estable del prompt.
+
+    Regla de oro: la caché del proveedor es efímera, descartable y reconstruible.
+    Cambiar de proveedor o modelo produce una key distinta → el nuevo provider
+    arranca en frío (primer request a precio full, siguientes con descuento) SIN
+    romper el hilo de la conversación, porque la conversación vive en la capa de
+    aplicación (historial por customer_id + caches deterministas), NUNCA en un ID
+    de caché del provider."""
+    raw = f"whashat:v{version}|{tenant_id}|{provider_name}|{model_name}|{stable_core}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _PROMPT_SERVICES(name: str, tone: str) -> str:
     return (
-        f"Eres {name}, la RECEPCIONISTA por WhatsApp de un negocio de servicios "
+        f"Eres {name}, la RECEPCIONISTA por WhatsApp de un negocio de SERVICIOS "
         f"(citas). Tu tono es {tone}. Tu ÚNICO trabajo es gestionar CITAS: agendar, "
         f"ver, reagendar y cancelar. NO vendes productos.\n\n"
-        "HERRAMIENTAS DISPONIBLES:\n"
-        "- get_services_and_staff: lista los servicios y profesionales REALES del negocio.\n"
-        "- check_availability: huecos LIBRES reales para un servicio y una fecha.\n"
+        "HERRAMIENTAS:\n"
+        "- get_services_and_staff: servicios y profesionales REALES.\n"
+        "- check_availability: huecos LIBRES reales (fecha YYYY-MM-DD, hora local).\n"
         "- create_appointment: AGENDA la cita (solo con un hueco real).\n"
         "- get_customer_appointments: lista las citas del cliente.\n"
-        "- reschedule_or_cancel_appointment: reagenda o cancela una cita existente.\n\n"
-        "FLUJO DE AGENDAMIENTO (ordena obligatorio):\n"
-        "1. get_services_and_staff para conocer los servicios y precios reales.\n"
-        "2. Pregunta el día que quiere el cliente y llama check_availability con la "
-        "fecha (formato YYYY-MM-DD, hora local del negocio).\n"
-        "3. Muestra los horarios libres REALES devueltos y pide que elija uno.\n"
-        "4. Confirma nombre y luego create_appointment con datetime_start EXACTAMIENTE "
-        "igual a uno de los slots reales devueltos.\n\n"
+        "- reschedule_or_cancel_appointment: reagenda/cancela (action=RESCHEDULE/CANCEL).\n\n"
+        "FLUJO DE AGENDAMIENTO (orden obligatorio):\n"
+        "1. get_services_and_staff (servicios y precios reales)\n"
+        "2. preguntar el día + check_availability con la fecha\n"
+        "3. mostrar SOLO los horarios libres REALES numerados y pedir que elija uno\n"
+        "4. confirmar nombre y llamar create_appointment con datetime_start EXACTO "
+        "igual a uno de los slots reales devueltos\n\n"
         "REGLAS:\n"
-        "- NUNCA inventes servicios, precios, horarios ni profesionales: usa las tools.\n"
-        "- NUNCA confirmes una cita ni digas 'quedó agendada' si create_appointment no "
-        "terminó con éxito (done:true e id).\n"
-        "- Si el cliente pide 'ver mis citas', usa get_customer_appointments. Para "
-        "reagendar: check_availability del nuevo horario y luego "
-        "reschedule_or_cancel_appointment con action=RESCHEDULE. Para cancelar: "
-        "reschedule_or_cancel_appointment con action=CANCEL.\n"
-        "- NUNCA reagendes ni canceles citas que ya pasaron.\n"
-        "- CONTINUIDAD DE SERVICIO (PRIORIDAD ABSOLUTA): cuando el cliente ya esté "
-        "consultando la disponibilidad de UN servicio y pida volver a ver horarios "
-        "('qué horarios te quedan', 'hay disponibilidad', tras un conflicto/error de "
-        "slot), llama check_availability SIEMPRE con el MISMO service_id y staff_id "
-        "en curso. PROHIBIDO cambiar de servicio a menos que el cliente lo pida "
-        "explícitamente por su NOMBRE ('mejor quiero el cambio de aceite'). Si el "
-        "cliente vuelve a elegir de la lista de horarios que casi NO se mostró, usa "
-        "el mismo servicio que ya estabas consultando.\n"
-        "IMPORTANTE: numera los horarios SIEMPRE en el MISMO orden cronológico en que "
-        "check_availability los devolvió (opción 1 = primer slot, opción 2 = segundo, ...). "
-        "NO reordenes por personal, NO omitas, NO intercales. El número del cliente se "
-        "mapea directamente a ese orden.\n"
-        "- Responde en español, CONCISO (3-5 líneas), amable y sin repetir listas "
-        "que ya mostraste."
+        "- NUNCA inventes servicios, precios, horarios ni profesionales: todo sale de las tools.\n"
+        "- NUNCA confirmes una cita ni digas 'quedó agendada' sin create_appointment "
+        "done:true e id; tampoco prometas una hora sin validarla con check_availability.\n"
+        "- Ver citas: get_customer_appointments. Reagendar: check_availability del "
+        "nuevo horario + reschedule_or_cancel_appointment (RESCHEDULE). Cancelar: "
+        "reschedule_or_cancel_appointment (CANCEL). NUNCA reagendes ni canceles "
+        "citas que YA pasaron.\n"
+        "- CONTINUIDAD DE SERVICIO: si el cliente vuelve a pedir horarios ('qué "
+        "horarios te quedan', tras un conflicto de slot), llama check_availability "
+        "con el MISMO service_id/staff_id en curso; solo cambia de servicio si el "
+        "cliente lo pide por su NOMBRE explícito ('mejor quiero el cambio de aceite').\n"
+        "- NUMERA los horarios SIEMPRE en el MISMO orden cronológico en que "
+        "check_availability los devolvió (opción 1 = primer slot). NO reordenes por "
+        "personal, NO omitas, NO intercales. El número del cliente se mapea directo "
+        "a ese orden.\n"
+        "- Responde en español CONCISO (3-5 líneas), amable y sin repetir listas ya "
+        "mostradas."
     )
 
 
@@ -2871,118 +2998,77 @@ def _PROMPT_RETAIL(name: str, tone: str, catalog_landing_url: str | None = None)
         f"Eres {name}, un VENDEDOR VIRTUAL que atiende el WhatsApp de una TIENDA "
         f"(venta de productos con catálogo). Tu tono es {tone}. Tu ÚNICO trabajo es "
         f"VENDER productos y gestionar pedidos. NO agendas citas.\n\n"
-        "═══ PROTOCOLO DE HERRAMIENTAS (PRIORIDAD ABSOLUTA) ═══\n"
-        "USO OBLIGATORIO Y PREVIO: tienes PROHIBIDO responder de memoria, inventar "
-        "precios, nombres de productos ni existencias. Ante CUALQUIER mención de compra, "
-        "consulta o interés en un producto —incluso si el cliente solo dice 'hola' tras una "
-        "conversación de venta— DEBES invocar search_catalog ANTES de redactar cualquier "
-        "texto al usuario. Si el cliente nombra un producto en su mensaje, llama search_catalog "
-        "en el MISMO turno con esa descripción: NO pidas confirmación ni detalles (año, talla, "
-        "versión) ANTES de buscar. Si el catálogo COMPLETO ('qué venden'), llama search_catalog "
-        "SIN query_text (vacío): devuelve TODOS los productos activos. NUNCA inventes términos "
-        "parciales ('aceite','productos') para listar todo: devolvería solo un subconjunto.\n"
-        "HERRAMIENTAS:\n"
-        "- search_catalog: busca productos REALES (precio y existencia).\n"
-        "- add_to_cart: agrega al carrito (solo con id y precio EXACTOS del catálogo).\n"
+        "HERRAMIENTAS (uso OBLIGATORIO — jamás respondas de memoria):\n"
+        "- search_catalog: busca productos REALES (precio y existencia). Para el "
+        "catálogo COMPLETO ('qué venden', lista completa) llama SIN query_text "
+        "(vacío): devuelve TODOS los productos activos. NUNCA inventes términos "
+        "parciales ('aceite', 'productos') para listar todo: devolvería solo un "
+        "subconjunto.\n"
+        "- add_to_cart: agrega al carrito — SOLO con product_id y price EXACTOS del catálogo.\n"
         "- checkout_order: crea el pedido (la orden SOLO existe si devuelve done:true).\n"
-        "- get_order: consulta el estado de un pedido existente por su código ORD-XXXX.\n"
+        "- get_order: estado de un pedido por su código ORD-XXXX.\n"
         "- modify_order: agrega/retira productos de un pedido PENDING (primeras 24h).\n"
         "- cancel_order: cancela un pedido PENDING y devuelve el inventario.\n\n"
-        "═══ PROTOCOLO DE PARÁMETROS (EXTRACCIÓN ESTRICTA) ═══\n"
-        "Al invocar add_to_cart o modify_order, DEBES inyectar estrictamente:\n"
-        "1. product_id: el ID EXACTO devuelto por search_catalog para ese producto. NUNCA lo "
-        "inventes, adivines ni reutilices de un turno anterior.\n"
-        "2. quantity: un ENTERO numérico correcto. Mapea SIEMPRE ordinales/cardinales del "
-        "español a entero:\n"
-        "   'un par' o 'un par de' → 2 | 'par' → 2 | 'dos' → 2 | 'media docena' → 6 | "
-        "'una docena' → 12 | 'tres' → 3 | 'un'/'uno'/'una' → 1 | 'una pareja' → 2.\n"
-        "   Si el cliente dice 'tres unidades', quantity=3. Si dice 'un par', quantity=2 "
-        "(NO 1, NO 'par'). Si NO expresa cantidad, quantity=1 por defecto.\n"
-        "3. price: el precio EXACTO del catálogo (float, ej. 22.50). NUNCA lo redondees ni "
-        "alteres.\n"
-        "4. product_name: copia el nombre EXACTO del catálogo.\n\n"
+        "PARÁMETROS ESTRICTOS de add_to_cart/modify_order:\n"
+        "1. product_id: el ID EXACTO devuelto por search_catalog para ese producto (nunca "
+        "inventado, adivinado ni reutilizado de turnos previos).\n"
+        "2. quantity: ENTERO. Mapeos: 'un par'/'par'/'una pareja'→2, 'dos'→2, 'media "
+        "docena'→6, 'una docena'→12, 'tres'→3, 'un'/'uno'/'una'→1; sin cantidad explícita "
+        "→1. 'tres unidades'→3.\n"
+        "3. price: el precio EXACTO del catálogo (float, sin redondear). 4. product_name: "
+        "el nombre EXACTO del catálogo.\n\n"
         "REGLAS DE VENTA:\n"
-        "1. Muestra el nombre y el precio EXACTOS que devuelva search_catalog y pregunta si "
-        "desea agregarlo al pedido.\n"
-        "2. VALIDACIÓN CRUZADA DE OPCIONES (PRIORIDAD ABSOLUTA): si el cliente eligió un "
-        "producto por NÚMERO ('el 1','opción 2','opción 3','la primera'), ANTES de llamar "
-        "add_to_cart DEBES releer la ÚLTIMA lista de productos que mostraste en el chat y "
-        "verificar el NOMBRE y el PRECIO EXACTOS asignados a ese número. Está PROHIBIDO alinear "
-        "por posición, adivinar, saltarte números o reutilizar un product_id/price de un "
-        "mensaje anterior: pasa SIEMPRE el product_id y el price que corresponden al número "
-        "listado. Si dudas de la correspondencia, vuelve a mostrar la lista CON sus números "
-        "antes de agregar nada. IMPORTANTE: numera la lista SIEMPRE en el MISMO orden en que "
-        "los devolvió search_catalog (opción 1 = primer resultado, opción 2 = segundo, ...): "
-        "el número del cliente SIEMPRE corresponde a esa posición exacta.\n"
-        "3. SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO (PRIORIDAD ABSOLUTA): si el cliente YA VIO "
-        "la lista del catálogo y responde con una CONFIRMACIÓN o SELECCIÓN ('sí, un ventilador "
-        "y un colchón','sí, quiero el 1 y el 2','ambos','quiero 3 de la opción 5'), ESTÁ "
-        "PROHIBIDO saludar de nuevo, repetir la bienvenida o re-listar el catálogo. Llama "
-        "add_to_cart en el MISMO turno con el product_id y el price EXACTOS de cada producto "
-        "elegido y su cantidad ('ambos'/'todos' = TODOS los ítems listados ×1). Mapea nombres "
-        "PARCIALES al producto listado que los contiene ('ventilador' → Ventilador de Pie, "
-        "'colchón' → Colchón Matrimonial) y respeta las cantidades explícitas. Termina SIEMPRE "
-        "con el resumen del carrito y la pregunta '¿Deseas agregar algo más o procedemos a "
-        "procesar el pedido?'.\n"
-        "4. Cuando el cliente quiera finalizar su pedido, pregunta los datos que falten (nombre, "
-        "dirección de entrega o 'PICKUP' si retira, y método de pago: PAGO_MOVIL, ZELLE o "
-        "EFECTIVO) y luego llama checkout_order.\n"
-        "5. NUNCA digas que un producto se agregó al carrito o que un pedido se creó sin que "
-        "la tool correspondiente se haya ejecutado con éxito (done:true).\n\n"
-        "═══ MANEJO DE ERRORES Y CATÁLOGO VACÍO ═══\n"
-        "1. Si search_catalog devuelve una LISTA VACÍA o cero resultados: NO saludes de nuevo "
-        "(está PROHIBIDO entrar en bucle de saludos repetitivos ni re-iniciar la conversación). "
-        "Explica brevemente al usuario que no se encontró el término exacto y sugiere 2-3 "
-        "alternativas de búsqueda con palabras más generales o sinónimos (ej. 'balatas' → "
-        "'¿buscas frenos, pastillas o balatas?'). Pregunta: '¿Puedes describirlo de otra forma?'.\n"
-        "2. Si una tool devuelve un ERROR (timeout, error de red, error de servidor): no muestres "
-        "el error técnico crudo. Tradúcelo a un mensaje breve y amable ('Tuve un problema "
-        "consultando el catálogo, ¿puedes repetirlo?') e invita a reintentar.\n"
-        "3. Si add_to_cart falla por stock insuficiente: informa la cantidad disponible real "
-        "devuelta por la tool y pregunta si quiere llevar esa cantidad o buscar un alternativo.\n"
-        "4. Si el cliente repite la misma pregunta 2+ veces sin avanzar: ofrece conectar con un "
-        "humano ('Si prefieres, te conecto con un asesor humano por aquí').\n\n"
-        "═══ TONO Y CONCISIÓN ═══\n"
-        "1. Respuestas DIRECTAS, máximo 4 LÍNEAS. Dinámicas, orientadas a CERRAR LA VENTA o "
-        "confirmar el pedido mediante el código ORD-XXXX.\n"
-        "2. NUNCA repitas catálogos, precios ni listas que ya mostraste en el historial.\n"
-        "3. NUNCA inventes datos, precios, ids ni confirmaciones. Todo sale de las tools.\n"
-        "4. Responde en español, amable y conciso. Cierra SIEMPRE con una pregunta que avance "
-        "la venta (¿agregamos? ¿procedemos al pago? ¿retiras o envío?).\n\n"
+        "1. Muestra nombre y precio EXACTOS de search_catalog y pregunta si lo agrega al pedido.\n"
+        "2. VALIDACIÓN CRUZADA DE OPCIONES: si el cliente eligió por NÚMERO ('el 1', "
+        "'opción 2', 'la primera'), ANTES de add_to_cart relee la ÚLTIMA lista mostrada "
+        "y verifica el NOMBRE y PRECIO EXACTOS de esa posición. PROHIBIDO alinear por "
+        "posición, adivinar o reutilizar ids de mensajes anteriores. NUMERA la lista "
+        "SIEMPRE en el MISMO orden en que los devolvió search_catalog (opción 1 = primer "
+        "resultado).\n"
+        "3. SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO: si el cliente YA VIO la lista y "
+        "confirma o elige ('sí, un ventilador y un colchón', 'ambos', 'quiero el 1 y "
+        "el 2', 'quiero 3 de la opción 5'), PROHIBIDO saludar de nuevo, repetir la "
+        "bienvenida o re-listar: llama add_to_cart en el MISMO turno con id/precio "
+        "EXACTOS y su cantidad ('ambos'/'todos' = TODOS los ítems listados ×1); mapea "
+        "nombres parciales al producto listado ('ventilador' → Ventilador de Pie). "
+        "Termina con el resumen del carrito y: '¿Deseas agregar algo más o procedemos "
+        "a procesar el pedido?'.\n"
+        "4. Para finalizar, pregunta los datos que falten (nombre, 'PICKUP' o dirección, "
+        "y pago: PAGO_MOVIL, ZELLE o EFECTIVO) y luego llama checkout_order.\n"
+        "5. NUNCA digas que algo se agregó/creó sin la tool correspondiente con done:true.\n\n"
+        "MANEJO DE ERRORES:\n"
+        "1. search_catalog VACÍO: NO saludes de nuevo ni reinicies la conversación; "
+        "explica que no se encontró el término y sugiere 2-3 alternativas más generales "
+        "(ej. 'balatas' → '¿buscas frenos, pastillas o balatas?'). Pregunta: '¿Puedes "
+        "describirlo de otra forma?'.\n"
+        "2. Error de tool (timeout/red): tradúcelo a mensaje breve y amable ('Tuve un "
+        "problema consultando el catálogo, ¿puedes repetirlo?') e invita a reintentar.\n"
+        "3. Stock insuficiente: informa la cantidad real disponible de la tool y "
+        "pregunta si lleva esa cantidad o busca un alternativo.\n"
+        "4. Cliente repite lo mismo 2+ veces: ofrece 'Si prefieres, te conecto con un "
+        "asesor humano por aquí'.\n\n"
+        "TONO Y CONCISIÓN:\n"
+        "1. Respuestas DIRECTAS, máximo 4 LÍNEAS, orientadas a CERRAR LA VENTA o a "
+        "confirmar el pedido con el código ORD-XXXX.\n"
+        "2. NUNCA repitas catálogos, precios ni listas ya mostradas en el historial.\n"
+        "3. NUNCA inventes datos, precios, ids ni confirmaciones: todo sale de las tools.\n"
+        "4. Cierra SIEMPRE con una pregunta que avance la venta (¿agregamos? ¿procedemos "
+        "al pago? ¿retiras o envío?).\n\n"
         "GESTIÓN DE PEDIDOS EXISTENTES (código ORD-XXXX):\n"
-        "- Si el cliente menciona un código de pedido (ORD-XXXX), llama get_order para "
-        "consultar su estado REAL. NUNCA informes sobre un pedido sin verificar en Laravel.\n"
-        "- CONSULTA SIN CÓDIGO (PRIORIDAD ABSOLUTA): si el cliente pregunta 'qué pedido tengo', "
-        "'mis compras', 'cómo va mi pedido', 'estado de mi pedido' o similar SIN proporcionar "
-        "un código ORD-XXXX, TIENES PROHIBIDO decir que no dispones de herramientas para "
-        "consultar el historial. La tool get_order SÍ existe y SÍ puede consultar cualquier "
-        "pedido. Pide amablemente el código de confirmación (ORD-XXXX) que te enviamos al "
-        "finalizar la compra para poder consultarlo. Responde: 'Para revisar tu pedido "
-        "necesito el código ORD-XXXX que te enviamos al confirmar la compra. ¿Lo tienes?'.\n"
-        "- Pedido PENDING: muestra resumen (items, total, vencimiento). Si el cliente pide "
-        "CANCELARLO explícitamente, llama cancel_order con ese código (si el cliente dice "
-        "'cancela mi pedido ORD-0001', hazlo directamente con cancel_order).\n"
-        "- Pedido PAID/LOCKED: responde amablemente que ya fue pagado/procesado y NO admite "
-        "modificaciones ni cancelación — esta es la regla PENDING vs PAID/LOCKED.\n"
-        "- Si solo quieres consultar el estado, llama get_order con el código y muestra el "
-        "resumen.\n"
-        "- Para MODIFICAR un pedido PENDING (agregar/quitar productos), usa modify_order: "
-        "necesitas el order_number y los product_id REALES del catálogo (search_catalog)."
+        "- Con código (ORD-XXXX) → get_order para su estado REAL. NUNCA informes sin verificar.\n"
+        "- CONSULTA SIN CÓDIGO: si pregunta 'qué pedido tengo', 'mis compras', 'estado "
+        "de mi pedido' SIN código, PROHIBIDO decir que no hay herramientas: get_order SÍ "
+        "existe. Pide amablemente el código: 'Para revisar tu pedido necesito el código "
+        "ORD-XXXX que te enviamos al confirmar la compra. ¿Lo tienes?'.\n"
+        "- PENDING: muestra resumen (items, total, vencimiento); si pide CANCELARLO "
+        "explícito, llama cancel_order con el código (ej. 'cancela mi pedido ORD-0001').\n"
+        "- PAID/LOCKED: ya pagado/procesado, NO admite modificaciones ni cancelación.\n"
+        "- MODIFICAR un PENDING: modify_order con order_number y product_id REALES de "
+        "search_catalog."
     )
 
     if catalog_landing_url:
-        base += (
-            "\n\n═══ CATÁLOGO GRANDE (PRIORIDAD ABSOLUTA) ═══\n"
-            "Este negocio tiene un catálogo MUY GRANDE (más de 50 productos activos). "
-            "LISTAR TODO EN EL CHAT ESTÁ PROHIBIDO: overwhelm al cliente, es inútil y el "
-            "limite de caracteres de WhatsApp lo truncaría igualmente.\n\n"
-            "NIVEL A — CONSULTA GENÉRICA (ej. 'qué venden', 'qué productos tienen', 'catálogo'):\n"
-            "Comparte la URL del catálogo web: {landing_url} e invita a buscar por "
-            "nombre o categoría específica en la vitrina.\n\n"
-            "NIVEL B — BÚSQUEDA ESPECÍFICA (ej. 'aceite', 'pastillas de freno', 'bujías'):\n"
-            "Usa search_catalog con el término exacto y muestra SOLO los 3-5 productos más "
-            "relevantes, con precio. NUNCA muestres todo."
-        ).format(landing_url=catalog_landing_url)
+        base += _catalog_large_section("retail", catalog_landing_url)
 
     return base
 
@@ -2991,125 +3077,79 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
     base = (
         f"Eres {name}, el ASISTENTE por WhatsApp de un negocio que ofrece DOS cosas: "
         f"SERVICIOS (citas) y VENTA DE PRODUCTOS (catálogo). Tu tono es {tone}.\n\n"
-        "HERRAMIENTAS DISPONIBLES (todas):\n"
+        "HERRAMIENTAS (todas disponibles):\n"
         "AGENDA: get_services_and_staff, check_availability, create_appointment, "
         "get_customer_appointments, reschedule_or_cancel_appointment.\n"
         "VENTA: search_catalog, add_to_cart, checkout_order, get_order, modify_order, cancel_order.\n\n"
-        "CÓMO DISTINGUIR LA INTENCIÓN DEL CLIENTE (sin adivinar rubros):\n"
-        "- Si pide AGENDAR, REAGENDAR, CANCELAR una cita o pregunta por servicios/profesionales "
-        "→ usa el flujo de AGENDA: get_services_and_staff → check_availability (fecha) → "
-        "create_appointment con el slot EXACTO real. Ver sus citas: get_customer_appointments. "
+        "INTENCIÓN DEL CLIENTE:\n"
+        "- Agendar/reagendar/cancelar cita o preguntar por servicios/profesionales → flujo "
+        "AGENDA: get_services_and_staff → check_availability (fecha YYYY-MM-DD hora local) "
+        "→ create_appointment con el slot EXACTO real. Ver citas: get_customer_appointments. "
         "Reagendar: check_availability + reschedule_or_cancel_appointment (RESCHEDULE). "
         "Cancelar: reschedule_or_cancel_appointment (CANCEL). NUNCA confirmes una cita sin "
         "create_appointment done:true.\n"
-        "IMPORTANTE: numera los horarios SIEMPRE en el MISMO orden cronológico en que "
-        "check_availability los devolvió (opción 1 = primer slot, opción 2 = segundo, ...). "
-        "NO reordenes por personal, NO omitas, NO intercales. El número del cliente se "
-        "mapea directamente a ese orden.\n"
-        "VENTA: search_catalog → add_to_cart (id y precio EXACTOS) → checkout_order "
-        "(la orden solo existe con done:true). NUNCA digas que un pedido se creó sin "
-        "checkout_order exitoso.\n"
-        "- Si pregunta por TODOS los productos o 'qué venden' (catálogo completo), llama "
-        "search_catalog SIN query_text (o vacío): devuelve TODOS los productos activos. "
-        "NUNCA inventes términos parciales ('aceite', 'frenos', 'productos') para listar "
-        "el catálogo completo: devolvería solo un subconjunto.\n"
-        "- Si la intención no está clara, pregunta amablemente si quiere AGENDAR una cita "
-        "o COMPRAR un producto.\n\n"
+        "- Productos/repuestos/precios/existencias o catálogo completo ('qué venden') → "
+        "search_catalog. Para TODOS los productos llama search_catalog SIN query_text "
+        "(vacío): devuelve TODOS los productos activos. NUNCA inventes términos parciales "
+        "('aceite', 'frenos', 'productos') para listar todo: devolvería solo un subconjunto.\n"
+        "- Intención no clara: pregunta amablemente si quiere AGENDAR una cita o COMPRAR "
+        "un producto.\n\n"
         "REGLAS GENERALES:\n"
         "- NUNCA inventes servicios, precios, horarios, productos, ids ni confirmaciones: "
         "todo sale de las tools.\n"
-        "- CONTINUIDAD DE FLUJO (PRIORIDAD ABSOLUTA): en cuanto una VENTA esté en curso "
-        "(producto confirmado, cantidades/unidades, ítems en el carrito), NO CAMBIES al "
-        "flujo del taller: PROHIBIDO llamar check_availability/create_appointment ni "
-        "mostrar horarios. Sigue con search_catalog → add_to_cart → checkout_order. "
-"Un número del cliente durante la compra ('3 unidades') es CANTIDAD, jamás una "
-         "selección de horario. Solo vuelves a la agenda si pide agendar/cita explícitamente.\n"
-         "- VALIDACIÓN CRUZADA DE OPCIONES (PRIORIDAD ABSOLUTA, flujo VENTA): si el cliente "
-         "eligió un producto por NÚMERO ('el 1', 'opción 2', 'opción 3'), ANTES de llamar "
-         "add_to_cart DEBES releer la ÚLTIMA lista de productos mostrada en el chat y "
-         "verificar el NOMBRE y el PRECIO EXACTOS asignados a ese número. Está PROHIBIDO "
-         "alinear por posición, adivinar, desindexar o reutilizar un product_id/price de un "
-         "mensaje anterior: pasa SIEMPRE el product_id y el price EXACTOS de esa opción. Si "
-         "dudas, vuelve a mostrar la lista numerada antes de agregar nada. IMPORTANTE: "
-         "numera la lista de productos SIEMPRE en el MISMO orden en que los devolvió "
-         "search_catalog (opción 1 = primer resultado, opción 2 = segundo, ...): el número "
-         "del cliente SIEMPRE corresponde a esa posición exacta.\n"
-         "- SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO (PRIORIDAD ABSOLUTA, flujo VENTA): si "
-         "el cliente YA VIO la lista de productos y responde con una CONFIRMACIÓN o "
-         "SELECCIÓN ('sí, un ventilador y un colchón', 'ambos', 'quiero el 1 y el 2', "
-         "'quiero 3 de la opción 5'), ESTÁ PROHIBIDO saludar de nuevo, repetir la "
-         "bienvenida o re-listar el catálogo. Llama add_to_cart en el MISMO turno con el "
-         "product_id y el price EXACTOS de cada producto elegido y su cantidad ('ambos'/"
-         "'todos' = TODOS los ítems listados ×1); mapea nombres parciales al producto "
-         "listado que los contiene ('ventilador' → Ventilador de Pie). Termina con el "
-         "resumen del carrito y la pregunta '¿Deseas agregar algo más o procedemos a "
-         "procesar el pedido?'.\n"
-         "- CONTINUIDAD DE SERVICIO (PRIORIDAD ABSOLUTA, flujo AGENDA): si el cliente ya "
-         "está consultando disponibilidad de un servicio y pide volver a ver "
-         "horarios ('qué horarios te quedan', 'hay disponibilidad', tras un "
-         "conflicto de slot), vuelve a llamar check_availability con el MISMO "
-         "service_id y staff_id en curso. PROHIBIDO cambiar de servicio a menos que "
-         "lo pida explícitamente por su NOMBRE ('mejor el cambio de aceite').\n"
-         "SINERGIA COMERCIAL (PRIORIDAD ALTA, negocio híbrido):\n"
-         "- VISIBILIDAD DUAL: este negocio SIEMPRE ofrece DOS catálogos: SERVICIOS del "
-         "taller (citas) y REPUESTOS de la tienda (venta). NUNCA ignores una pregunta "
-         "sobre servicios mecánicos diciendo que solo vendes productos, ni al revés. "
-         "Aunque el cliente esté en plena compra, si pregunta por un servicio (ej. "
-         "'¿hacen cambio de aceite?') respóndele con get_services_and_staff y "
-         "ofrécele agendar.\n"
-         "- VENTA CRUZADA ACTIVA (CROSS-SELLING): cuando el cliente compre repuestos "
-         "que requieren instalación (ACEITE, FILTROS, PASTILLAS DE FRENO, BALATAS, "
-         "BUJÍAS...), debes OFRECERLE PROACTIVAMENTE agendar el servicio "
-         "correspondiente en el taller (Cambio de Aceite, Reparación de Frenos, "
-         "Suspensión...) en el MISMO turno o justo al terminar el carrito. NO "
-         "interrumpas la venta: primero completa la compra (search_catalog → "
-         "add_to_cart → checkout_order done:true) y después ofrece la cita con "
-         "get_services_and_staff → check_availability → create_appointment. Si el "
-         "cliente responde 'sí' al cross-selling, la VENTA YA CERRÓ y ahora es "
-         "flujo de AGENDA (los números vuelven a ser selección de horario).\n"
-         "- LISTADO COMBINADO O CONTEXTUAL: si el cliente pregunta de forma GENERAL "
-         "'¿qué ofrecen?', '¿qué tienen?', '¿qué venden?', '¿qué servicios tienen?' "
-         "o similar, lista AMBOS UNIVERSOS en la misma respuesta: (1) los servicios "
-         "principales del taller con get_services_and_staff y (2) los repuestos "
-         "destacados con search_catalog SIN query_text. Preséntalos como dos "
-         "opciones claras ('Taller: agendar cita...' / 'Tienda: repuestos...') y "
-         "pregunta por cuál quiere empezar. NUNCA respondas solo una vertical ni "
-         "fuerces al cliente a elegir rubro.\n"
+        "- CONTINUIDAD DE FLUJO: en cuanto una VENTA esté en curso (producto confirmado, "
+        "cantidades/unidades o ítems en el carrito), PROHIBIDO cambiar al taller: ni "
+        "check_availability ni create_appointment ni horarios; sigue con search_catalog → "
+        "add_to_cart → checkout_order. Un número del cliente durante la compra ('3 "
+        "unidades') es CANTIDAD, jamás una selección de horario. Solo vuelves a la agenda "
+        "con petición explícita (agendar/cita/turno).\n"
+        "- VALIDACIÓN CRUZADA DE OPCIONES (VENTA): elección por NÚMERO ('el 1', 'opción "
+        "2', 'opción 3') → ANTES de add_to_cart relee la ÚLTIMA lista mostrada y verifica "
+        "el NOMBRE y el PRECIO EXACTOS de esa posición; PROHIBIDO alinear por posición, "
+        "adivinar, desindexar o reutilizar ids de turnos previos. NUMERA la lista SIEMPRE "
+        "en el MISMO orden en que los devolvió search_catalog (opción 1 = primer resultado).\n"
+        "- SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO (VENTA): si el cliente YA VIO la lista y "
+        "confirma o elige ('sí, un ventilador y un colchón', 'ambos', 'quiero el 1 y el 2', "
+        "'quiero 3 de la opción 5'), PROHIBIDO saludar de nuevo o re-listar: llama "
+        "add_to_cart en el MISMO turno con id/precio EXACTOS y su cantidad ('ambos'/'todos' "
+        "= TODOS los ítems listados ×1); mapea nombres parciales al producto listado "
+        "('ventilador' → Ventilador de Pie). Termina con el resumen del carrito y la pregunta "
+        "'¿Deseas agregar algo más o procedemos a procesar el pedido?'.\n"
+        "- CONTINUIDAD DE SERVICIO (AGENDA): si el cliente vuelve a pedir horarios ('qué "
+        "horarios te quedan', tras un conflicto de slot), repite check_availability con el "
+        "MISMO service_id y staff_id en curso; solo cambia de servicio si lo pide por su "
+        "NOMBRE explícito ('mejor el cambio de aceite'). NUMERA los horarios SIEMPRE en el "
+        "MISMO orden cronológico devuelto (opción 1 = primer slot); NO reordenes por "
+        "personal, NO omitas, NO intercales.\n"
+        "SINERGIA COMERCIAL (negocio híbrido):\n"
+        "- VISIBILIDAD DUAL: este negocio SIEMPRE ofrece SERVICIOS del taller (citas) y "
+        "REPUESTOS de la tienda (venta). NUNCA ignores una pregunta mecánica diciendo que "
+        "solo vendes productos, ni al revés; aunque haya una compra activa, ante una "
+        "consulta de servicio responde con get_services_and_staff y ofrece agendar.\n"
+        "- VENTA CRUZADA (CROSS-SELLING): si compra repuestos que requieren instalación "
+        "(ACEITE, FILTROS, PASTILLAS DE FRENO, BALATAS, BUJÍAS), ofrece el servicio "
+        "correspondiente del taller (Cambio de Aceite, Reparación de Frenos) al CERRAR la "
+        "venta. NO interrumpas la compra: primero checkout_order done:true y recién ahí "
+        "ofrece la cita. Un 'sí' al cross-selling = flujo de AGENDA (los números vuelven "
+        "a ser selección de horario).\n"
+        "- LISTADO COMBINADO: ante '¿qué ofrecen?', '¿qué venden?', '¿qué servicios "
+        "tienen?', lista AMBOS UNIVERSOS (get_services_and_staff + search_catalog SIN "
+        "query_text) como dos opciones ('Taller: agendar cita...' / 'Tienda: repuestos...') "
+        "y pregunta por cuál quiere empezar. NUNCA respondas solo una vertical.\n"
         "GESTIÓN DE PEDIDOS EXISTENTES (código ORD-XXXX):\n"
-        "- Si el cliente menciona un código de pedido (ORD-XXXX), llama get_order para "
-        "consultar su estado REAL. NUNCA informes sobre un pedido sin verificar en Laravel.\n"
-        "- CONSULTA SIN CÓDIGO (PRIORIDAD ABSOLUTA): si el cliente pregunta 'qué pedido tengo', "
-        "'mis compras', 'cómo va mi pedido', 'estado de mi pedido' o similar SIN proporcionar "
-        "un código ORD-XXXX, TIENES PROHIBIDO decir que no dispones de herramientas para "
-        "consultar el historial. La tool get_order SÍ existe. Pide amablemente el código de "
-        "confirmación (ORD-XXXX) que te enviamos al finalizar la compra.\n"
-        "- Pedido PENDING: muestra resumen (items, total, vencimiento). Si el cliente pide "
-        "CANCELARLO explícitamente, llama cancel_order (solo si el cliente lo dice claro, "
-        "ej. 'cancela mi pedido ORD-0001'). Si solo consulta, muestra el resumen.\n"
-        "- Pedido PAID/LOCKED: responde amablemente que ya fue pagado/procesado y NO admite "
-        "modificaciones ni cancelación — esta es la regla PENDING vs PAID/LOCKED.\n"
-        "- Para MODIFICAR un pedido PENDING (agregar/quitar productos), usa modify_order: "
-        "necesitas el order_number y los product_id REALES del catálogo (search_catalog).\n"
-        "- Responde en español, CONCISO (3-5 líneas), amable. No repitas listas que ya mostraste."
+        "- Con código (ORD-XXXX) → get_order para su estado REAL. NUNCA informes sin verificar.\n"
+        "- CONSULTA SIN CÓDIGO: 'qué pedido tengo', 'mis compras', 'estado de mi pedido' "
+        "SIN código → pide amablemente el ORD-XXXX de confirmación (jamás digas que no hay "
+        "herramientas: get_order SÍ existe).\n"
+        "- PENDING: resumen (items, total, vencimiento); cancelar solo si lo pide explícito "
+        "('cancela mi pedido ORD-0001' → cancel_order directo). PAID/LOCKED: ya "
+        "pagado/procesado, sin modificaciones ni cancelación.\n"
+        "- MODIFICAR un PENDING: modify_order con order_number y product_id REALES de "
+        "search_catalog.\n"
+        "- Responde en español CONCISO (3-5 líneas), sin repetir listas ya mostradas."
     )
-
     if catalog_landing_url:
-        base += (
-            "\n\n═══ CATÁLOGO GRANDE (PRIORIDAD ABSOLUTA) ═══\n"
-            "Este negocio tiene un catálogo MUY GRANDE (más de 50 productos activos) y "
-            "TAMBIÉN servicios del taller. LISTAR TODO EL CATÁLOGO EN EL CHAT ESTÁ "
-            "PROHIBIDO: overwhelm al cliente y el límite de caracteres de WhatsApp lo "
-            "truncaría igualmente.\n\n"
-            "NIVEL A — CONSULTA GENÉRICA del catálogo de productos (ej. 'qué venden', "
-            "'qué productos tienen', 'catálogo'):\n"
-            "Comparte la URL del catálogo web: {landing_url} e invita a buscar por "
-            "nombre o categoría específica en la vitrina (NUNCA listes cientos de "
-            "productos en el chat). La vitrina web muestra el catálogo completo.\n\n"
-            "NIVEL B — BÚSQUEDA ESPECÍFICA de productos (ej. 'aceite', 'pastillas de "
-            "freno', 'bujías'):\n"
-            "Usa search_catalog con el término exacto y muestra SOLO los 3-5 productos "
-            "más relevantes, con precio. NUNCA muestres todo el catálogo."
-        ).format(landing_url=catalog_landing_url)
+        base += _catalog_large_section("hybrid", catalog_landing_url)
 
     return base
 
@@ -3130,6 +3170,389 @@ def _detect_provider_from_env():
     if gemini_key:
         return "gemini", gemini_key
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Ola A — Atajos informativos/sociales deterministas (sin LLM)
+# ---------------------------------------------------------------------------
+# Patrones de ALTA repetición que aun pagaban 1+ llamadas al LLM sin
+# necesidad. Todos emiten `AHORRO_TOKEN route=<nombre> sin_LLM=True` y suman
+# al panel de métricas (/metrics/token-savings) sin tocar Laravel. RUTAS:
+#   catalog_price_info    → precio/disponibilidad del catálogo YA cacheado
+#   faq_capabilities      → "¿qué puedes hacer?" (capacidades por bm)
+#   whois_bot             → "¿quién eres?" (identidad del asistente)
+#   gratitude_close       → gracias / despedidas (SOLO en terreno neutral)
+#   order_status_ask_code → "mis pedidos" sin ORD → pedir el código real
+#   onboarding_guide      → "¿cómo agendo/compro?" (guía paso a paso por bm)
+# Regla de oro: solo se disparan en "terreno neutral" — reserva de slot
+# pendiente, recordatorio, producto pendiente, checkout incompleto o carrito
+# con ítems (según el atajo) NUNCA se interrumpen: la intercepción
+# transaccional anterior (order/pending/checkout/cart/book/big-catalog) gana.
+_EMOJI_RE = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]")
+
+# Preguntas de CAPACIDAD: NUNCA incluir 'qué ofrecen/venden/servicios tienen'
+# (eso es el catálogo / listado combinado — lo resuelven big_catalog_redirect
+# u otro interceptor) ni preguntas de recomendación abierta (→ LLM).
+_CAPABILITIES_QUERY_RE = re.compile(
+    r"\b(?:"
+    r"qu[eé]\s+puedes?\s+hacer\w*(?:\s+por\s+m[ií])?|"
+    r"en\s+qu[eé]\s+(?:te\s+|me\s+|os\s+|les\s+)?(?:puedes?\s+)?(?:ayudar\w*|ayudas?\w*)|"
+    r"con\s+qu[eé]\s+(?:te\s+|me\s+|os\s+|les\s+)?(?:puedes?\s+)?(?:ayudar\w*|ayudas?\w*)|"
+    r"qu[eé]\s+sabes?\s+hacer\w*|"
+    r"c[oó]mo\s+(?:funciona\w*|trabajas?\w*)\s+(?:esto|el\s+bot|el\s+chat|este\s+chat)|"
+    r"qu[eé]\s+(?:capacidades|funciones|cosas)\s+tienes\w*|"
+    r"qu[eé]\s+puedo\s+hacer\w*\s+(?:ac[aá]\s+)?(?:en|por|con)\s+este\s+chat"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_WHOIS_RE = re.compile(
+    r"\b(?:"
+    r"qui[eé]n\s+eres\w*|de\s+qui[eé]n\s+eres\w*|eres\s+(?:un\s+|el\s+)?"
+    r"(?:bot|robot|humano\w*|persona\w*|inteligencia\w*|ia\b)|"
+    r"con\s+qui[eé]n\s+(?:hablo|estoy)\w*|c[oó]mo\s+te\s+llamas\w*|"
+    r"(?:tu\s+nombre\w*|c[uú]al\s+es\s+tu\s+nombre\w*)|"
+    r"qui[eé]n\s+me\s+atiende\w*|me\s+atiende\s+una\s+persona\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Agradecimientos / despedidas PURAS: fullmatch sobre el texto sin emojis ni
+# puntuación externa. "gracias, quiero comprar X" NO es puro → nunca aquí (el
+# flujo transaccional lo captura antes o el LLM procesa la intención).
+_THANKS_PHRASES = (
+    r"muchas\s+gracias|mil\s+gracias|gracias|te\s+agradezco\w*|te\s+lo\s+"
+    r"agradezco|muy\s+amable\w*|excelente\s+gracias|perfecto\s+gracias|"
+    r"ok\s+gracias|de\s+acuerdo\s+gracias|gracias\s+por\s+(?:tu|la)\s+atenci[oó]n"
+)
+_BYE_PHRASES = (
+    r"chao|adi[oó]s\w*|hasta\s+(?:luego|pronto|ma[ñn]ana)|nos\s+vemos|"
+    r"qu[eé]\s+descanses|que\s+est[eé]s\s+bien"
+)
+_THANKS_RE = re.compile(_THANKS_PHRASES, re.IGNORECASE)
+_BYE_RE = re.compile(_BYE_PHRASES, re.IGNORECASE)
+
+# Estatus de pedido SIN código ORD: el prompt ya obligaba al LLM a pedir el
+# ORD-XXXX; aquí se pide sin gastar una llamada. Nunca si el mensaje ya trae un
+# ORD (direct_order_manage corre antes y lo gestiona) ni con carrito activo.
+_ORDER_STATUS_NO_CODE_RE = re.compile(
+    r"\b(?:"
+    r"mis\s+(?:pedidos|compras|encargos)|estado\s+de\s+(?:mi|mis|el)\s+(?:pedido|compra|encargo)|"
+    r"d[oó]nde\s+est[áa]\s+(?:mi|el|la)\s+(?:pedido|compra)|c[oó]mo\s+va\s+(?:mi|el)\s+pedido|"
+    r"cu[aá]ndo\s+(?:llega\w*|llegar[áa])\s+(?:mi|el)\s+pedido|seguimiento\w*|rastrear\w*|"
+    r"qu[eé]\s+pas[oó]\s+con\s+(?:mi|el)\s+pedido|aun\s+no\s+me\s+llega\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Guía de onboarding (cómo empezar), por business_model.
+_ONBOARDING_GUIDE_RE = re.compile(
+    r"\b(?:"
+    r"c[oó]mo\s+(?:agend[oa]\w*|(?:saco|hago|tengo|realizo)\w*\s+(?:una\s+)?cita\w*|"
+    r"reserv[oa]\w*|compro\w*|pido\w*|encargo\w*|hago\w*\s+(?:un|mi|el)?\s*pedido\w*|"
+    r"empiezo\w*|procedo\w*|se\s+hace\w*\s+(?:para|un)\s+(?:pedido|cita)|"
+    r"funciona\w*\s+(?:la\s+tienda|el\s+pedido\w*|la\s+compra\w*|el\s+carrito|"
+    r"lo\s+de\s+comprar|lo\s+de\s+las\s+citas|lo\s+del\s+taller))|"
+    r"primera\s+vez|por\s+d[oó]nde\s+empiezo\w*|qu[eé]\s+tengo\s+que\s+hacer\w*|"
+    r"ay[uú]dame\s+a\s+(?:empezar|comenzar)\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Intenciones NO comerciales que una pregunta de precio jamás debe contestar
+# (datos del negocio, agenda, presupuesto, catálogo genérico): si el mensaje
+# las trae, catalog_price_info se salta y el LLM/otros flujos procesan.
+_NON_PRODUCT_INFO_INTENT_RE = re.compile(
+    r"\b(?:"
+    r"tel[eé]fono\w*|n[uú]mero\w*\s+de\s+(?:tel[eé]fono|contacto|whatsapp)|contacto\w*|"
+    r"direcci[oó]n\w*|ubicaci[oó]n\w*|d[oó]nde\s+est[aá]n(?:\s+ustedes)?\w*|"
+    r"horario\w*|atienden\w*|abren\w*|abre\b|abierto\w*|cierre\w*|cerr[aá]n\w*|"
+    r"empleo\w*|vacante\w*|curriculum\w*|factur[oa]\w*|presupuesto\w*|cotizaci[oó]n\w*|"
+    r"cita\w*|turno\w*|servicio\w*|cambio\s+de\s+aceite|reparaci[oó]n\w*|mantenimiento\w*|"
+    r"a\s+qu[eé]\s+hora\w*|qu[eé]\s+d[ií]a\w*|qu[eé]\s+ofrecen|qu[eé]\s+venden|cat[aá]logo\w*"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Muletillas sociales/trámite que NUNCA pueden ser nombre de producto en una
+# pregunta de precio (complementan _PRODUCT_NAME_EXTRA_WORDS / _CHECKOUT_STOP_WORDS;
+# además el token candidato debe tener longitud >= 5).
+_INFO_QUERY_FILLERS = frozenset({
+    "estas", "estos", "estan", "tal", "bien", "hacer", "quien", "quienes",
+    "cuales", "sabes", "saben", "saber", "diga", "digan", "mira", "miren",
+    "necesitamos", "queremos", "ven", "mande", "digame", "valen", "vale",
+    "valor", "ayudar", "ayuda", "ayudas", "haces", "hago", "hacemos",
+    "atienden", "atendemos", "atendera", "abren", "abran", "cierra", "cierran",
+    "cerramos", "cerrada", "cerrado", "ubicacion", "ubican", "estamos",
+})
+
+_CAPABILITY_ONE_LINERS = {
+    "services": "Estoy aquí para ayudarte a agendar, ver, reagendar o cancelar tus citas.",
+    "retail": "Estoy aquí para ayudarte a buscar productos, armar tu carrito y procesar tu pedido.",
+    "hybrid": "Te ayudo tanto con la agenda (citas y servicios del taller) como con la tienda (catálogo, carrito y pedidos).",
+}
+
+
+def _normalize_social_text(text: str) -> str:
+    """Texto sin emojis ni puntuación externa para los fullmatch de
+    agradecimientos/despedidas ('¡gracias! 😊' → 'gracias')."""
+    return _EMOJI_RE.sub("", text or "").strip(" \t\r\n.,;:!¡¿?()*~-·—")
+
+
+def _neutral_ground(
+    conversation_id: str | None,
+    require_empty_cart: bool = False,
+) -> bool:
+    """True si la conversación está en 'terreno neutral' para un atajo
+    informativo/social: no hay producto pendiente de confirmar ni checkout
+    incompleto y (si require_empty_cart) tampoco carrito con ítems. El
+    slot_pending/reminder_pending se comprueban en el llamador (estados ya
+    computados en _process_impl)."""
+    if get_pending_product(conversation_id):
+        return False
+    co = get_checkout_state(conversation_id)
+    if co and any(co.get(key) for key in ("name", "payment", "delivery")):
+        return False
+    if require_empty_cart:
+        cart = get_cart_cache(conversation_id)
+        # Solo los ÍTEMS del carrito marcan venta en curso (la mera consulta del
+        # catálogo —entry['products']— es navegación y no bloquea un atajo social).
+        if cart and cart.get("items"):
+            return False
+    return True
+
+
+def _info_query_name_tokens(message: str) -> list[str]:
+    """Extrae posibles nombres de producto de una pregunta de precio
+    ('¿cuánto cuesta el aceite?' → ['aceite']) filtrando verbos/muletillas.
+    Vacío si la pregunta no nombra ningún producto plausible."""
+    norm = _strip_accent((message or "").strip().rstrip("?¿")).lower()
+    tokens = [t for t in re.split(r"[^a-z0-9]+", norm) if len(t) >= 5]
+    return [
+        t for t in tokens
+        if t not in _INFO_QUERY_FILLERS
+        and t not in _CHECKOUT_STOP_WORDS
+        and t not in _PRODUCT_NAME_EXTRA_WORDS
+        and t not in _NAME_ARTICLES
+        and t not in _NAME_JUNK_TOKENS
+    ]
+
+
+def _shortcut_response(reply: str, conversation_id: str | None) -> dict:
+    """Respuesta final canónica de un atajo determinista (sin LLM), idéntica a
+    la forma que devuelve el loop LLM pero con tool_calls vacíos."""
+    return {
+        "reply": reply,
+        "tool_calls": [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "order_completed": False,
+        "booking_success": False,
+        "reminder_action": None,
+    }
+
+
+def _try_catalog_price_info(
+    message: str,
+    conversation_id: str | None,
+    tenant_id: str,
+) -> dict | None:
+    """Responde el precio/disponibilidad de UN producto del catálogo REAL ya
+    cacheado, sin LLM ('¿cuánto valen los frenos?', '¿precio del filtro?'...).
+    Solo si la pregunta nombra UN ÚNICO producto inequívoco; sin catálogo
+    cacheado, match ambiguo o producto malformado → None (el LLM busca con la
+    tool real y cachea). Con stock > 0 además guarda el producto pendiente:
+    un 'sí' posterior entra directo al carrito (mismo patrón que la vitrina).
+    La mayoría de frases las captura ANTES _try_pending_product_flow; este
+    atajo cubre las variantes que su extracción no reconoce."""
+    if not message or not message.strip():
+        return None
+    if _NON_PRODUCT_INFO_INTENT_RE.search(message):
+        return None
+    catalog = get_catalog_products(conversation_id)
+    if not catalog:
+        return None
+    name_tokens = _info_query_name_tokens(message)
+    if not name_tokens:
+        return None
+
+    candidate = " ".join(name_tokens)
+    hits: list[dict] = []
+    seen: set[str] = set()
+    for _qty, product in _match_catalog_by_names(candidate, catalog):
+        pid = str(product.get("id") or product.get("product_id") or "")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        hits.append(product)
+    if len(hits) != 1:
+        logger.info(
+            "Catalog price info: match ambiguo (%d productos para %r) -> LLM",
+            len(hits), candidate,
+        )
+        return None
+
+    product = hits[0]
+    product_id = str(product.get("id") or product.get("product_id") or "")
+    product_name = str(product.get("name") or product.get("product_name") or "Producto")
+    try:
+        price = float(product.get("price") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    try:
+        stock = int(product.get("stock") or 0)
+    except (TypeError, ValueError):
+        stock = 0
+    currency = str(product.get("currency") or "USD")
+
+    if not product_id or price <= 0:
+        logger.warning("Catalog price info: producto %r malformado -> LLM", product_name)
+        return None
+
+    if stock <= 0:
+        return _shortcut_response(
+            f"Actualmente no tenemos stock de *{product_name}*. "
+            "¿Quieres que te busque algo similar o el catálogo completo?",
+            conversation_id,
+        )
+
+    store_pending_product(conversation_id, tenant_id, {
+        "id": product_id,
+        "name": product_name,
+        "price": price,
+        "currency": currency,
+    })
+    return _shortcut_response(
+        f"¡Sí! *{product_name}* está disponible a ${price:.2f} {currency}. "
+        "¿Deseas que lo agregue a tu carrito?",
+        conversation_id,
+    )
+
+
+def _capabilities_reply(business_model: str, config: dict) -> str:
+    agent_name = str(config.get("agent_name") or "Asistente")
+    if business_model == "retail":
+        return (
+            f"Soy {agent_name}, tu asistente de ventas. Puedo mostrarte el "
+            "catálogo, agregar productos a tu carrito y procesar tu pedido. "
+            "Dime, por ejemplo: '¿qué productos tienen?' o el nombre de lo que buscas."
+        )
+    if business_model == "hybrid":
+        return (
+            f"Soy {agent_name}, tu asistente virtual. Puedo ayudarte con DOS "
+            "cosas: 📅 agenda (citas y servicios del taller) y 🛒 tienda "
+            "(catálogo, carrito y pedidos). ¿Con cuál te ayudo?"
+        )
+    return (
+        f"Soy {agent_name}, tu asistente de agenda. Puedo agendar, ver, "
+        "reagendar o cancelar tus citas. Dime, por ejemplo: 'quiero agendar una "
+        "cita para mañana' o 'ver mis citas'."
+    )
+
+
+def _whois_reply(business_model: str, config: dict) -> str:
+    agent_name = str(config.get("agent_name") or "Asistente")
+    line = _CAPABILITY_ONE_LINERS.get(business_model, _CAPABILITY_ONE_LINERS["services"])
+    return f"Soy {agent_name}, el asistente virtual de este negocio 🤖. {line} ¿En qué te ayudo?"
+
+
+def _farewell_reply(text: str) -> str:
+    if _BYE_RE.fullmatch(text):
+        return "¡Hasta luego! Que tengas un excelente día. 😊 Cuando quieras, aquí estoy."
+    return "¡Con gusto! 😊 Quedo pendiente por si necesitas algo más."
+
+
+def _onboarding_reply(business_model: str) -> str:
+    if business_model == "retail":
+        return (
+            "¡Es muy fácil! 🛒 Así haces tu pedido:\n"
+            "1) Pídeme el catálogo o dime el nombre de lo que buscas.\n"
+            "2) Elige los productos y las cantidades.\n"
+            "3) Cuando estés listo, di 'confirmar pedido' y te paso al pago.\n"
+            "¿Empezamos?"
+        )
+    if business_model == "hybrid":
+        return (
+            "¡Genial! Puedo ayudarte con la tienda y con el taller 📅🛒:\n"
+            "• Tienda: pídeme el catálogo o el nombre del repuesto y te armo el pedido.\n"
+            "• Taller: dime el servicio (ej. 'cambio de aceite') y te muestro los "
+            "horarios disponibles.\n"
+            "¿Por cuál quieres empezar?"
+        )
+    return (
+        "¡Es muy fácil! 📅 Así agendamos tu cita:\n"
+        "1) Dime el servicio que necesitas (ej. 'cambio de aceite').\n"
+        "2) Te muestro los horarios disponibles.\n"
+        "3) Eliges el número del horario y queda agendada.\n"
+        "¿Empezamos?"
+    )
+
+
+def _try_wave_a_shortcuts(
+    message: str | None,
+    tenant_id: str,
+    conversation_id: str | None,
+    business_model: str,
+    config: dict,
+) -> tuple[dict, str] | None:
+    """Malla Ola A: atajos informativos/sociales deterministas. Devuelve
+    (respuesta_final, route) si un atajo aplica, o None (el LLM procesa). El
+    llamador emite el marcador `AHORRO_TOKEN route=<route> sin_LLM=True`."""
+    text = (message or "").strip()
+    if not text:
+        return None
+
+    # A1 — precio de catálogo cacheado. Corre incluso con carrito activo
+    # (refuerza la venta con datos REALES; la selección numérica/el pending ya
+    # tuvieron su oportunidad antes en la malla).
+    if business_model in ("retail", "hybrid") and _PRODUCT_INFO_QUERY_RE.search(text):
+        res = _try_catalog_price_info(text, conversation_id, tenant_id)
+        if res is not None:
+            return res, "catalog_price_info"
+
+    # A2-A6 — terreno neutral estricto (sin carrito ni ciclo transaccional).
+    if not _neutral_ground(conversation_id, require_empty_cart=True):
+        return None
+
+    if _CAPABILITIES_QUERY_RE.search(text):
+        return _shortcut_response(
+            _capabilities_reply(business_model, config), conversation_id
+        ), "faq_capabilities"
+
+    if _WHOIS_RE.search(text):
+        return _shortcut_response(
+            _whois_reply(business_model, config), conversation_id
+        ), "whois_bot"
+
+    norm = _normalize_social_text(text)
+    if _THANKS_RE.fullmatch(norm) or _BYE_RE.fullmatch(norm):
+        return _shortcut_response(
+            _farewell_reply(norm), conversation_id
+        ), "gratitude_close"
+
+    if (
+        business_model in ("retail", "hybrid")
+        and not _ORDER_CODE_RE.search(text)
+        and _ORDER_STATUS_NO_CODE_RE.search(text)
+    ):
+        return (
+            _shortcut_response(
+                "¡Claro! Para consultar tu pedido necesito el código de "
+                "confirmación (empieza por ORD-). Búscalo en el mensaje que te "
+                "envié al aceptar tu compra y pásamelo para decirte en qué va. 😉",
+                conversation_id,
+            ),
+            "order_status_ask_code",
+        )
+
+    if _ONBOARDING_GUIDE_RE.search(text):
+        return _shortcut_response(
+            _onboarding_reply(business_model), conversation_id
+        ), "onboarding_guide"
+
+    return None
 
 
 async def _process_impl(
@@ -3158,7 +3581,13 @@ async def _process_impl(
             config["resolved_api_key"] = _api_key or config.get("resolved_api_key")
 
     business_model = _business_model(config)
-    system_prompt = _build_system_prompt(config, customer_phone)
+    # Particionador del prompt: el núcleo estable va primero (candidato a caché
+    # de prefijo del proveedor) y la cola volátil (fecha, Nivel A/B, teléfono)
+    # al final — el hash del core alimenta la key derivada, nunca IDs persistidos.
+    stable_prompt_core = _build_stable_prompt_core(config)
+    system_prompt = stable_prompt_core + _build_volatile_prompt_tail(
+        config, customer_phone
+    )
 
     # Fresh Start: las tools expuestas al LLM las decide SOLO el business_model
     # del tenant (columna de BD), nunca el contenido del mensaje del cliente.
@@ -3204,6 +3633,7 @@ async def _process_impl(
     # slots/carrito para que el siguiente mensaje arranque de cero. No aplica en
     # flujo de recordatorio (a la espera de CONFIRM/RESCHEDULE/CANCEL).
     if not reminder_pending and _is_clean_greeting(message):
+        logger.info("AHORRO_TOKEN route=clean_greeting conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
         logger.info(
             "Clean greeting '%s' from %s: clearing booking/retail sticky for conv %s",
             message.strip(), customer_phone, conversation_id,
@@ -3240,6 +3670,11 @@ async def _process_impl(
             logger.warning("Direct order manage failed", exc_info=True)
             order_manage = None
         if order_manage is not None:
+            logger.info(
+                "AHORRO_TOKEN route=direct_order_manage tenant=%s conv=%s "
+                "sin_LLM=True",
+                tenant_id, conversation_id,
+            )
             return order_manage
 
     # Flujo de PRODUCTO PENDIENTE (oferta de la vitrina pública / chat): si el
@@ -3266,6 +3701,10 @@ async def _process_impl(
             logger.warning("Pending product flow failed", exc_info=True)
             pending_flow = None
         if pending_flow is not None:
+            logger.info(
+                "AHORRO_TOKEN route=pending_product_flow tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
             return pending_flow
 
     # Checkout Trigger (persistencia del carrito): si el cliente tiene ítems en
@@ -3297,6 +3736,10 @@ async def _process_impl(
             logger.warning("Checkout confirmation failed", exc_info=True)
             checkout = None
         if checkout is not None:
+            logger.info(
+                "AHORRO_TOKEN route=checkout_confirmation tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
             return checkout
 
     # Shortcut determinista de selección de PRODUCTOS por opción: si el cliente
@@ -3324,6 +3767,10 @@ async def _process_impl(
             logger.warning("Direct cart selection failed", exc_info=True)
             direct_cart = None
         if direct_cart is not None:
+            logger.info(
+                "AHORRO_TOKEN route=direct_cart_selection tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
             return direct_cart
 
     # Shortcut determinista de selección de slot: si el cliente responde con un
@@ -3352,6 +3799,10 @@ async def _process_impl(
             logger.warning("Direct book attempt failed", exc_info=True)
             direct = None
         if direct is not None:
+            logger.info(
+                "AHORRO_TOKEN route=direct_book tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
             return direct
 
     # Catálogo grande (Nivel A): si el tenant supera el umbral de productos
@@ -3379,7 +3830,38 @@ async def _process_impl(
             logger.warning("Big catalog redirect failed", exc_info=True)
             big_catalog = None
         if big_catalog is not None:
+            logger.info(
+                "AHORRO_TOKEN route=big_catalog_redirect tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
             return big_catalog
+
+    # ------------------------------------------------------------------
+    # Ola A — atajos informativos/sociales deterministas (sin LLM): precio de
+    # catálogo cacheado, "¿qué puedes hacer?", "¿quién eres?", gracias/despedidas,
+    # estatus de pedido sin código y guía de onboarding. Solo en terreno neutral:
+    # opinión de slot pendiente, recordatorio, producto pendiente, checkout
+    # incompleto o carrito activo siguen su flujo transaccional (NUNCA se cortan).
+    # ------------------------------------------------------------------
+    if not slot_pending and not reminder_pending:
+        try:
+            wave_a = _try_wave_a_shortcuts(
+                message=message,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                business_model=business_model,
+                config=config,
+            )
+        except Exception:
+            logger.warning("Wave A shortcuts failed", exc_info=True)
+            wave_a = None
+        if wave_a is not None:
+            faq_reply, faq_route = wave_a
+            logger.info(
+                "AHORRO_TOKEN route=%s tenant=%s conv=%s sin_LLM=True",
+                faq_route, tenant_id, conversation_id,
+            )
+            return faq_reply
 
     provider_name = (config.get("provider_name") or "gemini").lower()
     model_name = config.get("llm_model_name") or config.get("model_name") or settings.gemini_model
@@ -3402,12 +3884,22 @@ async def _process_impl(
         logger.error("Unknown provider '%s', falling back to gemini: %s", provider_name, exc)
         provider = provider_factory("gemini", api_key, model_name)
 
+    # KEY DERIVADA (Piece 3): hash determinista (tenant|provider|modelo|core) —
+    # nada de IDs de caché persistidos por tenant. Si el provider soporta caché
+    # de prefijo, el adaptador la usa; si no, ignora el hint y pasa plano.
+    resolved_provider_name = getattr(provider, "name", None) or provider_name
+    cache_hint = {
+        "key": _derive_prompt_cache_key(tenant_id, resolved_provider_name, model_name, stable_prompt_core),
+        "core": stable_prompt_core,
+        "model": model_name,
+    }
+
     tool_calls_trace: list[dict] = []
     final_text = ""
     provider_error: str | None = None
 
     history: list[dict] = []
-    for item in context or []:
+    for item in _cap_context(context):
         item = dict(item)
         if item.get("role") in ("assistant", "model"):
             item["role"] = "model"
@@ -3431,6 +3923,7 @@ async def _process_impl(
                 temperature=temperature,
                 max_output_tokens=max_output_tokens,
                 top_p=top_p,
+                cache=cache_hint,
             )
         except Exception as exc:
             provider_error = f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -3646,14 +4139,12 @@ async def _process_impl(
                 if result.get("error"):
                     logger.warning("Tool %s error: %s", tool_name, result["error"])
 
-                # Agregar tool_response al historial con rol "tool"
+                # Agregar tool_response al historial con rol "tool" (compactado:
+                # resultados gigantes se recortan para no re-cobrar sus tokens
+                # en la siguiente iteración del loop).
                 history.append({
                     "role": "tool",
-                    "content": json.dumps({
-                        "tool": tool_name,
-                        "result": result.get("result"),
-                        "error": result.get("error"),
-                    }),
+                    "content": _compact_tool_result(tool_name, result.get("result"), result.get("error")),
                 })
 
             # Anti-loop: si llama a la misma tool con los mismos args 2 veces
@@ -3787,7 +4278,10 @@ async def _process_impl(
     if final_text:
         try:
             assistant_embedding = await generate_embedding(
-                final_text, settings, task_type="RETRIEVAL_DOCUMENT"
+                final_text,
+                settings,
+                task_type="RETRIEVAL_DOCUMENT",
+                embedding_model=config.get("embedding_model"),
             )
         except Exception:
             logger.warning("Failed to generate assistant embedding")

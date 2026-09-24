@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 class AnthropicProvider(LLMProvider):
     name = "anthropic"
+    # Anthropic soporta prompt caching explícito con breakpoints cache_control
+    # en system/tools (estrategia "inline"). El adaptador aún no inyecta
+    # cache_control: el hint `cache` llega sin uso por ahora (piloto = Gemini).
+    supports_prompt_cache = True
+    prompt_cache_strategy = "inline"
 
     async def generate(
         self,
@@ -28,6 +33,7 @@ class AnthropicProvider(LLMProvider):
         temperature: float = 0.7,
         max_output_tokens: int = 1024,
         top_p: float = 0.95,
+        cache: dict | None = None,
     ) -> ProviderResponse:
         try:
             from anthropic import AsyncAnthropic

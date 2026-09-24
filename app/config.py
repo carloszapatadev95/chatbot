@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     laravel_api_url: str = "http://app/api/v1"
 
     gemini_model: str = "gemini-3.6-flash"
-    gemini_embedding_model: str = "text-embedding-004"
+    gemini_embedding_model: str = "gemini-embedding-2"
 
     central_domain: str = "turnia.test"
     catalog_large_threshold: int = 50
