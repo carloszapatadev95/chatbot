@@ -602,6 +602,19 @@ _ORDER_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Verbos que direccionan la MODIFICACIÓN de un pedido: agregar vs retirar.
+# Se usan en _resolve_order_modification para construir add_items/remove_items.
+# Regla global (whashat-guardian R9): si el mensaje no trae un verbo direccional
+# claro (o trae ambos), la intención se delega al LLM en vez de adivinarla.
+_ORDER_ADD_VERB_RE = re.compile(
+    r"\b(?:agreg\w*|a[nñ]ad\w*|agrego|m[aá]s|otr[oa]|inclu\w*|meter|pon\w*)\b",
+    re.IGNORECASE,
+)
+_ORDER_REMOVE_VERB_RE = re.compile(
+    r"\b(?:quit\w*|retir\w*|sac\w*|elimin\w*|remov\w*)\b",
+    re.IGNORECASE,
+)
+
 # Frases que indican consulta de historial/estado de pedido SIN código ORD.
 # Si el mensaje matches pero NO contiene un ORD-XXXX, el agente pide el código
 # amablemente (PROHIBIDO decir "no tengo herramientas para consultar").
@@ -955,13 +968,194 @@ async def _try_direct_order_manage(
         )
 
     if want_modify:
-        return _response(
-            _pending_summary()
-            + "\n\nComo sigue PENDIENTE puedo modificar tu pedido (agregar o retirar "
-            "productos). ¿Cuál es el cambio que deseas?"
+        # REGLA GLOBAL anti-bucle (whashat-guardian R9): una intención de
+        # modificación NUNCA puede quedar capturada re-preguntando "¿cuál es el
+        # cambio?" sin ejecutar la tool ni delegar al LLM (bug histórico: con el
+        # código ORD cacheado, cada "agregar un producto" re-entraba al stub y
+        # jamás avanzaba → bucle infinito). Si el mensaje nombra un producto
+        # concreto → modificación determinista (modify_order con product_id REAL
+        # del catálogo). Si no nombra producto firme → devolver None para que el
+        # LLM (instruido para modify_order) continúe la conversación.
+        resolved_mod = await _resolve_order_modification(
+            text=text,
+            code=code,
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            customer_phone=customer_phone,
+            http_client=http_client,
+            tenant_tz=tenant_tz,
         )
+        if resolved_mod is not None:
+            return resolved_mod
+        return None
 
     return _response(_pending_summary())
+
+
+async def _resolve_order_modification(
+    text: str,
+    code: str,
+    tenant_id: str,
+    conversation_id: str | None,
+    customer_phone: str | None,
+    http_client: httpx.AsyncClient,
+    tenant_tz: str | None = None,
+) -> dict | None:
+    """Resuelve y EJECUTA la modificación de un pedido PENDING de forma
+    determinista (agregar/retirar productos por NOMBRE contra el catálogo REAL,
+    con modify_order). Devuelve un dict de respuesta (éxito con el resumen
+    actualizado, o error amable) cuando pudo actuar, o None si el mensaje no
+    nombra un producto firme / no hay verbo direccional → el LLM continúa.
+
+    REGLA GLOBAL anti-bucle (whashat-guardian R9): todo interceptor que captura
+    una intención debe ACTUAR o DELEGAR — jamás responder un stub que re-pregunta
+    lo mismo sin avanzar. El bug histórico: la rama want_modify de
+    _try_direct_order_manage respondía SIEMPRE "¿Cuál es el cambio que deseas?"
+    con tool_calls vacíos; como el código ORD se reutiliza por cache
+    (get_last_order_code), cada "agregar un producto" re-entraba al stub y el
+    flujo quedaba en bucle infinito sin ejecutar modify_order ni llegar al LLM."""
+    verb: str | None = None
+    has_add = bool(_ORDER_ADD_VERB_RE.search(text))
+    has_remove = bool(_ORDER_REMOVE_VERB_RE.search(text))
+    if has_add and not has_remove:
+        verb = "add"
+    elif has_remove and not has_add:
+        verb = "remove"
+    if verb is None:
+        logger.info(
+            "Order modify: intención sin dirección (conv=%s) code=%s -> LLM",
+            conversation_id, code,
+        )
+        return None
+
+    # Resolver el/los producto(s) contra el catálogo REAL (cache de la
+    # conversación o search_catalog, como hace _resolve_pending_product).
+    catalog = get_catalog_products(conversation_id)
+    if not catalog:
+        try:
+            res = await execute_tool(
+                "search_catalog",
+                {"query_text": text},
+                tenant_id,
+                http_client,
+                conversation_id=conversation_id,
+            )
+        except Exception:
+            logger.warning("Order modify: search_catalog falló", exc_info=True)
+            return None
+        result = res.get("result") or {}
+        products = result.get("products") if isinstance(result, dict) else []
+        if isinstance(products, list) and products:
+            store_catalog_products(conversation_id, tenant_id, products)
+            catalog = products
+    if not catalog:
+        return None
+
+    pairs = _match_catalog_by_names(text, catalog)
+    if not pairs:
+        logger.info(
+            "Order modify: sin producto firme en %r (conv=%s) -> LLM aclara",
+            text[:60], conversation_id,
+        )
+        return None
+
+    add_items: list[dict[str, Any]] = []
+    remove_items: list[str] = []
+    for qty, product in pairs:
+        pid = str(product.get("id") or product.get("product_id") or "")
+        if not pid:
+            continue
+        pname = str(product.get("name") or product.get("product_name") or "")
+        if verb == "remove":
+            remove_items.append(pid)
+        else:
+            add_items.append({"product_id": pid, "quantity": qty, "notes": pname or None})
+    if not add_items and not remove_items:
+        return None
+
+    args: dict[str, Any] = {"order_number": code}
+    if add_items:
+        args["add_items"] = add_items
+    if remove_items:
+        args["remove_items"] = remove_items
+
+    mod_result = await execute_tool(
+        "modify_order",
+        args,
+        tenant_id,
+        http_client,
+        customer_phone,
+        None,
+        conversation_id,
+    )
+    mres = mod_result.get("result") or {}
+    if mod_result.get("error") or not (isinstance(mres, dict) and mres.get("done")):
+        err_code = (mres.get("error") or {}).get("code") if isinstance(mres, dict) else None
+        if err_code == "order_forbidden":
+            reply = (
+                f"Este pedido {code} pertenece a otro cliente. Si crees que es un "
+                "error, escríbenos por aquí y lo revisamos."
+            )
+        elif err_code == "order_not_found":
+            reply = (
+                f"No encontré ningún pedido con el código {code}. ¿Puedes "
+                "verificarlo en tu confirmación de compra?"
+            )
+        elif err_code == "order_not_modifiable":
+            reply = (
+                f"No pude modificar {code}: ya no está pendiente (fue pagado o "
+                "procesado)."
+            )
+        else:
+            reply = f"No pude modificar tu pedido {code}. Intenta de nuevo o escríbenos."
+        return {
+            "reply": reply,
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    order = mres.get("order") or {}
+    status = (order.get("status") or "PENDING").upper()
+    expiry = _order_expiry_label(order.get("expires_at"), tenant_tz or "UTC")
+    total = _as_float(order.get("total"), 0.0)
+    currency = order.get("currency") or "USD"
+    payment = order.get("payment_method") or ""
+    fulfillment = (
+        "Retiro en el local"
+        if order.get("fulfillment_type") == "PICKUP"
+        else "Envío a domicilio"
+    )
+    verb_past = "agregué" if verb == "add" else "retiré"
+    lines = [
+        f"✅ Listo, {verb_past} de tu pedido {code}.",
+        "",
+        f"📦 Pedido {code}",
+        f"Estado: {_status_badge(status)}" + (f" — {expiry}" if expiry else ""),
+    ]
+    lines.append(_order_items_lines(order))
+    lines.append(f"Total: ${total:.2f} {currency} — Pago: {payment}. {fulfillment}.")
+    lines.append("")
+    lines.append("¿Deseas agregar o retirar algo más? Escribe el cambio o 'no, así está'.")
+
+    # Sticky roto: la modificación ya se procesó, el ORD deja de ser "último".
+    clear_last_order_code(conversation_id)
+    return {
+        "reply": "\n".join(lines),
+        "tool_calls": [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "order_completed": True,
+        "booking_success": False,
+        "reminder_action": None,
+    }
 
 
 async def _try_checkout_confirmation(

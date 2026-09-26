@@ -3,7 +3,13 @@ import httpx
 import asyncio
 from unittest.mock import AsyncMock, patch
 from app.agent import _try_direct_order_manage
-from app.tools import clear_last_order_code
+from app.tools import (
+    clear_last_order_code,
+    clear_cart_cache,
+    store_catalog_products,
+    store_last_order_code,
+    get_last_order_code,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -15,6 +21,12 @@ def _clean_order_cache():
     clear_last_order_code("conv-cancel-clears")
     clear_last_order_code("conv-paid-remember")
     clear_last_order_code("conv-no-cache-history")
+    clear_last_order_code("conv-modify-add")
+    clear_last_order_code("conv-modify-none")
+    clear_last_order_code("conv-modify-unknown")
+    clear_last_order_code("conv-modify-remove")
+    clear_last_order_code("conv-modify-undirected")
+    clear_last_order_code("conv-modify-notmod")
     yield
     clear_last_order_code("conv-1")
     clear_last_order_code("conv-remember-cancel")
@@ -23,6 +35,15 @@ def _clean_order_cache():
     clear_last_order_code("conv-cancel-clears")
     clear_last_order_code("conv-paid-remember")
     clear_last_order_code("conv-no-cache-history")
+    clear_last_order_code("conv-modify-add")
+    clear_last_order_code("conv-modify-none")
+    clear_last_order_code("conv-modify-unknown")
+    clear_last_order_code("conv-modify-remove")
+    clear_last_order_code("conv-modify-undirected")
+    clear_cart_cache("conv-modify-add")
+    clear_cart_cache("conv-modify-remove")
+    clear_cart_cache("conv-modify-undirected")
+    clear_cart_cache("conv-modify-notmod")
 
 @pytest.mark.asyncio
 async def test_order_manage_query_pending():
@@ -528,3 +549,191 @@ async def test_execute_cancel_order_without_phone_fail_closed():
     assert result.get("error")
     assert result["error"]["code"] == "order_forbidden"
     mock_client.post.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# REGLA GLOBAL anti-bucle (whashat-guardian R9): modificación de pedidos.
+# Un interceptor determinista debe ACTUAR (producto nombrado → modify_order con
+# product_id REAL del catálogo) o DELEGAR (None → LLM). Prohibido re-preguntar
+# en bucle ("¿cuál es el cambio?") sin ejecutar ni delegar.
+# ---------------------------------------------------------------------------
+
+def _pending_order(items, total):
+    return {
+        "order_number": "ORD-0004",
+        "status": "PENDING",
+        "total": total,
+        "currency": "USD",
+        "payment_method": "PAGO_MOVIL",
+        "fulfillment_type": "PICKUP",
+        "items": items,
+    }
+
+
+_CATALOG_FIXTURE = [
+    {"id": "p-vent", "name": "Ventilador de Pie", "price": 60.0},
+    {"id": "p-plancha", "name": "Plancha", "price": 17.0},
+]
+
+
+@pytest.mark.asyncio
+async def test_order_manage_modify_add_named_product_executes_direct():
+    """'ord-0004 quiero agregar un ventilador' → modify_order DIRECTO con el
+    product_id real del catálogo (sin re-preguntar '¿cuál es el cambio?')."""
+    conv = "conv-modify-add"
+    clear_last_order_code(conv)
+    store_catalog_products(conv, "t-1", _CATALOG_FIXTURE)
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200, json=_pending_order(
+            [{"product_name": "Plancha", "quantity": 1, "subtotal": 17.0}], 17.0
+        )
+    )
+    mock_client.patch.return_value = httpx.Response(
+        200, json=_pending_order(
+            [
+                {"product_name": "Plancha", "quantity": 1, "subtotal": 17.0},
+                {"product_name": "Ventilador de Pie", "quantity": 1, "subtotal": 60.0},
+            ],
+            77.0,
+        )
+    )
+
+    res = await _try_direct_order_manage(
+        "ord-0004 quiero agregar un ventilador",
+        "t-1", "123", conv, "retail", "UTC", mock_client,
+    )
+    assert res is not None
+    assert "Ventilador de Pie" in res["reply"]
+    assert "Total: $77.00" in res["reply"]
+    assert "¿Cuál es el cambio" not in res["reply"]
+    assert res["order_completed"] is True
+    mock_client.patch.assert_awaited_once()
+    payload = mock_client.patch.await_args.kwargs["json"]
+    assert payload["add_items"] == [
+        {"product_id": "p-vent", "quantity": 1, "notes": "Ventilador de Pie"}
+    ]
+    # Sticky roto: el ORD deja de ser el "último" referenciado.
+    assert get_last_order_code(conv) is None
+
+
+@pytest.mark.asyncio
+async def test_order_manage_modify_remove_named_product_executes_direct():
+    """'ord-0004 quita la plancha' → modify_order con remove_items (sin LLM)."""
+    conv = "conv-modify-remove"
+    clear_last_order_code(conv)
+    store_catalog_products(conv, "t-1", _CATALOG_FIXTURE)
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200, json=_pending_order(
+            [{"product_name": "Plancha", "quantity": 1, "subtotal": 17.0}], 17.0
+        )
+    )
+    mock_client.patch.return_value = httpx.Response(200, json=_pending_order([], 0.0))
+
+    res = await _try_direct_order_manage(
+        "ord-0004 quita la plancha",
+        "t-1", "123", conv, "retail", "UTC", mock_client,
+    )
+    assert res is not None
+    assert "retiré" in res["reply"]
+    mock_client.patch.assert_awaited_once()
+    payload = mock_client.patch.await_args.kwargs["json"]
+    assert payload["remove_items"] == ["p-plancha"]
+    assert "add_items" not in payload
+
+
+@pytest.mark.asyncio
+async def test_order_manage_modify_without_product_fails_open_to_llm():
+    """Bug del bucle: 'agregar un producto' SEGUIDO (sin nombre) con el ORD
+    cacheado → devuelve None (fail-open al LLM); NUNCA re-pregunta lo mismo."""
+    conv = "conv-modify-none"
+    clear_last_order_code(conv)
+    store_last_order_code(conv, "ORD-0004")  # cache de la consulta previa
+    store_catalog_products(conv, "t-1", _CATALOG_FIXTURE)
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200, json=_pending_order(
+            [{"product_name": "Plancha", "quantity": 1, "subtotal": 17.0}], 17.0
+        )
+    )
+
+    res = await _try_direct_order_manage(
+        "agregar un producto",
+        "t-1", "123", conv, "retail", "UTC", mock_client,
+    )
+    assert res is None
+    mock_client.patch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_order_manage_modify_unknown_product_fails_open():
+    """Producto inexistente (search_catalog 404 sin cache) → None; jamás se
+    inventa un product_id ni se responde en bucle."""
+    conv = "conv-modify-unknown"
+    clear_last_order_code(conv)
+    mock_client = AsyncMock()
+    mock_client.get.side_effect = [
+        httpx.Response(
+            200, json=_pending_order(
+                [{"product_name": "Plancha", "quantity": 1, "subtotal": 17.0}], 17.0
+            )
+        ),
+        httpx.Response(404, json={"detail": "sin coincidencias"}),
+    ]
+
+    res = await _try_direct_order_manage(
+        "ord-0004 quiero agregar una tablet",
+        "t-1", "123", conv, "retail", "UTC", mock_client,
+    )
+    assert res is None
+    mock_client.patch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_order_manage_modify_without_direction_fails_open():
+    """'quiero modificar algo' (sin agregar/quitar) → None; el LLM pide el
+    cambio concreto. Nunca se adivina la dirección."""
+    conv = "conv-modify-undirected"
+    clear_last_order_code(conv)
+    store_catalog_products(conv, "t-1", _CATALOG_FIXTURE)
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200, json=_pending_order(
+            [{"product_name": "Plancha", "quantity": 1, "subtotal": 17.0}], 17.0
+        )
+    )
+
+    res = await _try_direct_order_manage(
+        "ord-0004 quiero modificar algo",
+        "t-1", "123", conv, "retail", "UTC", mock_client,
+    )
+    assert res is None
+    mock_client.patch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_order_manage_modify_not_modifiable_friendly_error():
+    """PATCH rechazado (pedido ya pagado mientras tanto) → respuesta amable,
+    no None ni bucle."""
+    conv = "conv-modify-notmod"
+    clear_last_order_code(conv)
+    store_catalog_products(conv, "t-1", _CATALOG_FIXTURE)
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200, json=_pending_order(
+            [{"product_name": "Plancha", "quantity": 1, "subtotal": 17.0}], 17.0
+        )
+    )
+    mock_client.patch.return_value = httpx.Response(
+        422, json={"errors": {"code": "order_not_modifiable"}}
+    )
+
+    res = await _try_direct_order_manage(
+        "ord-0004 quiero agregar un ventilador",
+        "t-1", "123", conv, "retail", "UTC", mock_client,
+    )
+    assert res is not None
+    assert "ya no está pendiente" in res["reply"]
+    assert res["order_completed"] is False
+    mock_client.patch.assert_awaited_once()
