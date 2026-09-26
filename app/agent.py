@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 import httpx
+import psycopg
 
 from .config import Settings
 from .embeddings import generate_embedding
@@ -47,6 +48,14 @@ logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
 
 _VALID_BUSINESS_MODELS = ("services", "retail", "hybrid")
+
+# CASO-10 — FAQ RAG multi-tenant (KB por tenant en faq_entries + faq_embeddings).
+# Umbrales de similitud coseno contra el vector de la pregunta: respuesta
+# DIRECTA desde la KB sin LLM (>= _FAQ_SIM_DIRECT), FAQ como CONTEXTO al LLM
+# (>= _FAQ_SIM_CONTEXT), flujo normal por debajo. Los valores salen del plan
+# CASO-10 aprobado (docs/PLAN-FAQ-RAG-CASO-10.md).
+_FAQ_SIM_DIRECT = 0.85
+_FAQ_SIM_CONTEXT = 0.4
 
 # ---------------------------------------------------------------------------
 # Ahorro de tokens: ventanas y recortes aplicados SIEMPRE, en el agente
@@ -3555,6 +3564,120 @@ def _try_wave_a_shortcuts(
     return None
 
 
+# ---------------------------------------------------------------------------
+# CASO-10 — FAQ RAG multi-tenant: base de conocimientos por tenant.
+#
+# El agente consulta la KB (faq_entries + faq_embeddings, VECTOR(768)) con
+# similitud coseno sobre el embedding del mensaje del cliente:
+#   sim >= 0.85         → respuesta DIRECTA desde la KB (sin LLM, marcador
+#                         AHORRO_TOKEN route=faq_direct sin_LLM=True).
+#   0.4 <= sim < 0.85   → la FAQ viaja al prompt como contexto (FAQ_CONTEXT)
+#                         para que el LLM responda con datos de la KB.
+#   sim < 0.4 o sin KB  → flujo normal (None).
+# Fail-open TOTAL: cualquier excepción de red/BD/embedding degrada a None y
+# el flujo LLM normal continúa (la KB jamás rompe un turno).
+# ---------------------------------------------------------------------------
+
+def _faq_context_section(entry: dict) -> str:
+    """Encabezado FAQ_CONTEXT inyectado en el system prompt (sim media). El LLM
+    debe basarse en estos datos de la KB, nunca inventarlos."""
+    return (
+        "\n\nFAQ_CONTEXT (información oficial de la base de conocimientos del "
+        "negocio — úsala para responder esta consulta con precisión):\n"
+        f"PREGUNTA: {entry['question']}\n"
+        f"RESPUESTA: {entry['answer']}"
+    )
+
+
+async def _try_faq_rag(
+    message: str | None,
+    tenant_id: str,
+    conversation_id: str | None,
+    settings: Settings,
+) -> dict | None:
+    """CASO-10 — busca la mejor FAQ del tenant para este mensaje.
+
+    Devuelve:
+      - {"action": "direct", "sim": float, "faq_id": int,
+         "reply": dict} → respuesta final lista para enviar (sin LLM).
+      - {"action": "context", "sim": float, "faq_id": int,
+         "entry": {"question", "answer"}} → inyectar FAQ_CONTEXT en el prompt.
+      - None → no aplica (flujo normal).
+    """
+    text = (message or "").strip()
+    if not text:
+        return None
+
+    try:
+        from psycopg.rows import dict_row
+
+        async with await psycopg.AsyncConnection.connect(
+            settings.db_dsn, row_factory=dict_row, autocommit=True
+        ) as conn:
+            # Fail-fast: tenant sin KB activa (con vector) → no pagamos una
+            # llamada de embedding por mensaje de un mero saludo/cambio de tema.
+            has_kb = await conn.execute(
+                "SELECT 1 FROM faq_embeddings fv "
+                "JOIN faq_entries fe ON fe.id = fv.faq_entry_id "
+                "WHERE fe.tenant_id = %(tenant_id)s "
+                "AND fe.is_active = true AND fv.embedding IS NOT NULL "
+                "LIMIT 1",
+                {"tenant_id": tenant_id},
+            )
+            if await has_kb.fetchone() is None:
+                return None
+
+            # Embedding del QUERY con el modelo por defecto (settings
+            # gemini_embedding_model), idéntico al que usó /embed al persistir
+            # los vectores de la KB (agnóstico del LLM del tenant).
+            query_vec = await generate_embedding(
+                text, settings, task_type="RETRIEVAL_QUERY"
+            )
+            if not query_vec:
+                return None
+
+            cur = await conn.execute(
+                """
+                SELECT fe.id AS faq_id, fe.question, fe.answer,
+                       1 - (fv.embedding <=> %(embedding)s::vector) AS similarity
+                  FROM faq_embeddings fv
+                  JOIN faq_entries fe ON fe.id = fv.faq_entry_id
+                 WHERE fe.tenant_id = %(tenant_id)s
+                   AND fe.is_active = true
+                   AND fv.embedding IS NOT NULL
+                 ORDER BY fv.embedding <=> %(embedding)s::vector
+                 LIMIT 1
+                """,
+                {"tenant_id": tenant_id, "embedding": str(query_vec)},
+            )
+            row = await cur.fetchone()
+    except Exception:
+        logger.warning("FAQ RAG interceptor failed (fail-open)", exc_info=True)
+        return None
+
+    if not row:
+        return None
+
+    sim = float(row.get("similarity") or 0.0)
+    if sim >= _FAQ_SIM_DIRECT:
+        return {
+            "action": "direct",
+            "sim": sim,
+            "faq_id": row["faq_id"],
+            "reply": _shortcut_response(row["answer"], conversation_id),
+        }
+
+    if sim >= _FAQ_SIM_CONTEXT:
+        return {
+            "action": "context",
+            "sim": sim,
+            "faq_id": row["faq_id"],
+            "entry": {"question": row["question"], "answer": row["answer"]},
+        }
+
+    return None
+
+
 async def _process_impl(
     message: str,
     tenant_id: str,
@@ -3862,6 +3985,48 @@ async def _process_impl(
                 faq_route, tenant_id, conversation_id,
             )
             return faq_reply
+
+    # ------------------------------------------------------------------
+    # CASO-10 — FAQ RAG por tenant: base de conocimientos (faq_entries +
+    # faq_embeddings). Si el mensaje matchea una FAQ con similitud alta
+    # (>= 0.85) se responde DIRECTO desde la KB sin tocar el LLM (marcador
+    # AHORRO_TOKEN route=faq_direct sin_LLM=True); con similitud media
+    # (0.4–0.85) la FAQ entra al prompt como contexto (FAQ_CONTEXT). Fail-open
+    # total: cualquier error → el flujo LLM normal continúa. No roba flujos
+    # transaccionales (slot/recordatorio pendientes, pedido de reserva explícito,
+    # carrito con checkout incompleto o producto pendiente).
+    # ------------------------------------------------------------------
+    if (
+        not slot_pending
+        and not reminder_pending
+        and not _is_booking_request(message)
+        and _neutral_ground(conversation_id)
+    ):
+        try:
+            faq_rag = await _try_faq_rag(
+                message=message,
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                settings=settings,
+            )
+        except Exception:
+            logger.warning("FAQ RAG failed (fail-open)", exc_info=True)
+            faq_rag = None
+        if faq_rag is not None:
+            if faq_rag["action"] == "direct":
+                logger.info(
+                    "AHORRO_TOKEN route=faq_direct tenant=%s conv=%s sim=%.3f faq=%s sin_LLM=True",
+                    tenant_id, conversation_id, faq_rag["sim"], faq_rag["faq_id"],
+                )
+                return faq_rag["reply"]
+            # sim media: la FAQ viaja en la COLA volátil del prompt (nunca en el
+            # core cacheable del adaptador Gemini) — el LLM responde con apoyo
+            # de la KB real, sin inventar.
+            system_prompt += _faq_context_section(faq_rag["entry"])
+            logger.info(
+                "FAQ_CONTEXT tenant=%s conv=%s sim=%.3f faq=%s",
+                tenant_id, conversation_id, faq_rag["sim"], faq_rag["faq_id"],
+            )
 
     provider_name = (config.get("provider_name") or "gemini").lower()
     model_name = config.get("llm_model_name") or config.get("model_name") or settings.gemini_model
