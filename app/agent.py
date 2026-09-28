@@ -2981,6 +2981,59 @@ def _promises_unvalidated_booking(
 
 
 # ---------------------------------------------------------------------------
+# Listado legítimo de servicios: un listado numerado del catálogo (respuesta a
+# 'qué servicios tienen', 'qué ofrecen') NO es una afirmación ni una promesa de
+# cita. El CONFIRMATION-GUARD no debe matarlo por cierres suaves como 'Puede
+# agendar a las 2 pm con el Dr. Pérez.' o 'Su cita quedará registrada al elegir
+# servicio.' (falso positivo real: mataba la respuesta correcta a 'que servicios
+# tienen' y el modelo pivotaba a check_availability → "no hay horarios").
+# ---------------------------------------------------------------------------
+_DONE_CLAIMS_HARD = (
+    "quedó agendad", "quedó confirmad", "quedó cread", "quedó registrad",
+    "quedó reservad", "quedó programad", "quedo agendada", "quedo confirmada",
+    "se ha agendado", "se ha programado", "se ha confirmado", "se ha creado",
+    "he agendado", "he programado", "he reservado", "confirmada la cita",
+    "cita confirmada", "cita cread", "cita registrad", "cita agendada",
+    "cita reservada", "se programo tu cita", "programo tu cita", "te programo",
+    "ya te agendé", "ya te agende",
+    "pedido confirmad", "pedido cread", "pedido procesad", "orden cread",
+    "orden confirmad", "orden procesad", "pedido aprobad", "carrito confirmado",
+)
+
+
+def _looks_like_service_listing(text: str | None) -> bool:
+    """True si el reply parece un LISTADO numerado de servicios/productos del
+    catálogo (respuesta a 'qué servicios tienen' / 'qué ofrecen'): ≥2 ítems
+    numerados con duración ("(45 min)") o precio ("$800.00" / "- $ 800")."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    items = re.findall(
+        r"(?:^|\n)\s*\d{1,2}\s*[.)]\s+\*{0,2}[^*\n]{2,60}\*{0,2}\s*"
+        r"(?:\(\s*\d+\s*(?:min|min\.|minutos?)\s*\)|[-–—]\s*\$|\$\s?\d[\d.,]*)",
+        t,
+        re.IGNORECASE,
+    )
+    return len(items) >= 2
+
+
+def _is_legitimate_service_listing(text: str | None) -> bool:
+    """True si el reply es un listado de servicios legítimo (respuesta a
+    'qué servicios tienen') sin afirmar éxito en pasado ni prometer un
+    agendamiento definitivo. Los cierres suaves dentro del listado ('Puede
+    agendar a las 2 pm', 'su cita quedará registrada al elegir servicio') son
+    informativos, NO afirmaciones: el CONFIRMATION-GUARD los deja pasar."""
+    if not _looks_like_service_listing(text):
+        return False
+    t = (text or "").strip().lower()
+    if any(v in t for v in _DEFINITIVE_BOOKING_VERBS):
+        return False  # promesa definitiva dentro del listado → sigue el guard
+    if any(p in t for p in _DONE_CLAIMS_HARD):
+        return False  # claim de acción completada → sigue el guard
+    return True
+
+
+# ---------------------------------------------------------------------------
 # System prompt — dinámico según business_model del tenant
 # ---------------------------------------------------------------------------
 def _business_model(config: dict) -> str:
@@ -4555,12 +4608,16 @@ async def _process_impl(
 
         # Confirmation Guard: el modelo afirma haber agendado/confirmado (o
         # PROMETE agendar con una hora inventada) sin que la tool haya
-        # terminado con éxito → forzar iteración correctiva.
+        # terminado con éxito → forzar iteración correctiva. EXENCIÓN: un
+        # LISTADO legítimo de servicios (respuesta a 'qué servicios tienen')
+        # no es una afirmación ni una promesa; los cierres suaves que lo
+        # acompañan ('Puede agendar a las 2 pm...') no deben matarlo.
         if (
             not booking_success
             and confirmation_guard_retries < 2
             and final_text
             and not _looks_like_tool_call_text(final_text)
+            and not _is_legitimate_service_listing(final_text)
             and (
                 _claims_success_without_tool(final_text, business_model)
                 or _promises_unvalidated_booking(final_text, business_model, conversation_id)
@@ -4568,7 +4625,8 @@ async def _process_impl(
         ):
             confirmation_guard_retries += 1
             logger.warning(
-                "CONFIRMATION-GUARD: el modelo afirmó éxito sin tool. text=%r", final_text[:160]
+                "CONFIRMATION-GUARD: el modelo afirmó éxito sin tool. text=%r",
+                _redact_uuids(final_text),
             )
             slots_text = _stored_slots_injection(conversation_id)
             if business_model == "retail":
@@ -4645,6 +4703,7 @@ async def _process_impl(
         final_text
         and not booking_success
         and confirmation_guard_retries >= 2
+        and not _is_legitimate_service_listing(final_text)
         and (
             _claims_success_without_tool(final_text, business_model)
             or _promises_unvalidated_booking(final_text, business_model, conversation_id)
