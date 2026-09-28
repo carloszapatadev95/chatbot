@@ -1287,6 +1287,14 @@ async def _create_appointment(
     if resp.status_code in (200, 201):
         # Slot consumido: no se puede reservar el mismo hueco dos veces en la conversación.
         consume_slot(conversation_id, datetime_start, staff_id)
+        # La reserva se CONCRETÓ: limpiar el slot cache para que una reserva NUEVA
+        # (turno posterior de la misma conversación) no sea secuestrada por el
+        # "servicio en curso" stale del agendamiento previo. Bug real E2E: tras
+        # agendar Consulta General, el cliente pidió Limpieza Dental y el LLM
+        # consultó check_availability de Limpieza, pero SERVICE-GUARD lo forzó
+        # de vuelta a Consulta (servicio cacheado) 3 veces → anti-loop
+        # "Tool-call loop detected" → fallback genérico al cliente.
+        clear_slots_cache(conversation_id)
         return {
             "done": True,
             "appointment": body,
@@ -1384,6 +1392,9 @@ async def _reschedule_or_cancel_appointment(
 
         body = _safe_json(resp)
         if resp.status_code in (200, 202, 204):
+            # Flujo de gestión terminado: resetear el "servicio en curso" para que
+            # un agendamiento NUEVO no herede el contexto stale de la cita cancelada.
+            clear_slots_cache(conversation_id)
             return {"done": True, "action": "CANCEL", "appointment": body if isinstance(body, dict) else {}}
         return _problem_from_body(resp, body, "cancel_error")
 
@@ -1413,6 +1424,9 @@ async def _reschedule_or_cancel_appointment(
     body = _safe_json(resp)
     if resp.status_code in (200, 201):
         consume_slot(conversation_id, new_start, new_staff or None)
+        # Reagendamiento concretado: limpiar el "servicio en curso" stale (mismo
+        # principio que create_appointment) para no secuestrar una reserva nueva.
+        clear_slots_cache(conversation_id)
         return {
             "done": True,
             "action": "RESCHEDULE",

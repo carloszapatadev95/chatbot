@@ -2790,7 +2790,11 @@ def _strip_accent(text: str) -> str:
     )
 
 
-def _explicit_service_change_request(message: str | None, conversation_id: str = None) -> bool:
+def _explicit_service_change_request(
+    message: str | None,
+    conversation_id: str = None,
+    recent_user_messages: list[str] | None = None,
+) -> bool:
     """True si el mensaje del CLIENTE pide explícitamente OTRO servicio (no el
     que está en curso). Señales:
       1. Frases de cambio explícito de servicio ('quiero ver el otro servicio',
@@ -2798,22 +2802,35 @@ def _explicit_service_change_request(message: str | None, conversation_id: str =
       2. El mensaje menciona por NOMBRE un servicio distinto del cacheado
          (cotejado contra get_services_and_staff real).
     Si el mensaje solo pide ver horarios/disponibilidad ('qué horarios te
-    quedan', 'hay disponibilidad') NO es un cambio de servicio."""
-    text = (message or "").strip()
-    if not text:
-        return False
-    if _SERVICE_CHANGE_INTENT_RE.search(text):
-        return True
-    # Cotejar por nombre contra los servicios reales conocidos
-    stored = get_stored_slots(conversation_id) if conversation_id else None
-    current_sid = (stored or {}).get("service_id")
-    norm = _strip_accent(text).lower()
-    for svc in get_cached_services(conversation_id):
-        name = _strip_accent(str(svc.get("name") or "")).lower()
-        if not name or len(name) < 3:
+    quedan', 'hay disponibilidad') NO es un cambio de servicio.
+
+    `recent_user_messages`: últimos ~3 turnos USER recientes de la misma
+    conversación. Se evalúan junto al mensaje actual para cubrir el caso donde
+    el cliente cambió de servicio explícitamente en un turno previo ("deseo una
+    limpieza dental") y el turno actual solo aporta la fecha ("para hoy en la
+    tarde") — el LLM consulta el servicio NUEVO y el guard NO debe forzarlo de
+    vuelta al servicio stale."""
+    candidates: list[str] = []
+    if recent_user_messages:
+        candidates.extend(recent_user_messages)
+    candidates.append(message or "")
+
+    for raw in candidates:
+        text = (raw or "").strip()
+        if not text:
             continue
-        if name in norm and str(svc.get("id")) != str(current_sid):
+        if _SERVICE_CHANGE_INTENT_RE.search(text):
             return True
+        # Cotejar por nombre contra los servicios reales conocidos
+        stored = get_stored_slots(conversation_id) if conversation_id else None
+        current_sid = (stored or {}).get("service_id")
+        norm = _strip_accent(text).lower()
+        for svc in get_cached_services(conversation_id):
+            name = _strip_accent(str(svc.get("name") or "")).lower()
+            if not name or len(name) < 3:
+                continue
+            if name in norm and str(svc.get("id")) != str(current_sid):
+                return True
     return False
 
 
@@ -2822,10 +2839,12 @@ def _enforce_service_continuity(
     args: dict[str, Any],
     message: str | None,
     reminder_pending: bool = False,
+    recent_user_messages: list[str] | None = None,
 ) -> dict[str, Any]:
     """Corrige una llamada a check_availability para que re-consulte el MISMO
     servicio que el cliente tenía en curso (service_id/staff_id del cache de
-    slots), salvo que el cliente pida explícitamente otro servicio.
+    slots), salvo que el cliente pida explícitamente otro servicio (mensaje
+    actual o turnos USER recientes de la conversación).
 
     Devuelve los args posiblemente reescritos. No aplica (deja args intactos)
     si: no hay conversación, es flujo de recordatorio, no hay servicio cacheado,
@@ -2839,7 +2858,7 @@ def _enforce_service_continuity(
     new_sid = str(args.get("service_id") or "").strip()
     if not new_sid or new_sid == current_sid:
         return args
-    if _explicit_service_change_request(message, conversation_id):
+    if _explicit_service_change_request(message, conversation_id, recent_user_messages):
         return args
     logger.warning(
         "SERVICE-GUARD: check_availability intentó cambiar de servicio "
@@ -4445,8 +4464,19 @@ async def _process_impl(
                 # te quedan" y el LLM NO debe saltar de "Reparación de Frenos" a
                 # "Cambio de Aceite".
                 if tool_name == "check_availability":
+                    # Los últimos ~3 turnos USER de la conversación: si el cliente
+                    # cambió de servicio explícitamente en un turno previo (p.ej.
+                    # "deseo una limpieza dental") y el turno actual solo aporta la
+                    # fecha ("para hoy en la tarde"), el guard NO debe forzar el
+                    # servicio stale de vuelta (bug real E2E: fallback doble).
+                    recent_user_msgs = [
+                        h.get("content")
+                        for h in history
+                        if h.get("role") == "user" and h.get("content")
+                    ][-3:]
                     tool_args = _enforce_service_continuity(
-                        conversation_id, tool_args, message, reminder_pending
+                        conversation_id, tool_args, message, reminder_pending,
+                        recent_user_messages=recent_user_msgs,
                     )
                     tc["arguments"] = tool_args
 
