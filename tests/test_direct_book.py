@@ -456,3 +456,113 @@ def test_direct_book_out_of_range_index_skips(monkeypatch):
         tenant_tz="UTC",
         http_client=None,
     )) is None
+
+
+# ---------------------------------------------------------------------------
+# CASO-06 Fase 2 — seña ONLINE (Stripe): la cita queda PENDING_PAYMENT y el
+# reply de éxito entrega el payment_link del checkout (nunca UUIDs). La
+# confirmación llega después por webhook, sin intervención del agente.
+# ---------------------------------------------------------------------------
+
+
+def test_direct_book_online_pending_payment_entrega_link(monkeypatch):
+    _seed_slots()
+    executed: dict = {}
+
+    async def fake_execute(*args, **kwargs):
+        executed["args"] = dict(args[1])
+        return {
+            "result": {
+                "done": True,
+                "appointment_id": "appt-online-1",
+                "booking_code": "112233",
+                "appointment": {
+                    "id": "appt-online-1",
+                    "status": "PENDING_PAYMENT",
+                    "payment_link": "https://checkout.stripe.com/pay/cs_test_abc",
+                    "payment": {
+                        "status": "PENDING",
+                        "amount": 15.0,
+                        "currency": "USD",
+                        "instructions": None,
+                    },
+                },
+            },
+            "duration_ms": 12,
+            "error": None,
+        }
+
+    from app import agent
+
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+
+    out = asyncio.run(agent._try_direct_book(
+        message="1",
+        tenant_id=TENANT,
+        customer_phone="584245791021",
+        customer_id="cust-1",
+        context=[{"role": "user", "content": "quiero agendar una cita"}],
+        conversation_id=CONV,
+        business_model="services",
+        tenant_tz="UTC",
+        http_client=None,
+    ))
+
+    assert out is not None
+    assert out["booking_success"] is True
+    # El enlace del checkout se entrega VERBATIM (es el que generó Laravel).
+    assert "https://checkout.stripe.com/pay/cs_test_abc" in out["reply"]
+    assert "Código de cita: 112233" in out["reply"]
+    assert "seña de 15.0 USD" in out["reply"]
+    assert "se confirma automáticamente" in out["reply"]
+    # Jamás se expone el UUID de la cita.
+    assert "appt-online-1" not in out["reply"]
+    # La confirmación NO se reporta como hecha (booking_success es solo la
+    # reserva; el pago queda en curso y el webhook la confirmará).
+    assert out["booking_success"] is True
+
+
+def test_direct_book_online_sin_payment_link_falla_a_local(monkeypatch):
+    """PENDING_PAYMENT sin payment_link (checkout online falló en Laravel y el
+    provider local tampoco dio instrucciones) → el reply NO inventa un enlace:
+    cae al texto genérico de éxito."""
+
+    _seed_slots()
+
+    async def fake_execute(*args, **kwargs):
+        return {
+            "result": {
+                "done": True,
+                "appointment_id": "appt-2",
+                "booking_code": "445566",
+                "appointment": {
+                    "id": "appt-2",
+                    "status": "PENDING_PAYMENT",
+                    "payment_link": None,
+                    "payment": None,
+                },
+            },
+            "duration_ms": 12,
+            "error": None,
+        }
+
+    from app import agent
+
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+
+    out = asyncio.run(agent._try_direct_book(
+        message="1",
+        tenant_id=TENANT,
+        customer_phone="584245791021",
+        customer_id="cust-1",
+        context=None,
+        conversation_id=CONV,
+        business_model="services",
+        tenant_tz="UTC",
+        http_client=None,
+    ))
+
+    assert out is not None
+    assert "checkout.stripe.com" not in out["reply"]
+    assert "seña" not in out["reply"]
+    assert "Código de cita: 445566" in out["reply"]

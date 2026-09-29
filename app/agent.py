@@ -2450,6 +2450,31 @@ async def _try_direct_book(
             True,
         )
 
+    # CASO-06 Fase 2 — proveedor ONLINE (Stripe): la cita quedó PENDING_PAYMENT
+    # y Laravel expuso el enlace de checkout en payment_link (body completo
+    # incluido en `appointment`). El cliente paga SOLO (sin referencia manual):
+    # el webhook confirma y la cita pasa a CONFIRMED automáticamente. El reply
+    # entrega el enlace; jamás un UUID (login: Código de cita o nada).
+    pending_online = (
+        isinstance(appt, dict)
+        and appt.get("status") == "PENDING_PAYMENT"
+        and bool(appt.get("payment_link"))
+    )
+    if pending_online:
+        url = appt["payment_link"]
+        amount_str = ""
+        if isinstance(payment, dict):
+            amount_str = f" de {payment.get('amount', '')} {payment.get('currency', '')}"
+        return _response(
+            f"¡Listo! ✅ Tu cita quedó agendada para las {time_str}. {id_part}\n\n"
+            f"💰 Para reservar tu horario se requiere una seña{amount_str}:\n"
+            f"🔗 Paga aquí: {url}\n\n"
+            "Al completar el pago tu cita se confirma automáticamente. "
+            "Para cancelarla dentro de las próximas 24 horas, dime 'cancelar cita'.\n\n"
+            "¿Necesitas algo más?",
+            True,
+        )
+
     return _response(
         f"¡Listo! ✅ Tu cita quedó agendada para las {time_str}. {id_part}¿Necesitas algo más?",
         True,
