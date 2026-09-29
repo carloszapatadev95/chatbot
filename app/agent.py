@@ -2426,10 +2426,159 @@ async def _try_direct_book(
     else:
         # Sin código no se expone el UUID (el cliente nunca debe verlo).
         id_part = ""
+
+    # CASO-06 Fase 1 — si la cita quedó PENDING_PAYMENT (seña requerida), el
+    # reply de éxito incluye las INSTRUCCIONES de pago del proveedor local y el
+    # pedido de confirmar con la referencia. Con require_deposit=false el texto
+    # original se conserva EXACTO (regresión cero para los tests existentes).
+    payment = appt.get("payment") if isinstance(appt, dict) else None
+    pending_local = (
+        isinstance(payment, dict)
+        and payment.get("status") == "PENDING"
+        and bool(payment.get("instructions"))
+    )
+    if pending_local:
+        return _response(
+            f"¡Listo! ✅ Tu cita quedó agendada para las {time_str}. {id_part}\n\n"
+            "💰 Para reservar tu horario se requiere una seña de "
+            f"{payment.get('amount', '')} {payment.get('currency', '')}:\n"
+            + "\n".join(f"• {line}" for line in payment["instructions"])
+            + "\n\nCuando hagas el pago, escríbeme la REFERENCIA del comprobante "
+              "(los últimos 6 dígitos) para registrarla y que el negocio la "
+              "verifique. Para cancelar este horario dentro de las próximas 24 "
+              "horas, dime 'cancelar cita'.\n\n¿Necesitas algo más?",
+            True,
+        )
+
     return _response(
         f"¡Listo! ✅ Tu cita quedó agendada para las {time_str}. {id_part}¿Necesitas algo más?",
         True,
     )
+
+
+# ---------------------------------------------------------------------------
+# CASO-06 Fase 1 — Confirmación determinista de pago de seña (provider local)
+# ---------------------------------------------------------------------------
+# El cliente agendó una cita que requirió seña (PENDING_PAYMENT) y el agente le
+# entregó las instrucciones + pidió la REFERENCIA del comprobante. Cuando en un
+# turno posterior el cliente dice que ya pagó y da la referencia (últimos dígitos
+# del comprobante), este interceptor registra el pago SOLO con datos reales:
+# POST /customers/{customer_id}/payments/confirm (resuelve la última cita
+# PENDING_PAYMENT del cliente y su payment PENDING; nunca se exponen UUIDs al
+# LLM). NO cobra nada: deja verification_status=PENDING para que el negocio
+# verifique en el panel (PAID + cita CONFIRMED + WhatsApp ✅).
+#
+# Guards: solo teléfonos/negocios con business_model agendable (services/hybrid
+# — es una cita), fuera de slot_pending/reminder_pending, y requieren intención
+# de pago + referencia numérica. Fail-open: cualquier duda devuelve None y el
+# LLM procesa (la intención de pago sin referencia es ambigua; get_lines de la
+# tool confirm_payment pide el dato).
+_PAYMENT_CONFIRM_INTENT_RE = re.compile(
+    r"\b(?:"
+    r"pagu(?:[eé])?(?!\w)"
+    r"|ya\s+(?:lo\s+)?pagu(?:[eé])?(?!\w)"
+    r"|hice\s+(?:el|un)?\s*pago"
+    r"|he\s+(?:realizado|hecho)\s+el\s+pago"
+    r"|pago\s+(?:hecho|realizado|enviado|listo|completado)"
+    r"|complet[ée]\s*(?:el|mi)?\s*pago"
+    r"|realiz[ée]\s*(?:el|mi)?\s*pago"
+    r"|transfer(?:í|i|encia|ir)?(?!\w)"
+    r"|transfier\w+(?!\w)"
+    r"|deposit[ée]?(?!\w)"
+    r"|abon[ée]?(?!\w)"
+    r"|consign[ée]?(?!\w)"
+    r"|confirm(?:é|o|ado)\s+(?:el|mi)?\s*pago"
+    r"|comprobante"
+    r"|referencia\s*(?:del\s+)?pago"
+    r")\b",
+    re.IGNORECASE,
+)
+_REFERENCE_DIGITS_RE = re.compile(r"(?<!\d)(\d{6,16})(?!\d)")
+
+
+async def _try_payment_confirm(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+    business_model: str,
+    http_client: httpx.AsyncClient,
+    reminder_pending: bool = False,
+) -> dict | None:
+    """Registra la referencia de la seña si el cliente dice que ya pagó.
+
+    Solo dispara cuando el mensaje combina intención de pago + una referencia
+    numérica (los últimos 6-16 dígitos del comprobante). Devuelve None si no
+    aplica, si no hay cita pendiente de pago real (el LLM explica con datos de
+    get_customer_appointments) o ante cualquier error (fail-open)."""
+    if business_model not in ("services", "hybrid") or reminder_pending:
+        return None
+    text = (message or "").strip()
+    if not text or not _PAYMENT_CONFIRM_INTENT_RE.search(text):
+        return None
+    ref_match = _REFERENCE_DIGITS_RE.search(text)
+    if not ref_match:
+        return None
+    reference = ref_match.group(1)
+
+    args: dict[str, Any] = {"reference": reference}
+    method = _extract_payment_method(text)
+    if method:
+        args["payment_method"] = method
+
+    tool_result = await execute_tool(
+        "confirm_payment",
+        args,
+        tenant_id,
+        http_client,
+        customer_phone,
+        customer_id,
+        conversation_id,
+    )
+    result = tool_result.get("result") or {}
+    tool_error = tool_result.get("error")
+    trace = [{
+        "tool": "confirm_payment",
+        "arguments": {"reference": reference},
+        "result": result,
+        "duration_ms": tool_result.get("duration_ms", 0),
+    }]
+
+    def _response(reply: str, success: bool) -> dict:
+        return {
+            "reply": reply,
+            "tool_calls": trace,
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": success,
+            "reminder_action": None,
+        }
+
+    if tool_error or not (isinstance(result, dict) and result.get("done")):
+        code = (result.get("error") or {}).get("code") if isinstance(result, dict) else None
+        if code in ("no_pending_payment", "payment_not_pending"):
+            # Sin cita pendiente de pago real o el payment ya no está PENDING:
+            # no inventar nada — el LLM consulta y responde con datos reales.
+            return None
+        logger.warning("Payment confirm interceptor error: %s", tool_error or result)
+        return None
+
+    code = result.get("booking_code") or ""
+    method_label = " (" + dict(
+        PAGO_MOVIL="Pago Móvil", ZELLE="Zelle", TRANSFERENCIA="transferencia",
+        EFECTIVO="efectivo",
+    ).get((args.get("payment_method") or "").upper(), "") + ")" if args.get("payment_method") else ""
+    reply = (
+        f"¡Perfecto! ✅ Registramos la referencia {reference} de tu pago de seña"
+        f"{method_label} para {'la cita ' + code if code else 'tu cita'}. "
+        "El negocio verificará el comprobante y te confirmará la cita por aquí "
+        "en breve. ¿Necesitas algo más?"
+    )
+    return _response(reply, False)
 
 
 # ---------------------------------------------------------------------------
@@ -4193,6 +4342,38 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return direct
+
+    # CASO-06 Fase 1 — Confirmación determinista de la seña (provider local):
+    # si el cliente dice que ya pagó y da la REFERENCIA del comprobante, se
+    # registra contra su última cita PENDING_PAYMENT (POST /customers/.../
+    # payments/confirm). Solo cuando hay cita pendiente real; sin intención de
+    # pago o sin referencia → None (el LLM procesa y pide el dato si falta).
+    if (
+        not slot_pending
+        and business_model in ("services", "hybrid")
+        and not reminder_pending
+        and not retail_locked
+    ):
+        try:
+            payment_confirm = await _try_payment_confirm(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                customer_id=customer_id,
+                conversation_id=conversation_id,
+                business_model=business_model,
+                http_client=http_client,
+                reminder_pending=reminder_pending,
+            )
+        except Exception:
+            logger.warning("Payment confirm attempt failed", exc_info=True)
+            payment_confirm = None
+        if payment_confirm is not None:
+            logger.info(
+                "AHORRO_TOKEN route=payment_confirm tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return payment_confirm
 
     # Catálogo grande (Nivel A): si el tenant supera el umbral de productos
     # activos y el cliente pregunta por el catálogo COMPLETO de forma genérica

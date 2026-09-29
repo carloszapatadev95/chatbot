@@ -21,9 +21,9 @@ from app.tools import (
 )
 
 AGENT_NAMES = {
-    "services": 5,
+    "services": 6,
     "retail": 6,
-    "hybrid": 11,
+    "hybrid": 12,
 }
 
 ALL_NAMES = {
@@ -32,6 +32,7 @@ ALL_NAMES = {
     "create_appointment",
     "get_customer_appointments",
     "reschedule_or_cancel_appointment",
+    "confirm_payment",
     "search_catalog",
     "add_to_cart",
     "checkout_order",
@@ -55,6 +56,7 @@ def test_schemas_for_business_model_services_only_citas():
         "create_appointment",
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
+        "confirm_payment",
     }
     assert "search_catalog" not in names
 
@@ -329,6 +331,7 @@ async def test_services_schema_only_passed_when_services_model():
         "create_appointment",
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
+        "confirm_payment",
     }
     assert "search_catalog" not in names
     system = provider.calls[0]["system_prompt"]

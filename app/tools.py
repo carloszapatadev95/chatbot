@@ -163,6 +163,34 @@ TOOLS_SCHEMA: list[dict] = [
                     "required": ["appointment_id", "action"],
                 },
             },
+            {
+                "name": "confirm_payment",
+                "description": (
+                    "Registra el COMPROBANTE/REFERENCIA del pago de seña de la cita "
+                    "pendiente (PENDING_PAYMENT). Usa esta tool cuando el cliente diga "
+                    "que ya realizó el pago de la seña (Pago Móvil/Zelle/transferencia/ "
+                    "efectivo) y proporcione la REFERENCIA numérica del comprobante. "
+                    "SOLO aplica si la última cita del cliente está pendiente de pago; "
+                    "la referencia queda guardada para que el negocio la verifique "
+                    "manualmente. Si el cliente pregunta por lo que quedó pendiente de "
+                    "pago sin haber pagado aún, usa get_customer_appointments."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reference": {
+                            "type": "string",
+                            "description": "Referencia/comprobante del pago que dio el cliente (últimos dígitos de la referencia o código del banco).",
+                        },
+                        "payment_method": {
+                            "type": "string",
+                            "enum": ["PAGO_MOVIL", "ZELLE", "TRANSFERENCIA", "EFECTIVO"],
+                            "description": "Método de pago que el cliente dice haber usado (opcional).",
+                        },
+                    },
+                    "required": ["reference"],
+                },
+            },
             # ------------------------- MUNDO E-COMMERCE ---------------------
             {
                 "name": "search_catalog",
@@ -379,6 +407,7 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
         "create_appointment",
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
+        "confirm_payment",
     ],
     "retail": [
         "search_catalog",
@@ -395,6 +424,7 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
         "create_appointment",
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
+        "confirm_payment",
         "search_catalog",
         "add_to_cart",
         "checkout_order",
@@ -1088,6 +1118,10 @@ async def _dispatch(
         return await _reschedule_or_cancel_appointment(
             tenant_id, args, client, conversation_id, customer_phone, customer_id
         )
+    elif tool_name == "confirm_payment":
+        return await _confirm_payment(
+            tenant_id, args, client, conversation_id, customer_phone, customer_id
+        )
     elif tool_name == "search_catalog":
         return await _search_catalog(tenant_id, args, client)
     elif tool_name == "add_to_cart":
@@ -1435,6 +1469,68 @@ async def _reschedule_or_cancel_appointment(
             "status": body.get("status", "RESCHEDULED"),
         }
     return _problem_from_body(resp, body, "reschedule_error")
+
+
+async def _confirm_payment(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None,
+    customer_id: str | None,
+) -> dict:
+    """CASO-06 Fase 1 — Registra el comprobante de la seña de la cita pendiente.
+
+    El cliente dice que ya pagó y da la REFERENCIA del comprobante. Se toma la
+    ÚLTIMA cita PENDING_PAYMENT del cliente (por teléfono) y su payment PENDING:
+    se guarda reference + verification_status=PENDING para que el negocio la
+    verifique en el panel. NO cobra nada acá (provider local): solo traza.
+    """
+    reference = str(args.get("reference") or "").strip()
+    payment_method = str(args.get("payment_method") or "").strip().upper()
+    cid = str(customer_id or "me").strip()
+    phone = str(customer_phone or "").strip()
+
+    if not reference:
+        return {"error": {"code": "missing_args", "detail": "Falta la referencia del comprobante de pago."}}
+
+    payload: dict[str, Any] = {"reference": reference}
+    if payment_method:
+        payload["payment_method"] = payment_method
+
+    try:
+        resp = await client.post(
+            f"/tenants/{tenant_id}/customers/{cid}/payments/confirm",
+            params={"phone": phone} if phone else None,
+            json=payload,
+            timeout=20.0,
+        )
+    except httpx.TimeoutException:
+        logger.warning("confirm_payment timeout tenant=%s", tenant_id)
+        return {"error": {"code": "payment_timeout", "detail": "El registro del comprobante tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("confirm_payment request error: %s", exc)
+        return {"error": {"code": "payment_unreachable", "detail": "No se pudo conectar con el sistema de pagos."}}
+
+    body = _safe_json(resp)
+
+    if resp.status_code in (200, 201, 202):
+        return {
+            "done": True,
+            "payment": body.get("payment") if isinstance(body, dict) else {},
+            "appointment_id": body.get("appointment_id"),
+            "booking_code": body.get("booking_code"),
+            "verification_status": (body.get("payment") or {}).get("verification_status", "PENDING")
+            if isinstance(body, dict) else "PENDING",
+        }
+
+    code = body.get("code") if isinstance(body, dict) else None
+    detail = body.get("detail") or body.get("message") or body.get("error") or f"Error {resp.status_code}."
+    if resp.status_code == 404:
+        return {"error": {"code": "no_pending_payment", "detail": detail}}
+    if resp.status_code == 422:
+        return {"error": {"code": "payment_not_pending", "detail": detail}}
+    return {"error": {"code": code or "payment_confirm_error", "detail": detail}}
 
 
 def _problem_from_body(
