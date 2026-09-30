@@ -155,7 +155,9 @@ class AgentConfig(BaseModel):
     tenant_id: str
     agent_name: str = "Asistente"
     tone: str = "profesional y amable"
-    model_name: str = "gemini-2.0-flash-exp"
+    # El default debe seguir al modelo VIGENTE del stack (antes gemini-2.0-flash-exp,
+    # retirado de la API → cualquier caída a este default era 404 invisible).
+    model_name: str = "gemini-3.6-flash"
     temperature: float = 0.7
     max_output_tokens: int = 1024
     top_p: float = 0.95
