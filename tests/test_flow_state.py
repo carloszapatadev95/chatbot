@@ -643,3 +643,79 @@ def test_checkout_bare_name_after_confirm_flow():
     assert submitted["delivery_address"] == "PICKUP"
     clear_checkout_state(conv)
     clear_checkout_state(conv)
+
+def test_checkout_confirmacion_entrega_instrucciones_reales_de_pago():
+    """01-oct (motor local): la confirmación del pedido trae las cuentas
+    REALES del negocio (payment_instructions) — el LLM jamás las inventa."""
+    conv = "conv-instr"
+    _with_cart(conv)
+    client = AsyncMock(spec=httpx.AsyncClient)
+    resp = MagicMock()
+    resp.status_code = 201
+    resp.json.return_value = {
+        "id": "order-uuid-9",
+        "order_id": "ORD-9",
+        "order_number": "ORD-9911",
+        "status": "PENDING",
+        "total": 66.0,
+        "payment_instructions": [
+            "Pago Móvil: 04241110000 (C.I. V-111) · Banesco (0134)",
+            "Monto exacto a pagar: Bs 6.600,00 (tasa BCV del 2026-10-01)",
+        ],
+    }
+    client.post.return_value = resp
+
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="confirmar pago movil",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=[{"role": "user", "content": "soy Juan Pérez"}],
+            conversation_id=conv,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=client,
+        )
+    )
+
+    assert result is not None and result["order_completed"] is True
+    reply = result["reply"]
+    assert "04241110000" in reply
+    assert "Banesco (0134)" in reply
+    assert "Bs 6.600,00" in reply
+    assert "Envíame la referencia" in reply
+
+
+def test_checkout_efectivo_en_tienda_no_muestra_cuentas():
+    """PICKUP+EFECTIVO: no hay cuenta bancaria que mostrar (paga en tienda)."""
+    conv = "conv-cash"
+    _with_cart(conv)
+    client = AsyncMock(spec=httpx.AsyncClient)
+    resp = MagicMock()
+    resp.status_code = 201
+    resp.json.return_value = {
+        "order_id": "ORD-2",
+        "order_number": "ORD-9922",
+        "status": "PENDING",
+        "total": 66.0,
+        "payment_instructions": ["Efectivo / depósito en tienda", "Pago Móvil: 04241110000"],
+    }
+    client.post.return_value = resp
+
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="confirmar, pago en efectivo",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=[{"role": "user", "content": "me llamo Juan Pérez"}],
+            conversation_id=conv,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=client,
+        )
+    )
+
+    assert result is not None and result["order_completed"] is True
+    assert "04241110000" not in result["reply"]

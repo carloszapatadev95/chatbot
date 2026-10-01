@@ -1352,6 +1352,26 @@ async def _try_checkout_confirmation(
     entrega = "Retiro en el local (PICKUP)." if delivery == "PICKUP" else "Envío a domicilio."
     clear_checkout_state(conversation_id)
     code_line = f"Código de pedido: {order_number}\n" if order_number else ""
+
+    # Motor Local Venezuela (01-oct): el pedido YA lleva las líneas de pago
+    # del negocio (cuentas reales del tenant + Bs congelados a tasa BCV del
+    # checkout). Antes el cliente las recibía tarde y el LLM podía inventar
+    # números; ahora se entregan como parte de la confirmación — o la "¿cómo
+    # pago?" posterior las consulta al mismo endpoint. EFECTIVO con retiro en
+    # tienda no necesita cuenta bancaria: no se agrega el bloque.
+    payment_block = ""
+    order_data = result.get("order") if isinstance(result, dict) else {}
+    order_data = order_data if isinstance(order_data, dict) else {}
+    raw_lines = order_data.get("payment_instructions")
+    if isinstance(raw_lines, list):
+        lines = [str(line) for line in raw_lines if str(line).strip()]
+        if payment != "EFECTIVO" and lines:
+            payment_block = (
+                "\n💳 Para pagar tu pedido:\n"
+                + "\n".join(f"• {line}" for line in lines)
+                + "\nEnvíame la referencia del comprobante por este medio."
+            )
+
     expiry_note = (
         "⏳ Tu pedido queda PENDIENTE hasta que confirmes el pago. Si no lo confirmas "
         "en 24 horas se cancela automáticamente."
@@ -1361,6 +1381,7 @@ async def _try_checkout_confirmation(
         f"¡Listo! ¡Pedido confirmado! ✅\n{_cart_lines(cart)}\n"
         f"{code_line}"
         f"Total: ${_as_float(order_total, total):.2f} — Pago: {payment}. {entrega}\n"
+        + (f"{payment_block}\n" if payment_block else "")
         + (f"{expiry_note}\n" if expiry_note else "")
         + f"¿En qué más puedo ayudarte?",
         order_done=True,
