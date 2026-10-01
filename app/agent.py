@@ -625,6 +625,20 @@ _ORDER_HISTORY_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Consulta libre de métodos de pago (el cliente pregunta CÓMO PAGAR sin cita ni
+# pedido en curso). Determinista: NUNCA inventar datos; solo se responde con
+# tenants.config.payment_methods reales desde Laravel.
+_PAYMENT_INFO_QUERY_RE = re.compile(
+    r"\b(?:c[oó]mo\s+(?:les|los|os|puedo|hago\s+para)?\s*pag(?:o|ar)|"
+    r"m[eé]todos?\s+de\s+pago|datos\s+(?:del|para)\s*pag|"
+    r"pago\s+m[oó]vil|formas?\s+de\s+pago|datos\s+bancarios|"
+    r"a\s+qu[eé]\s+(?:cuenta|banco|n[uú]mero|zelle)|"
+    r"(?:qué|que)\s+banco\s+(?:son|tienen|usan|usáis)|"
+    r"(?:d[oó]nde|c[oó]mo)\s+(?:les|os|le)\s+pago|"
+    r"puedo\s+pagar|quiero\s+pagar(?:te|les|$))\b",
+    re.IGNORECASE,
+)
+
 # Pronombres/anáforas que referencian el último pedido mencionado en la
 # conversación: "cancélalo", "muéstramelo", "¿la puedo cancelar?", "¿cuánto era?".
 # Si el mensaje matchea y hay un código ORD cacheado para esta conversación,
@@ -4029,6 +4043,69 @@ def _faq_context_section(entry: dict) -> str:
     )
 
 
+async def _try_payment_methods_info(
+    message: str,
+    tenant_id: str,
+    business_model: str,
+    http_client: httpx.AsyncClient,
+    conversation_id: str | None,
+    reminder_pending: bool = False,
+) -> dict | None:
+    """Shortcut determinista: el cliente pregunta CÓMO PAGAR por WhatsApp.
+
+    Responde con los métodos REALES del negocio (cuentas de tenants.config.
+    payment_methods) desde Laravel — sin LLM, sin inventar nada, con cache de
+    la configuración (la misma TTL de slots). Si el negocio no tiene métodos
+    configurados NO dispara (fail-open para que el LLM pida aclaración).
+
+    Buena práctica (razón de existir): es la única forma del cliente de
+    ver las cuentas SIN cita ni pedido activo en curso (con cita/pedido el
+    pago llega en las instrucciones del motor de seña)."""
+    if reminder_pending:
+        return None
+    text = (message or "").strip()
+    if not text or not _PAYMENT_INFO_QUERY_RE.search(text):
+        return None
+    # El cliente con carrito listo está en flujo de compra: NO secuestrar con
+    # una respuesta informativa (su flujo es el checkout determinista).
+    try:
+        from .tools import get_cart_cache  # evita import cíclico al inicio
+
+        cart = get_cart_cache(conversation_id)
+    except Exception:
+        cart = None
+    if cart and (cart.get("items") or cart.get("customer_ready")):
+        return None
+
+    try:
+        resp = await http_client.get(
+            f"/tenants/{tenant_id}/payment-methods", timeout=12.0
+        )
+    except Exception as exc:
+        logger.warning("payment-methods info falló (%s), se deja al LLM", exc)
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    instructions = data.get("instructions") or []
+    if not instructions:
+        return None
+
+    business_name = str(data.get("business_name") or "el negocio")
+    lines = "\n".join(f"• {line}" for line in instructions)
+    return _shortcut_response(
+        f"💳 *Estos son los métodos de pago de {business_name}:*\n{lines}\n\n"
+        "Cuando pagues, envíame la referencia (o los últimos 6 dígitos si es por Pago Móvil) "
+        "para registrar tu pago. ¿Algo más?",
+        conversation_id,
+    )
+
+
 async def _try_faq_rag(
     message: str | None,
     tenant_id: str,
@@ -4457,6 +4534,30 @@ async def _process_impl(
                 faq_route, tenant_id, conversation_id,
             )
             return faq_reply
+
+    # Métodos de pago del negocio (01-oct): "¿cómo les pago?" → responde con
+    # las cuentas REALES del tenant (tenants.config.payment_methods) vía el
+    # endpoint /tenants/{id}/payment-methods, sin LLM. No roba el checkout de
+    # compra activa (carrito) ni flujos transaccionales.
+    if not slot_pending and not reminder_pending:
+        try:
+            pay_info = await _try_payment_methods_info(
+                message=message,
+                tenant_id=tenant_id,
+                business_model=business_model,
+                http_client=http_client,
+                conversation_id=conversation_id,
+                reminder_pending=reminder_pending,
+            )
+        except Exception:
+            logger.warning("payment-methods shortcut failed (fail-open)", exc_info=True)
+            pay_info = None
+        if pay_info is not None:
+            logger.info(
+                "AHORRO_TOKEN route=payment_methods_info tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return pay_info
 
     # ------------------------------------------------------------------
     # CASO-10 — FAQ RAG por tenant: base de conocimientos (faq_entries +
