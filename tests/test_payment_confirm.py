@@ -161,12 +161,36 @@ async def test_payment_ya_paid_devuelve_none_fail_open():
 
 
 @pytest.mark.asyncio
-async def test_retail_no_aplica_el_interceptor():
-    client = MagicMock(spec=httpx.AsyncClient)
-    assert await _try_payment_confirm(
-        "ya pagué, refer 123456", "inv-1", "+1", None, "cv", "retail", client,
-    ) is None
-    client.post.assert_not_called()
+async def test_retail_si_aplica_el_interceptor_para_pedido_tienda():
+    """Motor local global (01-oct): retail entra igual — la orden de la tienda
+    entra al ledger `payments` (anti-fraude igual que las citas). Antes este
+    mismo caso devolvía None y el LLM inventaba la confirmaci´on al cliente."""
+    client = _client_ok({
+        "done": True,
+        "payment": {"reference": "9874652", "verification_status": "PENDING", "status": "PENDING"},
+        "appointment_id": None,
+        "booking_code": None,
+    })
+    result = await _try_payment_confirm(
+        "ya pagué, ref 9874652", "inv-1", "+1", None, "cv", "retail", client,
+    )
+    assert result is not None
+    assert "9874652" in result["reply"]
+
+
+@pytest.mark.asyncio
+async def test_referencia_desnuda_con_pago_pendiente_registra():
+    """Cliente pega solo los dígitos cuando acaba de comprar: a tientas el
+    agente preguntaba y el LLM improvisaba. Ahora el atajo registra directo."""
+    client = _client_ok({
+        "done": True,
+        "payment": {"reference": "231456", "verification_status": "PENDING", "status": "PENDING"},
+    })
+    result = await _try_payment_confirm(
+        "231456", "inv-1", "+58", None, "cv", "retail", client,
+    )
+    assert result is not None
+    client.post.assert_called_once()
 
 
 @pytest.mark.asyncio

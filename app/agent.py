@@ -2528,11 +2528,11 @@ async def _try_direct_book(
 # LLM). NO cobra nada: deja verification_status=PENDING para que el negocio
 # verifique en el panel (PAID + cita CONFIRMED + WhatsApp ✅).
 #
-# Guards: solo teléfonos/negocios con business_model agendable (services/hybrid
-# — es una cita), fuera de slot_pending/reminder_pending, y requieren intención
-# de pago + referencia numérica. Fail-open: cualquier duda devuelve None y el
-# LLM procesa (la intención de pago sin referencia es ambigua; get_lines de la
-# tool confirm_payment pide el dato).
+# Guards: fuera de slot_pending/reminder_pending, e intención de pago +
+# referencia numérica (servicios/hybrid = seña de cita; retail = pedido tienda,
+# conocido por el ledger de la BD — no importa el rubro). Fail-open: CUALQUIER
+# duda devuelve None y el LLM procesa (la intención de pago sin referencia es
+# ambigua; la respuesta confusa nunca puede llegar al cliente).
 _PAYMENT_CONFIRM_INTENT_RE = re.compile(
     r"\b(?:"
     r"pagu(?:[eé])?(?!\w)"
@@ -2572,10 +2572,21 @@ async def _try_payment_confirm(
     numérica (los últimos 6-16 dígitos del comprobante). Devuelve None si no
     aplica, si no hay cita pendiente de pago real (el LLM explica con datos de
     get_customer_appointments) o ante cualquier error (fail-open)."""
-    if business_model not in ("services", "hybrid") or reminder_pending:
+    # Cualquier rubro (aseguramiento CASO-06 + pedidos tienda 01-oct): el
+    # confirm de señas anda en services/hybrid; el de pedidos (post-motor) lo
+    # usa retail igual — el POST de Laravel decide por teléfono si el cliente
+    # tiene algo pendiente, y el anti-fraude cierra desde la tabla payments.
+    if reminder_pending:
         return None
     text = (message or "").strip()
-    if not text or not _PAYMENT_CONFIRM_INTENT_RE.search(text):
+    if not text:
+        return None
+
+    # Flujo nuevo: no-clock-until-payment-reportedbloque sólo si el mensaje es
+    # casi puro dígito (ref. pegada suelta) y hay chance de pago abierto. Sin
+    # contexto claro (el gobierno del interlocutor), el LLM procesa.
+    is_bare_reference = bool(re.match(r"^\D{0,3}\d{4,16}\D{0,2}$", text))
+    if not _PAYMENT_CONFIRM_INTENT_RE.search(text) and not is_bare_reference:
         return None
     ref_match = _REFERENCE_DIGITS_RE.search(text)
     if not ref_match:
