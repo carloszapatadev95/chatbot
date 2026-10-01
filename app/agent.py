@@ -2643,11 +2643,24 @@ async def _try_payment_confirm(
         PAGO_MOVIL="Pago Móvil", ZELLE="Zelle", TRANSFERENCIA="transferencia",
         EFECTIVO="efectivo",
     ).get((args.get("payment_method") or "").upper(), "") + ")" if args.get("payment_method") else ""
+    purpose = (result.get("payment") or {}).get("purpose")
+    is_order = purpose == "order" or (
+        not (result.get("appointment_id") or (result.get("payment") or {}).get("appointment_id"))
+    )
+
+    if is_order:
+        subject = "para tu pedido" + (f" *{code}*" if code else "")
+        cierre = "El negocio verificará el comprobante y te avisará por aquí en breve."
+    else:
+        subject = "tu pago de seña para la cita"
+        if code:
+            subject = f"tu pago de seña para la cita {code}"
+        cierre = "El negocio verificará el comprobante y te confirmará la cita por aquí en breve."
+
     reply = (
-        f"¡Perfecto! ✅ Registramos la referencia {reference} de tu pago de seña"
-        f"{method_label} para {'la cita ' + code if code else 'tu cita'}. "
-        "El negocio verificará el comprobante y te confirmará la cita por aquí "
-        "en breve. ¿Necesitas algo más?"
+        "¡Perfecto! ✅ Registramos la referencia " + reference
+        + method_label + " " + subject + ". "
+        + cierre + " ¿Necesitas algo más?"
     )
     return _response(reply, False)
 
@@ -4477,14 +4490,13 @@ async def _process_impl(
             )
             return direct
 
-    # CASO-06 Fase 1 — Confirmación determinista de la seña (provider local):
-    # si el cliente dice que ya pagó y da la REFERENCIA del comprobante, se
-    # registra contra su última cita PENDING_PAYMENT (POST /customers/.../
-    # payments/confirm). Solo cuando hay cita pendiente real; sin intención de
-    # pago o sin referencia → None (el LLM procesa y pide el dato si falta).
+    # Motor local global (CASO-06 Fase 2 + órdenes retail 01-oct): el confirm
+    # corre para TODOS los rubros. En servicios/hybrid la referencia aterriza
+    # en la última cita PENDING_PAYMENT; en retail laravel la rutea al pedido
+    # via (tenant, teléfono). Bare-digits "231456" = intent descubierto por el
+    # flujo recién cerrado; si no hay pago abierto → el shortcut devuelve None.
     if (
         not slot_pending
-        and business_model in ("services", "hybrid")
         and not reminder_pending
         and not retail_locked
     ):
