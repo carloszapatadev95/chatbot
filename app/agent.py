@@ -621,7 +621,7 @@ _ORDER_REMOVE_VERB_RE = re.compile(
 _ORDER_HISTORY_QUERY_RE = re.compile(
     r"\b(?:qu[eé]\s+pedido\s+teng\w+|mis\s+(?:compras?|pedidos?)|c[oó]mo\s+va\s+mi\s+pedido|"
     r"estad\w+\s+(?:de\s+)?mi\s+pedido|mi\s+pedid\w+|d[oó]nde\s+est[aá]\s+mi\s+pedido|"
-    r"tengo\s+alg[uú]n\s+pedido|mis\s+órdenes|consult\w+\s+mi\s+pedido)\b",
+    r"tengo\s+alg[uú]n\s+pedido|mis\s+[oó]rdenes?|consult\w+\s+mi\s+pedido)\b",
     re.IGNORECASE,
 )
 
@@ -752,13 +752,35 @@ async def _orders_by_phone_reply(
     if not orders:
         return _resp("Aún no tienes pedidos en esta tienda. ¿Te ayudo a armar uno?")
 
+    # Ventana de pago real (08-oct-2026): una orden PENDING cuyo expires_at ya
+    # pasó NO se presenta como "pendiente" — se marca Vencido en el badge. El
+    # LLM, al listar por su cuenta (el regex no cazaba "mis ordenes" sin
+    # tilde), dijo "siguen vigentes en su plazo de 24 horas" con órdenes
+    # vencidas desde el 02-oct; ahora el dato sale del expires_at REAL.
+    def _is_expired(o: dict) -> bool:
+        if (str(o.get("status") or "")).upper() != "PENDING":
+            return False
+        return _order_expiry_label(o.get("expires_at"), tenant_tz).startswith("expiró")
+
+    def _badge_of(o: dict) -> str:
+        if _is_expired(o):
+            return "❌ Vencido (plazo de pago expirado)"
+        return _status_badge(o.get("status") or "PENDING")
+
+    def _expiry_of(o: dict) -> str:
+        if (str(o.get("status") or "")).upper() != "PENDING" or _is_expired(o):
+            return ""
+        label = _order_expiry_label(o.get("expires_at"), tenant_tz)
+        return f"\n   ⏳ {label}" if label else ""
+
     if len(orders) == 1:
         o = orders[0]
         line = (
-            f"📦 {o.get('order_number')} — {_status_badge(o.get('status') or 'PENDING')}\n"
+            f"📦 {o.get('order_number')} — {_badge_of(o)}\n"
             f"{_order_items_lines(o)}\n"
             f"Total: ${_as_float(o.get('total'), 0.0):.2f} — Pago: {o.get('payment_method')}. "
             f"{'Retiro en el local' if o.get('fulfillment_type') == 'PICKUP' else 'Envío a domicilio'}."
+            f"{_expiry_of(o)}"
         )
         return _resp(f"Tienes 1 pedido:\n\n{line}\n\n¿Deseas consultarlo, modificarlo o cancelarlo?")
 
@@ -769,8 +791,9 @@ async def _orders_by_phone_reply(
             for it in (o.get("items") or [])[:3]
         )
         lines.append(
-            f"{i}. {o.get('order_number')} — {_status_badge(o.get('status') or 'PENDING')} — "
+            f"{i}. {o.get('order_number')} — {_badge_of(o)} — "
             f"${_as_float(o.get('total'), 0.0):.2f} ({items_txt})"
+            f"{_expiry_of(o)}"
         )
     return _resp(
         f"Tus pedidos ({result.get('total', len(orders))}):\n\n"

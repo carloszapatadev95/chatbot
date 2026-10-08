@@ -1808,6 +1808,37 @@ def _order_problem_response(
     }
 
 
+def _payment_window_label(expires_at: Any, status: Any) -> str:
+    """Ventana de pago YA calculada para que el LLM la repita, nunca la invente.
+
+    Regla viva 08-oct-2026: el modelo respondió 'siguen vigentes dentro de su
+    plazo de 24 horas (no vencidos)' con órdenes cuyo expires_at era 2026-10-02
+    (6 días vencidas). Con la etiqueta precalculada el dato es imposible de
+    ignorar: 'VENCIDO hace N días' vs 'Vigente: vence en Nh'."""
+    if str(status or "").upper() != "PENDING" or not expires_at:
+        return ""
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        seconds = (dt - datetime.now(timezone.utc)).total_seconds()
+    except (TypeError, ValueError):
+        return ""
+    if seconds <= 0:
+        days = int((-seconds) // 86400)
+        if days >= 1:
+            return (
+                f"VENCIDO hace {days} día(s): el plazo de pago expiró y la orden "
+                "debía cancelarse automáticamente — verificar estado real antes de ofrecerla"
+            )
+        return f"VENCIDO hace ~{max(1, int((-seconds) // 3600))}h: cancelación automática pendiente"
+    if seconds >= 86400:
+        return f"Vigente: vence en ~{int(seconds // 86400)} día(s)"
+    return f"Vigente: vence en ~{max(1, int(seconds // 3600))}h"
+
+
 def _order_summary(data: dict[str, Any]) -> dict[str, Any]:
     """Proyección amable de una orden: evita exponer ids internos al cliente.
     El consumo real (logs del agente) sí tiene la orden cruda via `order`."""
@@ -1823,6 +1854,7 @@ def _order_summary(data: dict[str, Any]) -> dict[str, Any]:
         "subtotal": _as_float(data.get("subtotal"), 0.0),
         "total": _as_float(data.get("total"), 0.0),
         "expires_at": data.get("expires_at"),
+        "payment_window": _payment_window_label(data.get("expires_at"), data.get("status")),
         "items_count": data.get("items_count"),
         "items": [
             {
@@ -2030,6 +2062,8 @@ async def _get_customer_orders(
         {
             "order_number": o.get("order_number"),
             "status": o.get("status"),
+            "expires_at": o.get("expires_at"),
+            "payment_window": _payment_window_label(o.get("expires_at"), o.get("status")),
             "total": _as_float(o.get("total"), 0.0),
             "currency": o.get("currency") or "USD",
             "payment_method": o.get("payment_method"),

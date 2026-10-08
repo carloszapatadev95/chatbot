@@ -9,6 +9,7 @@ from app.tools import (
     store_catalog_products,
     store_last_order_code,
     get_last_order_code,
+    _payment_window_label,
 )
 
 
@@ -115,6 +116,7 @@ async def test_order_manage_paid_rejects_cancel():
         "estado de mi pedido",
         "dónde está mi pedido",
         "mis órdenes",
+        "mis ordenes",
         "tengo algún pedido",
     ],
 )
@@ -737,3 +739,107 @@ async def test_order_manage_modify_not_modifiable_friendly_error():
     assert "ya no está pendiente" in res["reply"]
     assert res["order_completed"] is False
     mock_client.patch.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Ventana de pago: orden PENDING con expires_at vencido NO se presenta como
+# pendiente (regresión viva 08-oct-2026: el bot dijo "siguen vigentes en su
+# plazo de 24 horas" con órdenes vencidas desde el 02-oct).
+# ---------------------------------------------------------------------------
+
+def _order_row(number, status, expires_at, total=17.0):
+    return {
+        "order_number": number,
+        "status": status,
+        "total": total,
+        "currency": "USD",
+        "payment_method": "PAGO_MOVIL",
+        "fulfillment_type": "PICKUP",
+        "items_count": 1,
+        "expires_at": expires_at,
+        "items": [
+            {"product_name": "Plancha", "quantity": 1, "unit_price": total, "subtotal": total}
+        ],
+    }
+
+
+@pytest.mark.asyncio
+async def test_listado_marca_vencida_la_orden_pending_fuera_de_plazo():
+    """PENDING con expires_at pasado → badge '❌ Vencido', nunca 'Pendiente'."""
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json={
+            "orders": [_order_row("ORD-0013", "PENDING", "2026-10-02T10:12:44+00:00")],
+            "total": 1,
+        },
+    )
+    res = await _try_direct_order_manage(
+        "mis ordenes", "t-1", "123", "conv-1", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "❌ Vencido" in res["reply"]
+    assert "⏳ Pendiente" not in res["reply"]
+
+
+@pytest.mark.asyncio
+async def test_listado_muestra_cuenta_regresiva_si_aun_esta_en_plazo():
+    from datetime import datetime, timedelta, timezone
+
+    expires = (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json={"orders": [_order_row("ORD-0050", "PENDING", expires)], "total": 1},
+    )
+    res = await _try_direct_order_manage(
+        "mis ordenes", "t-1", "123", "conv-1", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "⏳ expira en ~" in res["reply"]
+    assert "Vencido" not in res["reply"]
+
+
+@pytest.mark.asyncio
+async def test_listado_multi_distingue_vencido_vigente_y_pagado():
+    from datetime import datetime, timedelta, timezone
+
+    expires = (datetime.now(timezone.utc) + timedelta(hours=5)).isoformat()
+    mock_client = AsyncMock()
+    mock_client.get.return_value = httpx.Response(
+        200,
+        json={
+            "orders": [
+                _order_row("ORD-0013", "PENDING", "2026-10-02T10:12:44+00:00"),
+                _order_row("ORD-0019", "PAID", None, total=240.0),
+                _order_row("ORD-0050", "PENDING", expires),
+            ],
+            "total": 3,
+        },
+    )
+    res = await _try_direct_order_manage(
+        "mis ordenes", "t-1", "123", "conv-1", "retail", "UTC", mock_client
+    )
+    assert res is not None
+    assert "ORD-0013 — ❌ Vencido" in res["reply"]
+    assert "ORD-0019 — ✅ Pagado" in res["reply"]
+    assert "⏳ expira en ~" in res["reply"]
+
+
+def test_payment_window_label_vencido_varios_dias():
+    """Etiqueta precalculada para el path LLM: el dato es imposible de ignorar."""
+    label = _payment_window_label("2026-10-02T10:12:44+00:00", "PENDING")
+    assert label.startswith("VENCIDO hace")
+
+
+def test_payment_window_label_vigente():
+    from datetime import datetime, timedelta, timezone
+
+    fut = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    assert _payment_window_label(fut, "PENDING").startswith("Vigente")
+
+
+def test_payment_window_label_solo_pending_y_fechas_validas():
+    assert _payment_window_label("2026-10-02T10:12:44+00:00", "PAID") == ""
+    assert _payment_window_label(None, "PENDING") == ""
+    assert _payment_window_label("no-es-fecha", "PENDING") == ""
