@@ -38,6 +38,9 @@ async def test_admin_endpoints_require_bearer(client):
     resp = await client.post("/admin/llm/providers", json={"name": "gemini", "display_name": "Gemini"})
     assert resp.status_code == 401
 
+    resp = await client.get("/admin/llm/providers/1")
+    assert resp.status_code == 401
+
 
 @pytest.mark.asyncio
 async def test_list_providers_masks_the_key(client, auth_headers):
@@ -59,6 +62,34 @@ async def test_list_providers_masks_the_key(client, auth_headers):
     body = resp.text
     assert "sk-muy-secreta-9999" not in body, "la API key jamás debe salir del agente"
     assert "••••9999" in body
+
+
+@pytest.mark.asyncio
+async def test_get_provider_by_id_masks_key_and_404(client, auth_headers):
+    row = {
+        "id": 1,
+        "name": "gemini",
+        "display_name": "Google Gemini",
+        "config": None,
+        "is_active": True,
+        "default_model_id": None,
+        "api_key_encrypted": "sk-muy-secreta-9999",
+    }
+    fake, _conn = _fake_pg(row=row)
+    with patch("app.main.psycopg", fake):
+        resp = await client.get("/admin/llm/providers/1", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.json()["id"] == 1
+    body = resp.text
+    assert "sk-muy-secreta-9999" not in body, "la API key jamás debe salir del agente"
+    assert "••••9999" in body
+
+    # Provider inexistente → 404.
+    fake2, _conn2 = _fake_pg(row=None)
+    with patch("app.main.psycopg", fake2):
+        resp = await client.get("/admin/llm/providers/999", headers=auth_headers)
+    assert resp.status_code == 404
 
 
 @pytest.mark.asyncio

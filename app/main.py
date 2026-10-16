@@ -740,6 +740,44 @@ async def list_llm_providers(
     ]
 
 
+@app.get(
+    "/admin/llm/providers/{provider_id}",
+    response_model=LlmProviderOut,
+    tags=["Admin LLM"],
+)
+async def get_llm_provider(
+    provider_id: int,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    from psycopg.rows import dict_row
+
+    from .provider_keys import decrypt_secret
+
+    async with await psycopg.AsyncConnection.connect(
+        settings.db_dsn, row_factory=dict_row
+    ) as conn:
+        row = await (
+            await conn.execute(
+                "SELECT id, name, display_name, config, is_active, default_model_id, "
+                "api_key_encrypted FROM llm_providers WHERE id = %s",
+                (provider_id,),
+            )
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    return LlmProviderOut(
+        id=row["id"],
+        name=row["name"],
+        display_name=row["display_name"],
+        config=row.get("config"),
+        is_active=row.get("is_active", True),
+        default_model_id=row.get("default_model_id"),
+        api_key_masked=mask_secret(decrypt_secret(row.get("api_key_encrypted"), settings)),
+    )
+
+
 @app.post("/admin/llm/providers", response_model=LlmProviderOut, status_code=201, tags=["Admin LLM"])
 async def create_llm_provider(
     payload: LlmProviderCreate,
