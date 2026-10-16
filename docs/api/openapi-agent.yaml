@@ -1,0 +1,825 @@
+openapi: 3.1.0
+info:
+  title: "Agent Kit — Public API"
+  description: |
+    API publica del servicio **Agent Kit** (agente IA multi-tenant, FastAPI):
+    chat con Function Calling, embeddings, configuracion del agente y registro
+    admin de proveedores/modelos LLM.
+
+    El Agent Kit es autonomo: NO lee la base del anfitrion. El contexto del
+    tenant viaja en cada request (`ChatRequest.tenant`).
+
+    Autenticacion: `Authorization: Bearer <token>` (RFC 6750). El encabezado
+    heredado `X-Agent-Token` esta DEPRECATED en favor de Bearer.
+
+    Errores: `application/problem+json` (RFC 7807) con campo maquina `code`.
+  version: "1.0.0"
+servers:
+  - url: http://localhost:8000
+    description: Desarrollo local.
+  - url: http://agent:8000
+    description: Red interna Docker (anfitrion -> Agent Kit).
+tags:
+  - name: Health
+    description: Salud y banner del servicio.
+  - name: Chat
+    description: Conversacion del agente.
+  - name: Embeddings
+    description: Generacion de embeddings.
+  - name: Config
+    description: Configuracion del agente por tenant.
+  - name: Admin LLM
+    description: Registro propio de proveedores y modelos LLM.
+  - name: Metrics
+    description: Metricas de ahorro de tokens.
+security:
+  - AgentToken: []
+paths:
+  /:
+    get:
+      tags: [Health]
+      summary: Banner del servicio
+      description: Devuelve identidad y version del Agent Kit.
+      operationId: getHealthBanner
+      security: []
+      responses:
+        '200':
+          description: Banner
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthBanner'
+
+  /health:
+    get:
+      tags: [Health]
+      summary: Estado de salud
+      description: Estado de los componentes del servicio.
+      operationId: getHealth
+      security: []
+      responses:
+        '200':
+          description: Estado de salud
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+
+  /chat:
+    post:
+      tags: [Chat]
+      summary: Procesar un mensaje
+      description: Ejecuta el agente con Function Calling y devuelve la respuesta.
+      operationId: chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Respuesta del agente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /embed:
+    post:
+      tags: [Embeddings]
+      summary: Generar un embedding
+      description: Devuelve el vector de embedding de un texto.
+      operationId: embed
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmbedRequest'
+      responses:
+        '200':
+          description: Embedding generado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbedResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+
+  /config/{tenant_id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Config]
+      summary: Obtener configuracion del agente
+      description: Devuelve la configuracion de IA del tenant (propiedad del Agent Kit).
+      operationId: getAgentConfig
+      responses:
+        '200':
+          description: Configuracion actual
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Config]
+      summary: Actualizar configuracion del agente
+      description: |
+        Edita la configuracion de IA del tenant. Requiere el encabezado
+        `X-Source: laravel-admin`. Si la fila no existe, se crea (alta implicita).
+      operationId: updateAgentConfig
+      parameters:
+        - $ref: '#/components/parameters/XSource'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentConfigUpdate'
+      responses:
+        '200':
+          description: Configuracion actualizada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentConfig'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/llm/providers:
+    get:
+      tags: [Admin LLM]
+      summary: Listar proveedores LLM
+      description: Devuelve el registro propio; nunca expone la API key (solo mascara).
+      operationId: listLlmProviders
+      responses:
+        '200':
+          description: Lista de proveedores
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LlmProvider'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Admin LLM]
+      summary: Registrar un proveedor LLM
+      description: La API key se cifra en reposo y nunca se devuelve.
+      operationId: createLlmProvider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LlmProviderCreate'
+      responses:
+        '201':
+          description: Proveedor creado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmProvider'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/llm/providers/{provider_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProviderId'
+    get:
+      tags: [Admin LLM]
+      summary: Obtener un proveedor LLM
+      description: Devuelve un proveedor del registro propio; la clave sale enmascarada.
+      operationId: getLlmProvider
+      responses:
+        '200':
+          description: Proveedor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmProvider'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Admin LLM]
+      summary: Actualizar un proveedor LLM
+      description: Actualiza datos y rota la API key (cadena vacia la elimina).
+      operationId: updateLlmProvider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LlmProviderUpdate'
+      responses:
+        '200':
+          description: Proveedor actualizado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmProvider'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [Admin LLM]
+      summary: Eliminar un proveedor LLM
+      description: Elimina el proveedor; los modelos asociados se borran en cascada.
+      operationId: deleteLlmProvider
+      responses:
+        '204':
+          description: Eliminado
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /admin/llm/models:
+    get:
+      tags: [Admin LLM]
+      summary: Listar modelos LLM
+      description: Lista los modelos del registro propio, opcionalmente por proveedor.
+      operationId: listLlmModels
+      parameters:
+        - name: provider_id
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Lista de modelos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LlmModel'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Admin LLM]
+      summary: Registrar un modelo LLM
+      description: Agrega un modelo asociado a un proveedor existente.
+      operationId: createLlmModel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LlmModelCreate'
+      responses:
+        '201':
+          description: Modelo creado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LlmModel'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /admin/llm/models/{model_id}:
+    delete:
+      tags: [Admin LLM]
+      summary: Eliminar un modelo LLM
+      description: Elimina un modelo del registro propio.
+      operationId: deleteLlmModel
+      parameters:
+        - $ref: '#/components/parameters/ModelId'
+      responses:
+        '204':
+          description: Eliminado
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /metrics/token-savings:
+    get:
+      tags: [Metrics]
+      summary: Ahorro de tokens
+      description: Metricas reales de atajos deterministas que evitaron llamadas al LLM.
+      operationId: getTokenSavings
+      responses:
+        '200':
+          description: Ahorro agregado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenSavings'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    AgentToken:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Token Bearer (RFC 6750). El encabezado heredado `X-Agent-Token` esta
+        DEPRECATED en favor de Bearer.
+
+  parameters:
+    TenantId:
+      name: tenant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        maxLength: 50
+      description: Identificador del tenant.
+    ProviderId:
+      name: provider_id
+      in: path
+      required: true
+      schema:
+        type: integer
+      description: ID del proveedor LLM.
+    ModelId:
+      name: model_id
+      in: path
+      required: true
+      schema:
+        type: integer
+      description: ID del modelo LLM.
+    XSource:
+      name: X-Source
+      in: header
+      required: true
+      schema:
+        type: string
+        enum: [laravel-admin, agent-kit-admin]
+      description: Origen de la actualizacion; `laravel-admin` es el valor requerido.
+
+  responses:
+    Unauthorized:
+      description: Token faltante o invalido.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Encabezado X-Source ausente o invalido.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Recurso no encontrado.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Recurso duplicado.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationError:
+      description: Validacion fallida.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ServiceUnavailable:
+      description: Dependencia externa caida (proveedor LLM/embeddings).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 7807 Problem Details con campo maquina estable.
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Codigo de dominio estable que consume el anfitrion.
+          enum:
+            - booking-conflict
+            - duplicate-reference
+            - slot-unavailable
+            - not-found
+            - validation
+            - payment-failed
+            - cart-empty
+        errors:
+          type: object
+          additionalProperties: true
+      required: [type, title, status, detail]
+
+    HealthBanner:
+      type: object
+      properties:
+        status:
+          type: string
+        message:
+          type: string
+        docs:
+          type: string
+      required: [status, message]
+
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+        components:
+          type: object
+          additionalProperties:
+            type: string
+        timestamp:
+          type: [string, "null"]
+          format: date-time
+        version:
+          type: string
+      required: [status, components]
+
+    ChatContextItem:
+      type: object
+      properties:
+        role:
+          type: string
+        content:
+          type: string
+        similarity:
+          type: [number, "null"]
+        created_at:
+          type: [string, "null"]
+      required: [role, content]
+
+    TenantContext:
+      type: object
+      description: Contexto del tenant provisto por el anfitrion (el agente no lee su BD).
+      properties:
+        timezone:
+          type: string
+          default: UTC
+        business_model:
+          type: [string, "null"]
+          enum: [services, retail, hybrid, null]
+        slug:
+          type: [string, "null"]
+          maxLength: 100
+        catalog_landing_url:
+          type: [string, "null"]
+          format: uri
+        active_products_count:
+          type: [integer, "null"]
+          minimum: 0
+
+    ChatRequest:
+      type: object
+      required: [tenant_id, message]
+      properties:
+        tenant_id:
+          type: string
+          maxLength: 50
+        customer_id:
+          type: [string, "null"]
+        customer_phone:
+          type: [string, "null"]
+        message:
+          type: string
+          maxLength: 4000
+        conversation_id:
+          type: [string, "null"]
+        context:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatContextItem'
+        reminder_pending:
+          type: boolean
+          default: false
+        reminder_appointment_id:
+          type: [string, "null"]
+        tenant:
+          oneOf:
+            - $ref: '#/components/schemas/TenantContext'
+            - type: "null"
+          description: Contexto del tenant provisto por el anfitrion (el agente ya no lee la BD del host).
+        business_model:
+          type: [string, "null"]
+          maxLength: 20
+          enum: [services, retail, hybrid, null]
+
+    ToolCallTrace:
+      type: object
+      properties:
+        tool:
+          type: string
+        arguments:
+          type: object
+          additionalProperties: true
+        result:
+          type: [object, "null"]
+          additionalProperties: true
+        duration_ms:
+          type: integer
+      required: [tool]
+
+    ChatResponse:
+      type: object
+      properties:
+        reply:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCallTrace'
+        assistant_embedding:
+          type: [array, "null"]
+          items:
+            type: number
+            format: float
+        conversation_id:
+          type: [string, "null"]
+        urgency_level:
+          type: string
+          enum: [NORMAL, HIGH, EMERGENCY]
+        provider_error:
+          type: [string, "null"]
+        empty_response:
+          type: boolean
+        reminder_action:
+          type: [string, "null"]
+        booking_success:
+          type: boolean
+      required: [reply]
+
+    EmbedRequest:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+          maxLength: 8000
+        task_type:
+          type: string
+          default: RETRIEVAL_DOCUMENT
+
+    EmbedResponse:
+      type: object
+      properties:
+        embedding:
+          type: array
+          items:
+            type: number
+            format: float
+        model:
+          type: string
+      required: [embedding, model]
+
+    AgentConfig:
+      type: object
+      properties:
+        tenant_id:
+          type: string
+        agent_name:
+          type: string
+        tone:
+          type: string
+        model_name:
+          type: string
+        llm_model_id:
+          type: [integer, "null"]
+        temperature:
+          type: number
+          format: float
+        max_output_tokens:
+          type: integer
+        top_p:
+          type: number
+          format: float
+        embedding_model:
+          type: string
+        system_prompt_override:
+          type: [string, "null"]
+        updated_at:
+          type: [string, "null"]
+          format: date-time
+      required: [tenant_id]
+
+    AgentConfigUpdate:
+      type: object
+      properties:
+        agent_name:
+          type: [string, "null"]
+        tone:
+          type: [string, "null"]
+        model_name:
+          type: [string, "null"]
+        llm_model_id:
+          type: [integer, "null"]
+          description: Modelo del registro propio (/admin/llm/models).
+        temperature:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+        max_output_tokens:
+          type: [integer, "null"]
+          minimum: 256
+          maximum: 4096
+        top_p:
+          type: [number, "null"]
+          minimum: 0.1
+          maximum: 1
+        embedding_model:
+          type: [string, "null"]
+        system_prompt_override:
+          type: [string, "null"]
+          maxLength: 4000
+
+    LlmProvider:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+          enum: [gemini, anthropic, openai, cohere, ollama, openrouter, open_source, custom]
+        display_name:
+          type: string
+        config:
+          type: [object, "null"]
+          additionalProperties: true
+        is_active:
+          type: boolean
+        default_model_id:
+          type: [integer, "null"]
+        api_key_masked:
+          type: string
+          description: Mascara de la API key; el secreto nunca se devuelve.
+      required: [id, name, display_name, is_active]
+
+    LlmProviderCreate:
+      type: object
+      required: [name, display_name]
+      properties:
+        name:
+          type: string
+          maxLength: 50
+          enum: [gemini, anthropic, openai, cohere, ollama, openrouter, open_source, custom]
+        display_name:
+          type: string
+          maxLength: 100
+        config:
+          type: [object, "null"]
+          additionalProperties: true
+        is_active:
+          type: boolean
+          default: true
+        api_key:
+          type: [string, "null"]
+          writeOnly: true
+          description: Solo escritura; se cifra en reposo y nunca se devuelve.
+
+    LlmProviderUpdate:
+      type: object
+      properties:
+        display_name:
+          type: [string, "null"]
+          maxLength: 100
+        config:
+          type: [object, "null"]
+          additionalProperties: true
+        is_active:
+          type: [boolean, "null"]
+        default_model_id:
+          type: [integer, "null"]
+        api_key:
+          type: [string, "null"]
+          writeOnly: true
+          description: Rota la clave; cadena vacia la elimina. Nunca se devuelve.
+
+    LlmModel:
+      type: object
+      properties:
+        id:
+          type: integer
+        provider_id:
+          type: integer
+        name:
+          type: string
+        family:
+          type: [string, "null"]
+        max_input_tokens:
+          type: [integer, "null"]
+        supports_tools:
+          type: boolean
+        supports_vision:
+          type: boolean
+        is_whitelisted:
+          type: boolean
+        cost_per_1k_in:
+          type: [number, "null"]
+        cost_per_1k_out:
+          type: [number, "null"]
+      required: [id, provider_id, name]
+
+    LlmModelCreate:
+      type: object
+      required: [provider_id, name]
+      properties:
+        provider_id:
+          type: integer
+        name:
+          type: string
+          maxLength: 100
+        family:
+          type: [string, "null"]
+          maxLength: 50
+        max_input_tokens:
+          type: [integer, "null"]
+        supports_tools:
+          type: boolean
+          default: true
+        supports_vision:
+          type: boolean
+          default: false
+        is_whitelisted:
+          type: boolean
+          default: false
+        cost_per_1k_in:
+          type: [number, "null"]
+        cost_per_1k_out:
+          type: [number, "null"]
+
+    TokenSavings:
+      type: object
+      properties:
+        log_file:
+          type: string
+        log_lines_seen:
+          type: integer
+        calls_avoided:
+          type: integer
+        total_tokens_saved:
+          type: number
+          format: float
+        by_route:
+          type: object
+          properties:
+            total:
+              type: object
+              additionalProperties:
+                type: integer
+        by_tenant:
+          type: object
+          properties:
+            total:
+              type: object
+              additionalProperties:
+                type: integer
+        last_entry_raw:
+          type: [string, "null"]
+      required: [log_lines_seen, calls_avoided, total_tokens_saved]

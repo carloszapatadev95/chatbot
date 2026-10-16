@@ -1,0 +1,1312 @@
+openapi: 3.1.0
+info:
+  title: "Agent Kit — Host Tools Contract"
+  description: |
+    Contrato de las host tools que un backend anfitrion debe implementar para
+    que Agent Kit las invoque por Function Calling.
+
+    Agent Kit NO lee la base de datos del anfitrion: ejecuta estas rutas HTTP.
+    La URL base se toma de la variable de entorno `AGENT_TOOL_BASE_URL`.
+    El anfitrion implementa un adaptador que mapea estos roles/rutas a su
+    propio backend (las rutas NO se reescriben a `/v1/tools`).
+
+    Autenticacion: `Authorization: Bearer <token>` (RFC 6750). El encabezado
+    heredado `X-Agent-Token` esta DEPRECATED en favor de Bearer.
+
+    Errores: `application/problem+json` (RFC 7807) con un campo maquina
+    estable `code` que preserva los codigos de dominio del agente
+    (`booking-conflict`, `duplicate-reference`, `slot-unavailable`,
+    `not-found`, `validation`, `payment-failed`, `cart-empty`).
+  version: "1.0.0"
+servers:
+  - url: "{toolBaseUrl}"
+    description: URL base del backend anfitrion (env `AGENT_TOOL_BASE_URL`).
+    variables:
+      toolBaseUrl:
+        default: "http://localhost:8080/api/v1"
+tags:
+  - name: Services
+    description: Catalogo de servicios del anfitrion.
+  - name: Staff
+    description: Profesionales / recursos del anfitrion.
+  - name: Availability
+    description: Huecos libres reales para agenda.
+  - name: Appointments
+    description: Ciclo de vida de citas (crear, reagendar, cancelar, listar).
+  - name: Payments
+    description: Comprobante de pago y metodos de pago del negocio.
+  - name: Catalog
+    description: Busqueda de productos del catalogo.
+  - name: Orders
+    description: Ciclo de vida de pedidos por codigo publico ORD-XXXX.
+  - name: Cart
+    description: Persistencia del carrito de compra por cliente.
+security:
+  - AgentToken: []
+paths:
+  /tenants/{tenant_id}/services:
+    get:
+      tags: [Services]
+      summary: Listar servicios activos del tenant
+      description: Tool `get_services_and_staff`. Devuelve servicios con `is_active=true`.
+      operationId: listServices
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: rubro
+          in: query
+          description: Filtro opcional por rubro.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Lista de servicios
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Service'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tenants/{tenant_id}/staff:
+    get:
+      tags: [Staff]
+      summary: Listar profesionales activos del tenant
+      description: Tool `get_services_and_staff`. Devuelve staff con sus horarios.
+      operationId: listStaff
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: rubro
+          in: query
+          description: Filtro opcional por rubro.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Lista de profesionales
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Staff'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tenants/{tenant_id}/availability:
+    post:
+      tags: [Availability]
+      summary: Consultar huecos libres
+      description: Tool `check_availability`. Calcula slots reales para servicio y fecha.
+      operationId: checkAvailability
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AvailabilityRequest'
+      responses:
+        '200':
+          description: Huecos disponibles ordenados ascendentemente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AvailabilityResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/appointments:
+    post:
+      tags: [Appointments]
+      summary: Crear cita
+      description: Tool `create_appointment`. Reserva el turno con estado PENDING_PAYMENT o CONFIRMED.
+      operationId: createAppointment
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppointmentCreate'
+      responses:
+        '201':
+          description: Cita creada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Appointment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/customers/{customer_id}/appointments:
+    get:
+      tags: [Appointments]
+      summary: Listar citas del cliente
+      description: Tool `get_customer_appointments`. El agente envia `customer_id=me` y resuelve por `phone`.
+      operationId: listCustomerAppointments
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/CustomerId'
+        - $ref: '#/components/parameters/PhoneQuery'
+        - name: future_only
+          in: query
+          description: Solo citas futuras cuando es verdadero.
+          schema:
+            type: boolean
+            default: false
+        - name: status
+          in: query
+          description: Estados separados por coma.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: Citas del cliente
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerAppointmentsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /appointments/{appointment_id}:
+    parameters:
+      - $ref: '#/components/parameters/AppointmentId'
+      - $ref: '#/components/parameters/CustomerIdQuery'
+      - $ref: '#/components/parameters/PhoneQuery'
+    patch:
+      tags: [Appointments]
+      summary: Reagendar cita
+      description: |
+        Tool `reschedule_or_cancel_appointment` (action=RESCHEDULE). Ruta sin
+        prefijo de tenant: el adaptador del anfitrion resuelve el tenant desde
+        la cita.
+      operationId: rescheduleAppointment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppointmentRescheduleRequest'
+      responses:
+        '200':
+          description: Cita reagendada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppointmentRescheduleResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [Appointments]
+      summary: Cancelar cita
+      description: |
+        Tool `reschedule_or_cancel_appointment` (action=CANCEL). Ruta sin
+        prefijo de tenant: el adaptador del anfitrion resuelve el tenant desde
+        la cita.
+      operationId: cancelAppointment
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppointmentCancelRequest'
+      responses:
+        '200':
+          description: Cita cancelada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppointmentCancelResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/customers/{customer_id}/payments/confirm:
+    post:
+      tags: [Payments]
+      summary: Confirmar comprobante de pago
+      description: |
+        Tool `confirm_payment`. Registra `reference` y deja
+        `verification_status=PENDING` para verificacion manual del negocio.
+      operationId: confirmPayment
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/CustomerId'
+        - $ref: '#/components/parameters/PhoneQuery'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmPaymentRequest'
+      responses:
+        '200':
+          description: Comprobante registrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfirmPaymentResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/payment-methods:
+    get:
+      tags: [Payments]
+      summary: Metodos de pago del negocio
+      description: Usado por el agente para recitar las cuentas sin cita ni pedido activo.
+      operationId: getPaymentMethods
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      responses:
+        '200':
+          description: Cuentas del negocio
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaymentMethodsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tenants/{tenant_id}/catalog/search:
+    get:
+      tags: [Catalog]
+      summary: Buscar productos del catalogo
+      description: Tool `search_catalog`. Sin `q` devuelve los productos activos.
+      operationId: searchCatalog
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - name: q
+          in: query
+          description: Texto de busqueda (opcional).
+          schema:
+            type: string
+            maxLength: 200
+        - name: category
+          in: query
+          schema:
+            type: string
+            maxLength: 60
+        - name: rubro
+          in: query
+          schema:
+            type: string
+            enum: [repuestos, comida, retail, generico]
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: Productos encontrados
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogSearchResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /tenants/{tenant_id}/orders:
+    post:
+      tags: [Orders]
+      summary: Crear pedido (checkout)
+      description: |
+        Tool `checkout_order`. Crea la orden con los items del carrito. Los
+        precios y el stock se validan contra el catalogo real del anfitrion.
+      operationId: createOrder
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCreateRequest'
+      responses:
+        '201':
+          description: Pedido creado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/orders/{order_number}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/OrderNumber'
+      - $ref: '#/components/parameters/PhoneQuery'
+    get:
+      tags: [Orders]
+      summary: Consultar pedido por codigo
+      description: Tool `get_order`. Devuelve estado, items, pago y vencimiento.
+      operationId: getOrder
+      responses:
+        '200':
+          description: Pedido encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Orders]
+      summary: Modificar pedido pendiente
+      description: Tool `modify_order`. Solo pedidos PENDING; agrega o retira items.
+      operationId: modifyOrder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderUpdateRequest'
+      responses:
+        '200':
+          description: Pedido modificado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/orders/{order_number}/cancel:
+    post:
+      tags: [Orders]
+      summary: Cancelar pedido pendiente
+      description: Tool `cancel_order`. Solo pedidos PENDING; restaura el inventario.
+      operationId: cancelOrder
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/OrderNumber'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCancelRequest'
+      responses:
+        '200':
+          description: Pedido cancelado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/customers/me/orders:
+    get:
+      tags: [Orders]
+      summary: Listar historial de pedidos del cliente
+      description: |
+        Tool `get_customer_orders`. El agente envia literalmente `me` como
+        customer_id; el anfitrion resuelve el cliente por `phone` (fail-closed).
+      operationId: listCustomerOrders
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/PhoneQuery'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+      responses:
+        '200':
+          description: Historial de pedidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerOrdersResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tenants/{tenant_id}/customers/{customer_id}/cart:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/CustomerId'
+      - $ref: '#/components/parameters/PhoneQuery'
+    get:
+      tags: [Cart]
+      summary: Obtener carrito persistido
+      description: Hidrata el estado de compra tras reinicio/sleep del agente.
+      operationId: getCart
+      responses:
+        '200':
+          description: Estado del carrito
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartStateResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Cart]
+      summary: Guardar snapshot del carrito
+      description: Reemplaza el snapshot completo (items + checkout_state + pending_product).
+      operationId: putCart
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CartStateRequest'
+      responses:
+        '200':
+          description: Snapshot guardado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartStateResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [Cart]
+      summary: Borrar carrito persistido
+      description: Limpia la fila del cliente cuando el agente no tiene estado que guardar.
+      operationId: deleteCart
+      responses:
+        '200':
+          description: Resultado del borrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CartDeleteResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    AgentToken:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Token Bearer (RFC 6750) compartido entre Agent Kit y el anfitrion.
+        El esquema heredado `X-Agent-Token` esta DEPRECATED.
+
+  parameters:
+    TenantId:
+      name: tenant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        maxLength: 50
+      description: Identificador del tenant.
+    CustomerId:
+      name: customer_id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: ID del cliente; el agente suele enviar `me` y resuelve por telefono.
+    CustomerIdQuery:
+      name: customer_id
+      in: query
+      required: false
+      schema:
+        type: string
+      description: ID del titular; si no coincide, el anfitrion responde 403.
+    AppointmentId:
+      name: appointment_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    OrderNumber:
+      name: order_number
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^ORD-\d{1,6}$'
+      description: Codigo publico del pedido.
+    PhoneQuery:
+      name: phone
+      in: query
+      required: false
+      schema:
+        type: string
+      description: Telefono del cliente en digitos E.164 para ownership.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 255
+      description: Clave opcional para reintentos seguros de operaciones de escritura.
+
+  responses:
+    Unauthorized:
+      description: Token faltante o invalido.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: El recurso pertenece a otro cliente.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: Recurso no encontrado.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: Conflicto de estado (slot ocupado, pedido no modificable).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    ValidationError:
+      description: Validacion fallida o regla de negocio incumplida.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 7807 Problem Details con campo maquina estable.
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
+          description: Codigo de dominio estable que consume el agente.
+          enum:
+            - booking-conflict
+            - duplicate-reference
+            - slot-unavailable
+            - not-found
+            - validation
+            - payment-failed
+            - cart-empty
+            - insufficient_stock
+            - order_not_found
+            - order_not_modifiable
+            - order_forbidden
+            - order_no_changes
+            - order_payment_reported
+            - order_update_error
+            - order_cancel_error
+            - no_pending_payment
+            - payment_not_pending
+            - invalid_payment_method
+            - customer_not_found
+            - tenant-not-found
+        errors:
+          type: object
+          additionalProperties: true
+      required: [type, title, status, detail]
+
+    Service:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+        name:
+          type: string
+        rubro:
+          type: string
+        duration_minutes:
+          type: integer
+          minimum: 1
+        price:
+          type: number
+          format: float
+        buffer_minutes_after:
+          type: integer
+          default: 0
+      required: [id, name, duration_minutes, price]
+
+    Schedule:
+      type: object
+      properties:
+        day_of_week:
+          type: integer
+          minimum: 0
+          maximum: 6
+          description: 0=Domingo .. 6=Sabado.
+        start_time:
+          type: string
+          pattern: '^\d{2}:\d{2}:\d{2}$'
+        end_time:
+          type: string
+          pattern: '^\d{2}:\d{2}:\d{2}$'
+      required: [day_of_week, start_time, end_time]
+
+    Staff:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+        name:
+          type: string
+        rubro:
+          type: string
+        can_handle_urgencies:
+          type: boolean
+          default: false
+        google_calendar_id:
+          type: [string, "null"]
+        schedules:
+          type: array
+          items:
+            $ref: '#/components/schemas/Schedule'
+      required: [id, name]
+
+    AvailabilityRequest:
+      type: object
+      required: [service_id, date]
+      properties:
+        service_id:
+          type: string
+          format: uuid
+        staff_id:
+          type: [string, "null"]
+          format: uuid
+        date:
+          type: string
+          format: date
+
+    Slot:
+      type: object
+      properties:
+        staff_id:
+          type: string
+        staff_name:
+          type: string
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+      required: [start_time, end_time]
+
+    AvailabilityResponse:
+      type: object
+      properties:
+        date:
+          type: string
+          format: date
+        slots:
+          type: array
+          items:
+            $ref: '#/components/schemas/Slot'
+      required: [date, slots]
+
+    AppointmentCreate:
+      type: object
+      required: [customer_phone, customer_name, service_id, staff_id, datetime_start]
+      properties:
+        customer_phone:
+          type: string
+          maxLength: 30
+        customer_name:
+          type: string
+          maxLength: 255
+        service_id:
+          type: string
+          format: uuid
+        staff_id:
+          type: string
+          format: uuid
+        datetime_start:
+          type: string
+          format: date-time
+        notes:
+          type: string
+          maxLength: 1000
+        urgency_level:
+          type: string
+          enum: [NORMAL, HIGH, EMERGENCY]
+          default: NORMAL
+        assistant_embedding:
+          type: array
+          items:
+            type: number
+            format: float
+          minItems: 768
+          maxItems: 768
+
+    Payment:
+      type: object
+      description: Fila de pago (ledger del agente anfitrion).
+      properties:
+        id:
+          type: [string, integer, "null"]
+        provider:
+          type: string
+        provider_payment_id:
+          type: string
+        amount:
+          type: number
+          format: float
+        currency:
+          type: string
+        amount_ves:
+          type: [number, "null"]
+        payment_method:
+          type: [string, "null"]
+        status:
+          type: string
+        purpose:
+          type: string
+        reference:
+          type: [string, "null"]
+        verification_status:
+          type: string
+        instructions:
+          type: array
+          items:
+            type: string
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+      required: [status]
+
+    Appointment:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_code:
+          type: string
+        tenant_id:
+          type: string
+        customer_id:
+          type: [string, "null"]
+        service_id:
+          type: string
+          format: uuid
+        staff_id:
+          type: [string, "null"]
+        staff_name:
+          type: [string, "null"]
+        service:
+          type: [string, "null"]
+        customer_name:
+          type: [string, "null"]
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, CONFIRMED, CANCELLED, COMPLETED, NO_SHOW, BLOCKED]
+        urgency_level:
+          type: string
+          enum: [NORMAL, HIGH, EMERGENCY]
+        payment_link:
+          type: [string, "null"]
+        payment:
+          oneOf:
+            - $ref: '#/components/schemas/Payment'
+            - type: "null"
+        notes:
+          type: [string, "null"]
+      required: [id, tenant_id, start_time, end_time, status]
+
+    AppointmentSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        booking_code:
+          type: string
+        tenant_id:
+          type: string
+        customer_id:
+          type: [string, "null"]
+        service_id:
+          type: string
+          format: uuid
+        staff_id:
+          type: [string, "null"]
+        staff_name:
+          type: [string, "null"]
+        service:
+          type: [string, "null"]
+        customer_name:
+          type: [string, "null"]
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        status:
+          type: string
+        urgency_level:
+          type: string
+          enum: [NORMAL, HIGH, EMERGENCY]
+        payment_link:
+          type: [string, "null"]
+        payment:
+          oneOf:
+            - $ref: '#/components/schemas/Payment'
+            - type: "null"
+        notes:
+          type: [string, "null"]
+      required: [id, start_time, end_time, status]
+
+    CustomerAppointmentsResponse:
+      type: object
+      properties:
+        appointments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppointmentSummary'
+        total:
+          type: integer
+      required: [appointments, total]
+
+    AppointmentRescheduleRequest:
+      type: object
+      required: [new_datetime_start]
+      properties:
+        new_datetime_start:
+          type: string
+          format: date-time
+        new_staff_id:
+          type: [string, "null"]
+          format: uuid
+
+    AppointmentRescheduleResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        status:
+          type: string
+      required: [id, start_time, end_time, status]
+
+    AppointmentCancelRequest:
+      type: object
+      properties:
+        reason:
+          type: [string, "null"]
+          maxLength: 255
+        no_refund_acknowledged:
+          type: [boolean, "null"]
+
+    AppointmentCancelResponse:
+      type: object
+      properties:
+        cancelled:
+          type: boolean
+        appointment_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+      required: [cancelled, appointment_id, status]
+
+    ConfirmPaymentRequest:
+      type: object
+      required: [reference]
+      properties:
+        reference:
+          type: string
+          minLength: 4
+          maxLength: 100
+        payment_method:
+          type: [string, "null"]
+          enum: [PAGO_MOVIL, ZELLE, TRANSFERENCIA, EFECTIVO, null]
+
+    ConfirmPaymentResponse:
+      type: object
+      properties:
+        done:
+          type: boolean
+        status:
+          type: string
+          description: Presente en reenvios idempotentes (`reported`).
+        payment:
+          $ref: '#/components/schemas/Payment'
+        appointment_id:
+          type: [string, "null"]
+        booking_code:
+          type: [string, "null"]
+      required: [payment]
+
+    PaymentMethodsResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        tenant_id:
+          type: string
+        business_name:
+          type: string
+        instructions:
+          type: array
+          items:
+            type: string
+      required: [status, tenant_id, business_name, instructions]
+
+    Product:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: [string, "null"]
+        category:
+          type: [string, "null"]
+        rubro:
+          type: [string, "null"]
+        price:
+          type: number
+          format: float
+        currency:
+          type: string
+        stock:
+          type: integer
+        in_stock:
+          type: boolean
+      required: [id, name, price, currency, stock, in_stock]
+
+    CatalogSearchResponse:
+      type: object
+      properties:
+        products:
+          type: array
+          items:
+            $ref: '#/components/schemas/Product'
+        total:
+          type: integer
+        query:
+          type: string
+      required: [products, total]
+
+    OrderItemCreate:
+      type: object
+      required: [product_id, quantity]
+      properties:
+        product_id:
+          type: string
+          format: uuid
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 999
+        notes:
+          type: [string, "null"]
+          maxLength: 255
+
+    OrderCreateRequest:
+      type: object
+      required: [customer_name, payment_method, items]
+      properties:
+        customer_name:
+          type: string
+          maxLength: 255
+        customer_phone:
+          type: [string, "null"]
+          maxLength: 30
+        customer_id:
+          type: [string, "null"]
+          format: uuid
+        delivery_address:
+          type: [string, "null"]
+          maxLength: 255
+        fulfillment_type:
+          type: [string, "null"]
+          enum: [PICKUP, DELIVERY, null]
+        payment_method:
+          type: string
+          enum: [PAGO_MOVIL, ZELLE, EFECTIVO]
+        items:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/OrderItemCreate'
+        total:
+          type: [number, "null"]
+          minimum: 0
+
+    OrderItem:
+      type: object
+      properties:
+        product_id:
+          type: string
+        product_name:
+          type: string
+        unit_price:
+          type: number
+          format: float
+        quantity:
+          type: integer
+        notes:
+          type: [string, "null"]
+        subtotal:
+          type: number
+          format: float
+      required: [product_name, unit_price, quantity, subtotal]
+
+    Order:
+      type: object
+      properties:
+        order_number:
+          type: string
+        tenant_id:
+          type: string
+        customer_id:
+          type: [string, "null"]
+        customer_name:
+          type: string
+        customer_phone:
+          type: [string, "null"]
+        status:
+          type: string
+          enum: [PENDING, PAID, LOCKED, PROCESSING, CANCELLED]
+        payment_method:
+          type: string
+        delivery_address:
+          type: [string, "null"]
+        fulfillment_type:
+          type: string
+          enum: [PICKUP, DELIVERY]
+        subtotal:
+          type: number
+          format: float
+        total:
+          type: number
+          format: float
+        currency:
+          type: string
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        items_count:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderItem'
+        payment_instructions:
+          type: [array, "null"]
+          items:
+            type: string
+        amount_ves:
+          type: [number, "null"]
+        created_at:
+          type: [string, "null"]
+          format: date-time
+      required: [order_number, tenant_id, status, total, currency, items]
+
+    OrderUpdateRequest:
+      type: object
+      properties:
+        customer_phone:
+          type: [string, "null"]
+        add_items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderItemCreate'
+        remove_items:
+          type: array
+          items:
+            type: string
+
+    OrderCancelRequest:
+      type: object
+      properties:
+        customer_phone:
+          type: [string, "null"]
+        reason:
+          type: [string, "null"]
+          maxLength: 255
+
+    CustomerOrdersResponse:
+      type: object
+      properties:
+        orders:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+        total:
+          type: integer
+      required: [orders, total]
+
+    CartItem:
+      type: object
+      properties:
+        product_id:
+          type: string
+        name:
+          type: string
+        quantity:
+          type: integer
+        price:
+          type: number
+          format: float
+        notes:
+          type: [string, "null"]
+      required: [product_id, quantity]
+
+    CartStateRequest:
+      type: object
+      properties:
+        items:
+          type: [array, "null"]
+          items:
+            $ref: '#/components/schemas/CartItem'
+        checkout_state:
+          type: [object, "null"]
+          additionalProperties: true
+        pending_product:
+          type: [object, "null"]
+          additionalProperties: true
+
+    CartStateResponse:
+      type: object
+      properties:
+        stored:
+          type: boolean
+        customer_id:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CartItem'
+        checkout_state:
+          type: [object, "null"]
+          additionalProperties: true
+        pending_product:
+          type: [object, "null"]
+          additionalProperties: true
+        updated_at:
+          type: [string, "null"]
+          format: date-time
+      required: [customer_id, items]
+
+    CartDeleteResponse:
+      type: object
+      properties:
+        deleted:
+          type: boolean
+        customer_id:
+          type: string
+      required: [deleted, customer_id]
