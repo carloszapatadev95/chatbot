@@ -1,0 +1,23 @@
+# Agent Kit — artefactos locales / secretos
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Secretos y entorno
+.env
+.env.*
+!.env.example
+
+# Runtime
+logs/
+*.log
+
+# Sistema
+.DS_Store
+Thumbs.db

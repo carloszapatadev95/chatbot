@@ -45,8 +45,13 @@ from .config import Settings
 from .deps import get_http_client, get_pg_pool, get_settings
 from .embeddings import generate_embedding
 from .health import check_health
-from .key_resolver import KeyResolver
 from .memory import insert_message, retrieve_top_k
+from .provider_keys import (
+    invalidate_key_cache,
+    mask_secret,
+    resolve_provider_key,
+    set_provider_key,
+)
 from .security import verify_agent_token
 from .tools import execute_tool
 
@@ -79,10 +84,11 @@ def _get_tenant_landing_url(central_domain: str, slug: str) -> str:
 
 
 app = FastAPI(
-    title="chatbot-whashat Agent API",
+    title="Agent Kit API",
     description=(
-        "Agente IA para chatbot WhatsApp multi-rubro. "
-        "Gemini 2.0 Flash + Function Calling + pgvector."
+        "Agent Kit — microservicio autónomo de agente conversacional de IA. "
+        "Multi-provider LLM + Function Calling + memoria vectorial (pgvector). "
+        "Agnóstico del backend anfitrión: se integra vía el contrato de tools."
     ),
     version="1.0.0",
     docs_url="/docs",
@@ -102,6 +108,21 @@ class ChatContextItem(BaseModel):
     created_at: str | None = None
 
 
+class TenantContext(BaseModel):
+    """Contexto del tenant provisto por el anfitrión en cada request.
+
+    El Agent Kit es autónomo y NO lee la base del anfitrión; por eso estos datos
+    (que antes se leían de `tenants`/`products`) viajan en el request. El
+    anfitrión es la fuente de verdad de su propio dominio.
+    """
+
+    timezone: str = "UTC"
+    business_model: str | None = Field(default=None, max_length=20)
+    slug: str | None = Field(default=None, max_length=100)
+    catalog_landing_url: str | None = None
+    active_products_count: int | None = Field(default=None, ge=0)
+
+
 class ChatRequest(BaseModel):
     tenant_id: str = Field(max_length=50)
     customer_id: str | None = None
@@ -111,13 +132,21 @@ class ChatRequest(BaseModel):
     context: list[ChatContextItem] = []
     reminder_pending: bool = False
     reminder_appointment_id: str | None = None
+    tenant: TenantContext | None = Field(
+        default=None,
+        description=(
+            "Contexto del tenant (timezone, business_model, slug, catálogo). "
+            "Recomendado: el anfitrión lo envía en cada request para que el "
+            "agente no dependa de ninguna BD ajena."
+        ),
+    )
     business_model: str | None = Field(
         default=None,
         max_length=20,
         description=(
             "Modelo de negocio del tenant ('services' | 'retail' | 'hybrid'). "
-            "El agente filtra sus tools según este valor. Si se omite, se lee "
-            "de la columna tenants.business_model (fallback 'services')."
+            "El agente filtra sus tools según este valor. Si se omite, se usa "
+            "`tenant.business_model` y, en última instancia, 'services'."
         ),
     )
 
@@ -158,6 +187,7 @@ class AgentConfig(BaseModel):
     # El default debe seguir al modelo VIGENTE del stack (antes gemini-2.0-flash-exp,
     # retirado de la API → cualquier caída a este default era 404 invisible).
     model_name: str = "gemini-3.6-flash"
+    llm_model_id: int | None = None
     temperature: float = 0.7
     max_output_tokens: int = 1024
     top_p: float = 0.95
@@ -172,6 +202,10 @@ class AgentConfigUpdate(BaseModel):
     agent_name: str | None = None
     tone: str | None = None
     model_name: str | None = None
+    llm_model_id: int | None = Field(
+        default=None,
+        description="Modelo del registro propio (/admin/llm/models) a usar.",
+    )
     temperature: float | None = Field(None, ge=0, le=1)
     max_output_tokens: int | None = Field(None, ge=256, le=4096)
     top_p: float | None = Field(None, ge=0.1, le=1.0)
@@ -281,7 +315,7 @@ async def global_exception_handler(request, exc):
 
 @app.get("/", tags=["Health"])
 async def root():
-    return {"status": "ok", "message": "chatbot-whashat agent v1.0.0", "docs": "/docs"}
+    return {"status": "ok", "message": "Agent Kit v1.0.0", "docs": "/docs"}
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -326,57 +360,35 @@ async def post_chat(
             config_row = await cur.fetchone()
             config = dict(config_row) if config_row else {}
 
-            # Timezone del negocio (tenant) para que el agente convierta horas
-            # locales (ej: "5:00 pm") a UTC al elegir slots.
-            tz_cur = await conn.execute(
-                """
-                SELECT config->'business_profile'->>'timezone' AS tz,
-                       business_model AS business_model,
-                       slug AS slug
-                FROM tenants WHERE id = %s
-                """,
-                (request.tenant_id,),
-            )
-            tz_row = await tz_cur.fetchone()
-            config["tenant_timezone"] = (tz_row or {}).get("tz") or "UTC"
+            # Contexto del tenant: lo envía el anfitrión (fuente de verdad de su
+            # propio dominio). ANTES se leía de las tablas `tenants` y `products`
+            # del anfitrión; hoy el Agent Kit no lee ninguna BD ajena.
+            ctx = request.tenant or TenantContext()
+            config["tenant_timezone"] = (ctx.timezone or "UTC").strip() or "UTC"
 
-            # Fresh Start: resultado de negocio del tenant (services/retail/hybrid).
-            # Autoridad 1: business_model que envía Laravel (AgentClient, ya
-            # resuelto desde tenants.business_model). Autoridad 2: BD. Fallback
+            # Fresh Start: modelo de negocio (services/retail/hybrid).
+            # Autoridad 1: `business_model` de compatibilidad (lo resuelve el
+            # anfitrión). Autoridad 2: `tenant.business_model`. Fallback
             # 'services' (defensivo, la migración default).
             config["business_model"] = (
                 (request.business_model or "").strip()
-                or ((tz_row or {}).get("business_model") or "")
+                or ((ctx.business_model or "").strip())
                 or "services"
             )
 
-            # Catálogo grande: URL pública de la vitrina web + conteo de
-            # productos activos para decidir si el catálogo supera el umbral.
-            slug = (tz_row or {}).get("slug")
-            if slug:
+            # URL pública de la vitrina del tenant + umbral de catálogo grande.
+            if ctx.catalog_landing_url:
+                config["catalog_landing_url"] = ctx.catalog_landing_url
+            elif ctx.slug:
                 config["catalog_landing_url"] = _get_tenant_landing_url(
-                    settings.central_domain, slug
+                    settings.central_domain, ctx.slug
                 )
             config["catalog_large_threshold"] = settings.catalog_large_threshold
+            config["active_products_count"] = int(ctx.active_products_count or 0)
 
-            try:
-                cnt_cur = await conn.execute(
-                    "SELECT count(*) AS n FROM products "
-                    "WHERE tenant_id = %s AND is_active = true",
-                    (request.tenant_id,),
-                )
-                cnt_row = await cnt_cur.fetchone()
-                config["active_products_count"] = int(
-                    (cnt_row or {}).get("n") or 0
-                )
-            except Exception:
-                logger.warning("Failed to count active products")
-                config["active_products_count"] = 0
-
-            # Phase 4 (Multi-Provider LLM ADR-09): resolver provider/model/key
-            # desde el JOIN. El provider_name/model_name del JOIN son la fuente
-            # de verdad cuando hay llm_model_id (evita mismatches como
-            # provider_name="ollama" + model="claude-3-5-haiku").
+            # Multi-Provider LLM (ADR-09): provider y modelo salen del registro
+            # PROPIO del Agent Kit; la API key se descifra desde SU propia BD
+            # (Fase 4b) — sin HTTP al anfitrión.
             provider_id = config.get("llm_provider_id")
             if provider_id is not None:
                 config["provider_name"] = config.get("provider_name_join") or "gemini"
@@ -386,9 +398,7 @@ async def post_chat(
                 config["provider_config"] = _normalize_provider_config(
                     config.get("provider_config_join") or config.get("provider_config") or {}
                 )
-                # Resolver API key via endpoint interno Laravel (cacheado 5 min).
-                resolver = KeyResolver(settings.laravel_api_url, settings.agent_api_token)
-                key_info = await resolver.resolve(provider_id, http_client)
+                key_info = await resolve_provider_key(conn, provider_id, settings)
                 if key_info and key_info.get("api_key"):
                     config["resolved_api_key"] = key_info["api_key"]
             # Legacy: si llm_model_id es NULL, agent.py hace fallback a "gemini"
@@ -525,7 +535,7 @@ async def get_agent_config(
         settings.db_dsn, autocommit=True
     ) as conn:
         cur = await conn.execute(
-            "SELECT tenant_id, agent_name, tone, model_name, "
+            "SELECT tenant_id, agent_name, tone, model_name, llm_model_id, "
             "temperature, max_output_tokens, top_p, embedding_model, "
             "system_prompt_override, updated_at "
             "FROM ai_agent_configs WHERE tenant_id = %s",
@@ -552,8 +562,11 @@ async def update_agent_config(
     settings: Settings = Depends(get_settings),
 ):
     x_source = request.headers.get("x-source")
-    if x_source != "laravel-admin":
-        raise HTTPException(status_code=403, detail="X-Source: laravel-admin header required")
+    if x_source not in ("laravel-admin", "agent-kit-admin"):
+        raise HTTPException(
+            status_code=403,
+            detail="X-Source: agent-kit-admin header required",
+        )
 
     updates = update.model_dump(exclude_none=True)
     if not updates:
@@ -566,18 +579,40 @@ async def update_agent_config(
         settings.db_dsn, autocommit=True
     ) as conn:
         await conn.execute(
-            f"UPDATE ai_agent_configs SET {set_clauses} WHERE tenant_id = %(tenant_id)s",
+            f"UPDATE ai_agent_configs SET {set_clauses}, updated_at = now() "
+            "WHERE tenant_id = %(tenant_id)s",
             updates,
         )
 
         cur = await conn.execute(
-            "SELECT tenant_id, agent_name, tone, model_name, "
+            "SELECT tenant_id, agent_name, tone, model_name, llm_model_id, "
             "temperature, max_output_tokens, top_p, embedding_model, "
             "system_prompt_override, updated_at "
             "FROM ai_agent_configs WHERE tenant_id = %s",
             (tenant_id,),
         )
         row = await cur.fetchone()
+        if not row:
+            # Alta implícita: la configuración del agente es propiedad del
+            # Agent Kit, por lo que un tenant nuevo no depende de que el
+            # anfitrión haya insertado la fila previamente.
+            keys = ["tenant_id"] + [k for k in updates if k != "tenant_id"]
+            cols_sql = ", ".join(keys)
+            vals_sql = ", ".join(f"%({k})s" for k in keys)
+            await conn.execute(
+                f"INSERT INTO ai_agent_configs ({cols_sql}) VALUES ({vals_sql}) "
+                "ON CONFLICT (tenant_id) DO NOTHING",
+                updates,
+            )
+
+            cur = await conn.execute(
+                "SELECT tenant_id, agent_name, tone, model_name, llm_model_id, "
+                "temperature, max_output_tokens, top_p, embedding_model, "
+                "system_prompt_override, updated_at "
+                "FROM ai_agent_configs WHERE tenant_id = %s",
+                (tenant_id,),
+            )
+            row = await cur.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Agent config not found")
 
@@ -587,3 +622,327 @@ async def update_agent_config(
             data["updated_at"] = data["updated_at"].isoformat()
 
     return AgentConfig(**data)
+
+
+# ---------------------------------------------------------------------------
+# Admin — registro de proveedores y modelos LLM (propiedad del Agent Kit)
+#
+# Fase 4b: las API keys viven en la BD del agente, cifradas con la clave propia
+# (AGENT_ENCRYPTION_KEY). El anfitrión ya no sirve claves vía
+# /internal/provider-key: administra el registro AQUÍ. El secreto jamás sale
+# del agente; solo se expone una máscara.
+# ---------------------------------------------------------------------------
+
+class LlmProviderOut(BaseModel):
+    id: int
+    name: str
+    display_name: str
+    config: dict | None = None
+    is_active: bool = True
+    default_model_id: int | None = None
+    api_key_masked: str = ""
+
+    model_config = {"protected_namespaces": ()}
+
+
+class LlmProviderCreate(BaseModel):
+    name: str = Field(
+        max_length=50,
+        pattern="^(gemini|anthropic|openai|cohere|ollama|openrouter|open_source|custom)$",
+    )
+    display_name: str = Field(max_length=100)
+    config: dict | None = None
+    is_active: bool = True
+    api_key: str | None = Field(
+        default=None,
+        description="Solo escritura: se cifra en reposo con AGENT_ENCRYPTION_KEY.",
+    )
+
+    model_config = {"protected_namespaces": ()}
+
+
+class LlmProviderUpdate(BaseModel):
+    display_name: str | None = Field(default=None, max_length=100)
+    config: dict | None = None
+    is_active: bool | None = None
+    default_model_id: int | None = None
+    api_key: str | None = Field(
+        default=None,
+        description="Actualiza la clave; cadena vacía la elimina. Nunca se devuelve.",
+    )
+
+    model_config = {"protected_namespaces": ()}
+
+
+class LlmModelOut(BaseModel):
+    id: int
+    provider_id: int
+    name: str
+    family: str | None = None
+    max_input_tokens: int | None = None
+    supports_tools: bool = True
+    supports_vision: bool = False
+    is_whitelisted: bool = False
+    cost_per_1k_in: float | None = None
+    cost_per_1k_out: float | None = None
+
+    model_config = {"protected_namespaces": ()}
+
+
+class LlmModelCreate(BaseModel):
+    provider_id: int
+    name: str = Field(max_length=100)
+    family: str | None = Field(default=None, max_length=50)
+    max_input_tokens: int | None = None
+    supports_tools: bool = True
+    supports_vision: bool = False
+    is_whitelisted: bool = False
+    cost_per_1k_in: float | None = None
+    cost_per_1k_out: float | None = None
+
+    model_config = {"protected_namespaces": ()}
+
+
+def _require_unique(exc: Exception) -> None:
+    if getattr(exc, "sqlstate", None) == "23505":  # unique_violation
+        raise HTTPException(status_code=409, detail="Registra duplicada")
+    raise
+
+
+@app.get("/admin/llm/providers", response_model=list[LlmProviderOut], tags=["Admin LLM"])
+async def list_llm_providers(
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    from psycopg.rows import dict_row
+
+    from .provider_keys import decrypt_secret
+
+    async with await psycopg.AsyncConnection.connect(settings.db_dsn) as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(
+                "SELECT id, name, display_name, config, is_active, default_model_id, "
+                "api_key_encrypted FROM llm_providers ORDER BY id"
+            )
+            rows = await cur.fetchall()
+
+    return [
+        LlmProviderOut(
+            id=row["id"],
+            name=row["name"],
+            display_name=row["display_name"],
+            config=row.get("config"),
+            is_active=row.get("is_active", True),
+            default_model_id=row.get("default_model_id"),
+            api_key_masked=mask_secret(decrypt_secret(row.get("api_key_encrypted"), settings)),
+        )
+        for row in rows
+    ]
+
+
+@app.post("/admin/llm/providers", response_model=LlmProviderOut, status_code=201, tags=["Admin LLM"])
+async def create_llm_provider(
+    payload: LlmProviderCreate,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    from psycopg.types.json import Jsonb
+
+    from .provider_keys import decrypt_secret, encrypt_secret
+
+    encrypted = encrypt_secret(payload.api_key, settings) if payload.api_key else None
+    from psycopg.rows import dict_row
+
+    async with await psycopg.AsyncConnection.connect(
+        settings.db_dsn, autocommit=True, row_factory=dict_row
+    ) as conn:
+        try:
+            cur = await conn.execute(
+                "INSERT INTO llm_providers (name, display_name, config, is_active, api_key_encrypted) "
+                "VALUES (%s, %s, %s, %s, %s) "
+                "RETURNING id, name, display_name, config, is_active, default_model_id",
+                (
+                    payload.name,
+                    payload.display_name,
+                    Jsonb(payload.config) if payload.config is not None else None,
+                    payload.is_active,
+                    encrypted,
+                ),
+            )
+            row = await cur.fetchone()
+        except Exception as exc:
+            _require_unique(exc)
+
+    invalidate_key_cache(int(row["id"]))
+    return LlmProviderOut(
+        id=row["id"],
+        name=row["name"],
+        display_name=row["display_name"],
+        config=row.get("config"),
+        is_active=row.get("is_active", True),
+        default_model_id=row.get("default_model_id"),
+        api_key_masked=mask_secret(
+            decrypt_secret(encrypted, settings) if encrypted else None
+        ),
+    )
+
+
+@app.put("/admin/llm/providers/{provider_id}", response_model=LlmProviderOut, tags=["Admin LLM"])
+async def update_llm_provider(
+    provider_id: int,
+    payload: LlmProviderUpdate,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    from psycopg.types.json import Jsonb
+
+    from .provider_keys import decrypt_secret, encrypt_secret
+
+    updates = payload.model_dump(exclude_none=True)
+    api_key = updates.pop("api_key", None)
+    if not updates and api_key is None:
+        raise HTTPException(status_code=422, detail="No fields to update")
+
+    from psycopg.rows import dict_row
+
+    async with await psycopg.AsyncConnection.connect(
+        settings.db_dsn, autocommit=True, row_factory=dict_row
+    ) as conn:
+        if updates:
+            set_clauses = ", ".join(f"{k} = %({k})s" for k in updates)
+            if "config" in updates:
+                updates["config"] = Jsonb(updates["config"])
+            updates["id"] = provider_id
+            try:
+                await conn.execute(
+                    f"UPDATE llm_providers SET {set_clauses} WHERE id = %(id)s",
+                    updates,
+                )
+            except Exception as exc:
+                _require_unique(exc)
+
+        if api_key is not None:
+            if api_key == "":
+                await conn.execute(
+                    "UPDATE llm_providers SET api_key_encrypted = NULL WHERE id = %s",
+                    (provider_id,),
+                )
+            elif not await set_provider_key(conn, provider_id, api_key, settings):
+                raise HTTPException(status_code=404, detail="Provider not found")
+
+        cur = await conn.execute(
+            "SELECT id, name, display_name, config, is_active, default_model_id, "
+            "api_key_encrypted FROM llm_providers WHERE id = %s",
+            (provider_id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+
+    invalidate_key_cache(provider_id)
+    return LlmProviderOut(
+        id=row["id"],
+        name=row["name"],
+        display_name=row["display_name"],
+        config=row.get("config"),
+        is_active=row.get("is_active", True),
+        default_model_id=row.get("default_model_id"),
+        api_key_masked=mask_secret(
+            decrypt_secret(row.get("api_key_encrypted"), settings)
+        ),
+    )
+
+
+@app.delete("/admin/llm/providers/{provider_id}", status_code=204, tags=["Admin LLM"])
+async def delete_llm_provider(
+    provider_id: int,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    async with await psycopg.AsyncConnection.connect(settings.db_dsn, autocommit=True) as conn:
+        cur = await conn.execute(
+            "DELETE FROM llm_providers WHERE id = %s RETURNING id", (provider_id,)
+        )
+        if await cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Provider not found")
+    invalidate_key_cache(provider_id)
+
+
+@app.get("/admin/llm/models", response_model=list[LlmModelOut], tags=["Admin LLM"])
+async def list_llm_models(
+    provider_id: int | None = None,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    from psycopg.rows import dict_row
+
+    async with await psycopg.AsyncConnection.connect(settings.db_dsn) as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            if provider_id is not None:
+                await cur.execute(
+                    "SELECT id, provider_id, name, family, max_input_tokens, "
+                    "supports_tools, supports_vision, is_whitelisted, "
+                    "cost_per_1k_in, cost_per_1k_out FROM llm_models "
+                    "WHERE provider_id = %s ORDER BY id",
+                    (provider_id,),
+                )
+            else:
+                await cur.execute(
+                    "SELECT id, provider_id, name, family, max_input_tokens, "
+                    "supports_tools, supports_vision, is_whitelisted, "
+                    "cost_per_1k_in, cost_per_1k_out FROM llm_models ORDER BY id"
+                )
+            rows = await cur.fetchall()
+    return [LlmModelOut(**row) for row in rows]
+
+
+@app.post("/admin/llm/models", response_model=LlmModelOut, status_code=201, tags=["Admin LLM"])
+async def create_llm_model(
+    payload: LlmModelCreate,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    from psycopg.rows import dict_row
+
+    async with await psycopg.AsyncConnection.connect(
+        settings.db_dsn, autocommit=True, row_factory=dict_row
+    ) as conn:
+        try:
+            cur = await conn.execute(
+                "INSERT INTO llm_models (provider_id, name, family, max_input_tokens, "
+                "supports_tools, supports_vision, is_whitelisted, cost_per_1k_in, cost_per_1k_out) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "RETURNING id, provider_id, name, family, max_input_tokens, "
+                "supports_tools, supports_vision, is_whitelisted, cost_per_1k_in, cost_per_1k_out",
+                (
+                    payload.provider_id,
+                    payload.name,
+                    payload.family,
+                    payload.max_input_tokens,
+                    payload.supports_tools,
+                    payload.supports_vision,
+                    payload.is_whitelisted,
+                    payload.cost_per_1k_in,
+                    payload.cost_per_1k_out,
+                ),
+            )
+            row = await cur.fetchone()
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "23503":  # foreign_key_violation
+                raise HTTPException(status_code=404, detail="Provider not found")
+            _require_unique(exc)
+    return LlmModelOut(**row)
+
+
+@app.delete("/admin/llm/models/{model_id}", status_code=204, tags=["Admin LLM"])
+async def delete_llm_model(
+    model_id: int,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    async with await psycopg.AsyncConnection.connect(settings.db_dsn, autocommit=True) as conn:
+        cur = await conn.execute(
+            "DELETE FROM llm_models WHERE id = %s RETURNING id", (model_id,)
+        )
+        if await cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Model not found")

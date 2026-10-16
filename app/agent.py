@@ -4674,7 +4674,8 @@ async def _process_impl(
     max_output_tokens = config.get("max_output_tokens", 1024)
     top_p = float(config.get("top_p", 0.95))
 
-    # API key: prioriza la descifrada por KeyResolver (multi-tenant DB).
+    # API key: prioriza la descifrada desde la BD propia del Agent Kit
+    # (app/provider_keys.py, cifrado agent:v1:).
     # Fallback: settings.gemini_api_key del .env (legacy / sin provider_id).
     api_key = config.get("resolved_api_key") or settings.gemini_api_key
 

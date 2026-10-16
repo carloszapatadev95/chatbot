@@ -1,0 +1,71 @@
+# =============================================================================
+# Agent Kit — Docker Compose autónomo
+# =============================================================================
+# Stack autocontenido del microservicio **Agent Kit**: agente FastAPI + su
+# PROPIA base PostgreSQL 17 con pgvector (database-per-service).
+#
+# NO se une a la red de ningún anfitrión: la única dependencia externa es la
+# URL del adaptador de tools (AGENT_TOOL_BASE_URL), configurable por variable.
+#
+# Uso:
+#   cp .env.example .env   # completar secretos
+#   docker compose up -d --build
+#   curl -s http://127.0.0.1:8001/health | jq
+# =============================================================================
+
+name: agent-kit
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: agent-kit-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${AGENT_DB_USER:-agentkit}
+      POSTGRES_PASSWORD: ${AGENT_DB_PASSWORD:-agentkit}
+      POSTGRES_DB: ${AGENT_DB_NAME:-agentkit}
+    volumes:
+      - agent-kit-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${AGENT_DB_USER:-agentkit} -d ${AGENT_DB_NAME:-agentkit}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    ports:
+      # Solo loopback del host: la BD nunca queda expuesta en la red.
+      - "127.0.0.1:${AGENT_DB_PORT:-5439}:5432"
+
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agent-kit
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # DSN de la BD PROPIA (sobrescribe el de .env apuntando al servicio db)
+      AGENT_DB_DSN: postgresql://${AGENT_DB_USER:-agentkit}:${AGENT_DB_PASSWORD:-agentkit}@db:5432/${AGENT_DB_NAME:-agentkit}
+      # Adaptador de tools del anfitrión (contrato docs/api/openapi-agent-tools.yaml)
+      AGENT_TOOL_BASE_URL: ${AGENT_TOOL_BASE_URL:-http://host.docker.internal:8080/api/v1}
+    ports:
+      - "${AGENT_HTTP_PORT:-8001}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Solo para desarrollo: código en vivo desde el host.
+      - .:/app
+
+volumes:
+  agent-kit-pgdata:
+
+networks:
+  default:
+    name: agent-kit-net

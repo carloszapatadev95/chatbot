@@ -32,8 +32,8 @@ async def get_pg_pool() -> AsyncGenerator[psycopg.AsyncConnection, None]:
 async def get_http_client() -> AsyncGenerator[httpx.AsyncClient, None]:
     settings = get_settings()
     async with httpx.AsyncClient(
-        base_url=settings.laravel_api_url,
+        base_url=settings.tool_base_url,
         headers={"Authorization": f"Bearer {settings.agent_api_token}"},
-        timeout=15.0,
+        timeout=settings.tool_timeout_seconds,
     ) as client:
         yield client

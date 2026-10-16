@@ -1,6 +1,7 @@
 # =============================================================================
-# Dockerfile del contenedor `agent` (FastAPI + Gemini + pgvector client)
-# ADR-02: contenedor aparte para el agente IA
+# Dockerfile del contenedor `agent-kit` (FastAPI + LLM multi-provider + pgvector)
+# Microservicio autónomo "Agent Kit": su propia BD, sus propias keys, su
+# propio contrato de tools.
 # =============================================================================
 
 FROM python:3.12-slim
@@ -20,21 +21,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR ${APP_DIR}
 
-# Instalar dependencias Python (cacheada en layer separado)
+# Instalar dependencias Python (cacheada en layer separada)
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # Copiar el código (en dev se sobreescribe con mount del volumen)
 COPY . .
 
-# Crear carpeta donde se montará el código del skill
-RUN mkdir -p ${APP_DIR}/app
+RUN chmod +x docker-entrypoint.sh
 
+# La API key de respaldo (GEMINI_API_KEY) es opcional: el Agent Kit resuelve
+# las claves desde su propio registro de proveedores.
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -sf http://localhost:8000/health || exit 1
 
-# uvicorn sin reload (estable bajo carga). Para dev local usar `uvicorn --reload`
-# fuera del contenedor, montando ./agent-python como volumen.
+# Migraciones idempotentes + uvicorn sin reload (estable bajo carga).
+ENTRYPOINT ["sh", "docker-entrypoint.sh"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

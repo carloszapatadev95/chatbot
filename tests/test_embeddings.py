@@ -28,7 +28,7 @@ def _settings(**kwargs) -> Settings:
         gemini_api_key="test-key",
         agent_api_token="test-token-abc123",
         db_dsn="postgresql://chatbot:secret@localhost:5432/chatbot_test",
-        laravel_api_url="http://localhost:8080/api/v1",
+        tool_base_url="http://localhost:8080/api/v1",
         gemini_model="gemini-2.0-flash-exp",
         gemini_embedding_model="gemini-embedding-2",
     )

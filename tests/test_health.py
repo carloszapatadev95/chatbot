@@ -24,7 +24,7 @@ async def test_health_returns_structure(client):
     assert data["status"] in ("ok", "degraded", "down")
     assert "postgres" in data["components"]
     assert "pgvector" in data["components"]
-    assert "gemini" in data["components"]
+    assert "llm" in data["components"]
     assert "agent_token" in data["components"]
 
 
