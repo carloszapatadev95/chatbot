@@ -114,6 +114,34 @@ Docs interactivas: `http://127.0.0.1:8001/docs`.
 
 ---
 
+## Inspeccionar la base de datos
+
+La BD propia se inspecciona de tres formas, sin instalar nada en el host:
+
+**1. GUI web (pgweb) — recomendada.** Perfil opcional de Compose:
+
+```bash
+docker compose --profile tools up -d pgweb   # luego abre http://127.0.0.1:8081
+```
+
+Sirve la GUI en **loopback** (`127.0.0.1:8081`), ya conectada a la BD del agente
+(sin login). Detenerla: `docker compose --profile tools stop pgweb`.
+
+**2. CLI (`psql` en el contenedor):**
+
+```bash
+./db-shell.sh                     # sesión interactiva
+./db-shell.sh --tables            # listar tablas
+./db-shell.sh --counts            # filas por tabla
+./db-shell.sh -c "SELECT * FROM llm_providers;"
+./db-shell.sh --dump > dump.sql   # pg_dump completo
+```
+
+**3. Cliente externo (DBeaver, psql, etc.):** conecta a
+`127.0.0.1:5439`, base/usuario/password `agentkit` (solo loopback del host).
+
+---
+
 ## Arquitectura
 
 ```
@@ -141,7 +169,7 @@ saludos deterministas) en vez de romper el turno.
 ## Tests
 
 ```bash
-docker compose exec -T agent pytest -q     # 742 passed
+docker compose exec -T agent pytest -q     # 743 passed
 ```
 
 Los tests son la barrera de regresión del desacople: entre ellos están

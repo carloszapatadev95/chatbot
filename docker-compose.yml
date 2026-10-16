@@ -63,6 +63,26 @@ services:
       # Solo para desarrollo: código en vivo desde el host.
       - .:/app
 
+  # ---------------------------------------------------------------------------
+  # pgweb — GUI web opcional para inspeccionar la BD propia del Agent Kit.
+  # No arranca por defecto; actívala con el perfil "tools":
+  #   docker compose --profile tools up -d pgweb
+  # Luego abre: http://127.0.0.1:8081
+  # Solo loopback del host y sin autenticación (uso local de desarrollo).
+  # ---------------------------------------------------------------------------
+  pgweb:
+    image: sosedoff/pgweb:latest
+    container_name: agent-kit-pgweb
+    restart: unless-stopped
+    profiles: ["tools"]
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGWEB_DATABASE_URL: postgresql://${AGENT_DB_USER:-agentkit}:${AGENT_DB_PASSWORD:-agentkit}@db:5432/${AGENT_DB_NAME:-agentkit}?sslmode=disable
+    ports:
+      - "127.0.0.1:${AGENT_PGWEB_PORT:-8081}:8081"
+
 volumes:
   agent-kit-pgdata:
 
