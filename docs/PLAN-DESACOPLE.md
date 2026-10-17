@@ -115,7 +115,7 @@ sequenceDiagram
     participant Tools as Adaptador del host
     participant LLM as Proveedor LLM
 
-    Host->>Agent: POST /chat (X-Agent-Token, tenant_id)
+    Host->>Agent: POST /chat (Authorization: Bearer, tenant_id)
     Agent->>DB: recuperar memoria (top-k por tenant)
     Agent->>DB: buscar KB (similitud coseno)
     alt FAQ hit alto
@@ -123,7 +123,7 @@ sequenceDiagram
     else flujo normal
         Agent->>LLM: prompt + contexto + tools
         LLM-->>Agent: tool_call
-        Agent->>Tools: POST contrato v1 (X-Agent-Token, Idempotency-Key)
+        Agent->>Tools: POST contrato v1 (Authorization: Bearer, Idempotency-Key)
         Tools-->>Agent: 200 / problem+json
         Agent->>DB: persistir turno (+embedding)
         Agent-->>Host: ChatResponse
@@ -237,8 +237,9 @@ flowchart TB
   `GEMINI_*` (cierra el "cómo se conecta a la red").
 
 ### 6.2 Seguridad entre servicios
-- **Opción recomendada (corto plazo):** tokens firmados `X-Agent-Token` + TLS en
-  tránsito. Suficiente, simple, ya probado.
+- **Opción recomendada (corto plazo):** token compartido por `Authorization: Bearer`
+  (RFC 6750) + TLS en tránsito. Suficiente, simple, ya probado (`AGENT_API_TOKEN`).
+  `X-Agent-Token` queda **deprecado** (ADR-F).
 - **mTLS** como endurecimiento (K8s/Istio o certs montados) si el despliegue lo pide.
 - Secretos: **nunca** en `.env` versionado (agregar `.gitignore` ya, ver §9).
 
@@ -287,7 +288,7 @@ entorno dev operativo (ahora **stack autónomo** `agent-kit` :8001 + `agent-kit-
   hoy no tiene:
   1. **Adaptador de tools** conforme a `openapi-agent-tools.yaml` v1.
   2. **Canal WhatsApp entrante** (webhook Meta + enrutamiento por `phone_number_id`).
-  3. **Auth por token** (`X-Agent-Token`) emisión/rotación.
+  3. **Auth por token** (`Authorization: Bearer`, RFC 6750) emisión/rotación.
   4. **Fuente de keys** (provisión de proveedores LLM vía API del agente).
 - **Entregables:** conformance test del adaptador en CI + E2E conversación real.
 - **DoD:** `web-aceite` responde una conversación end-to-end contra el mismo agente sin

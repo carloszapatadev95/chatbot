@@ -101,7 +101,8 @@ sequenceDiagram
 - **Externos:** Google Gemini (LLM + embeddings), y opcionalmente Anthropic, OpenAI,
   Cohere, Ollama (claves registradas en `/admin/llm/providers`).
 - **Anfitrión (solo HTTP, ya no datos):** `AGENT_TOOL_BASE_URL` (tools, `Bearer`).
-  `DB_DSN` y `GET /internal/provider-key/{id}` **retirados** del código.
+  `DB_DSN` y `GET /internal/provider-key/{id}` **retirados** del código. Guía para
+  implementar el adaptador: [`CASO-ADAPTADOR-TOOLS.md`](./CASO-ADAPTADOR-TOOLS.md).
 
 ## 6. Decisiones técnicas (ADR)
 
