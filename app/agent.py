@@ -3501,13 +3501,27 @@ def _derive_prompt_cache_key(
 
 
 def _keycap(n: int) -> str:
-    """Número 'bonito' para enumerar opciones en WhatsApp: 1️⃣ … 9️⃣.
-
-    El dígito vive DENTRO del keycap, así que los flujos de selección
-    ('opción 2', 'el 3', '2 para el lunes') no cambian. No existe keycap
-    compuesto desde el 10 → número plano ('10.') para no romper el mapeo.
+    """Número 'bonito' para enumerar opciones en WhatsApp: 1️⃣ … 9️⃣ y,
+    para multi-dígito, keycaps PEGADOS (10 → 1️⃣0️⃣, 12 → 1️⃣2️⃣), porque no
+    existe un keycap simple del 11 en adelante. El dígito vive DENTRO del
+    emoji, así que los flujos de selección ('opción 2', '10', '2 para el
+    lunes') no cambian; y si el cliente RESPONDE copiando keycaps pegados,
+    process() los normaliza a dígitos limpios antes de cualquier parseo.
     """
-    return f"{n}\ufe0f\u20e3" if 1 <= n <= 9 else f"{n}."
+    return "".join(f"{d}\ufe0f\u20e3" for d in str(n))
+
+
+# Keycap pegado en la respuesta del cliente ('1️⃣0️⃣') → dígito limpio ('10').
+# Sin esto, un regex de selección cazaría solo el '1' y agendaría el slot
+# equivocado. Se normaliza UNA sola vez en process(), la entrada pública.
+_KEYCAP_RE = re.compile(r"(\d)\ufe0f\u20e3")
+
+
+def _strip_keycaps(text: str | None) -> str | None:
+    """'1️⃣0️⃣' → '10'. Idempotente con texto plano (no keycaps → igual)."""
+    if not text:
+        return text
+    return _KEYCAP_RE.sub(r"\1", text)
 
 
 # Estilo visual de las listas de OPCIONES en WhatsApp (petición de producto:
@@ -3518,13 +3532,14 @@ def _keycap(n: int) -> str:
 _OPTIONS_FORMAT_RULES = (
     "FORMATO DE OPCIONES (OBLIGATORIO): cuando enumeres opciones que el cliente "
     "elige (servicios, horarios, productos), UNA por línea con NÚMEROS KEYCAP "
-    "1️⃣ 2️⃣ 3️⃣ … hasta 9️⃣ y '10.' desde la 10 (sin '1.' ni viñetas), manteniendo el "
-    "orden EXACTO de la tool (opción 1 = primer resultado). Encabezado con icono "
-    "(📋 servicios · 📅 fecha · 🕒 horarios · 🛍️ productos) y ⏱️ para duraciones. "
-    "Ejemplo:\n"
+    "1️⃣ 2️⃣ 3️⃣ … (multi-dígito con keycaps pegados: 1️⃣0️⃣ 1️⃣1️⃣ 1️⃣2️⃣; sin '1.' ni "
+    "viñetas), manteniendo el orden EXACTO de la tool (opción 1 = primer "
+    "resultado). Encabezado con icono (📋 servicios · 📅 fecha · 🕒 horarios · "
+    "🛍️ productos) y ⏱️ para duraciones. Ejemplo:\n"
     "📋 *Servicios:*\n"
     "1️⃣ *Consulta General* — $800 · ⏱️ 45 min\n"
-    "2️⃣ *Limpieza Dental* — $500 · ⏱️ 30 min"
+    "2️⃣ *Limpieza Dental* — $500 · ⏱️ 30 min\n"
+    "1️⃣0️⃣ *Radiografía* — $1200 · ⏱️ 20 min"
 )
 
 
@@ -5230,6 +5245,10 @@ async def process(
     Ambas llamadas son best-effort (nunca rompen el turno): si Laravel está
     caído o el customer no existe dichos, el flujo cae al comportamiento actual.
     """
+    # Keycaps pegados en la respuesta del cliente ('1️⃣0️⃣' al copiar la lista)
+    # → dígitos limpios ('10') ANTES de cualquier parseo o embedding: sin esto
+    # un regex de selección cazaría solo el '1' y agendaría el slot equivocado.
+    message = _strip_keycaps(message)
     bm = _business_model(config)
     should_persist = (
         bm in ("retail", "hybrid")

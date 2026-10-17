@@ -510,7 +510,24 @@ def test_keycap_de_numeros_para_whatsapp():
 
     assert _keycap(1) == "1\ufe0f\u20e3"
     assert _keycap(9) == "9\ufe0f\u20e3"
-    # No existe keycap compuesto desde el 10 → número plano para no romper
-    # el mapeo de selección.
-    assert _keycap(10) == "10."
-    assert _keycap(3) == "3\ufe0f\u20e3"
+    # Multi-dígito: no existe keycap simple del 11 en adelante → keycaps
+    # PEGADOS (1️⃣0️⃣, 1️⃣2️⃣) para que TODAS las opciones luzcan igual.
+    assert _keycap(10) == "1\ufe0f\u20e3" "0\ufe0f\u20e3"
+    assert _keycap(12) == "1\ufe0f\u20e3" "2\ufe0f\u20e3"
+    assert _keycap(14) == "1\ufe0f\u20e3" "4\ufe0f\u20e3"
+
+
+def test_strip_keycaps_normaliza_respuestas_copiadas():
+    """Si el cliente responde copiando la enumeración ('1️⃣0️⃣'), el parseo
+    numérico debe ver '10' — no quedarse con el '1' y agendar el slot 1."""
+    from app.agent import _strip_keycaps
+
+    assert _strip_keycaps("1\ufe0f\u20e3") == "1"
+    assert _strip_keycaps("1\ufe0f\u20e30\ufe0f\u20e3 para el lunes") == "10 para el lunes"
+    assert _strip_keycaps("quiero el 2\ufe0f\u20e3 de la 1\ufe0f\u20e31\ufe0f\u20e3") == (
+        "quiero el 2 de la 11"
+    )
+    # Texto plano y vacíos intactos.
+    assert _strip_keycaps("10 para el lunes") == "10 para el lunes"
+    assert _strip_keycaps("") == ""
+    assert _strip_keycaps(None) is None
