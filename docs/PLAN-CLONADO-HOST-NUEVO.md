@@ -127,11 +127,12 @@ es algo que **no** habría hecho falta si el kit ya fuese "solo contrato + env".
   normalizada (mismo espacio vectorial que las queries). Preguntas distintas siguen
   cayendo a su ruta correcta (*"puedo pagar con paypal"* → `payment_methods_info`).
   Tests: 754 passed (11 nuevos).
-- [ ] **D3.** `docs/CASO-INSTALACION-HOST-NUEVO.md`: la receta **exacta** verificada en
-  este cutover, en orden: (1) compose + `.env`, (2) contrato/conformance, (3) bootstrap,
-  (4) provisionar tenant, (5) smoke `/chat` (curl real con `tenant.timezone`), (6) Meta
-  webhook + túnel (con la lección del túnel expirado), (7) checklist de hermeticidad de
-  tests del host (pin de `AGENT_URL`, `queue:restart` tras parchear), (8) E2E real.
+- [x] **D3.** `docs/CASO-INSTALACION-HOST-NUEVO.md`: la receta **exacta** verificada en
+  este cutover — HECHO 2026-10-17. Fases 0–7 (kit, red, env, provisión con los curls
+  reales, contrato, cliente /chat, canal WhatsApp, higiene), checklist de verificación
+  ejecutable, tabla "¿y si NO es Laravel?" y fricción conocida HOY vs roadmap P0. Pasos
+  verificados antes de documentarse: `X-Source: agent-kit-admin` (host no-Laravel) e
+  `import_faqs.py --in faqs.json` (camino agnóstico, 30/30).
 - [ ] **DoD:** un ingeniero que NUNCA vio este proyecto clona el repo y levanta un host
   nuevo siguiendo solo `docs/` — sin chat de soporte.
 

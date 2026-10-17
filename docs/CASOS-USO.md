@@ -17,5 +17,6 @@
 | 9 | **Desacople a microservicio autónomo** | [`PLAN-DESACOPLE.md`](./PLAN-DESACOPLE.md) · [`TAREAS-REFACTOR.md`](./TAREAS-REFACTOR.md) | Implementado (4a + 4b + contrato v1) |
 | 10 | Adaptador de tools en host nuevo (`web-aceite`) | [`CASO-ADAPTADOR-TOOLS.md`](./CASO-ADAPTADOR-TOOLS.md) | En progreso |
 | 11 | **Clonar el Agent Kit en un proyecto nuevo sin correcciones** (contrato + env, cero diffs) | [`PLAN-CLONADO-HOST-NUEVO.md`](./PLAN-CLONADO-HOST-NUEVO.md) | Planeado |
+| 12 | **Instalación en un host nuevo (cualquier stack, no solo Laravel)** — receta paso a paso verificada | [`CASO-INSTALACION-HOST-NUEVO.md`](./CASO-INSTALACION-HOST-NUEVO.md) | Documentado |
 
 Estados: `Planeado`, `En progreso`, `Implementado`, `Bloqueado`.
