@@ -117,14 +117,16 @@ es algo que **no** habría hecho falta si el kit ya fuese "solo contrato + env".
 - [ ] **D4.** Test del camino determinista `faq_direct` (KB real → embedding → sim ≥ 0.85
   → respuesta **sin LLM**) y cobertura de la API de FAQs en el runner de conformance.
   La regresión #11 fue invisible justamente porque no existe este test.
-- [ ] **D5.** **FAQ matching tolerante a tildes/redacción** (optimización de ahorro).
-  Evidencia real (2026-10-17): *"cual es tu horario de atencion"* (sin tildes,
-  redacción coloquial) dio `sim=0.786 < 0.85` → ruta `FAQ_CONTEXT` + LLM (respuesta
-  correcta pero con costo); *"¿Hacen envíos a domicilio?"* (exacta) dio `sim=1.000` →
-  `faq_direct` gratis. Escribir sin tildes es el patrón dominante en WhatsApp.
-  Propuesta: pre-check de igualdad difusa sobre texto **normalizado** (casefold, sin
-  tildes ni puntuación) antes del umbral de embeddings — captura esos casos sin bajar
-  el umbral semántico (riesgoso: cruzaría preguntas distintas).
+- [x] **D5.** **FAQ matching tolerante a tildes/redacción** — HECHO 2026-10-17.
+  Evidencia real: *"cual es tu horario de atencion"* (WhatsApp sin tildes) daba
+  `sim=0.786 < 0.85` → LLM; ahora el pre-check difuso sobre texto **normalizado**
+  (`app/faq_text.py`: casefold, sin tildes ni puntuación) lo responde textual
+  gratis (`route=faq_direct via=str sim=0.933 sin_LLM=True`), y las paráfrasis flojas
+  también (*"cuanto dura la consulta"* → `via=str sim=0.936`). El umbral semántico
+  NO se bajó (0.85 en ambos comparadores); el importador re-embedea la KB ya
+  normalizada (mismo espacio vectorial que las queries). Preguntas distintas siguen
+  cayendo a su ruta correcta (*"puedo pagar con paypal"* → `payment_methods_info`).
+  Tests: 754 passed (11 nuevos).
 - [ ] **D3.** `docs/CASO-INSTALACION-HOST-NUEVO.md`: la receta **exacta** verificada en
   este cutover, en orden: (1) compose + `.env`, (2) contrato/conformance, (3) bootstrap,
   (4) provisionar tenant, (5) smoke `/chat` (curl real con `tenant.timezone`), (6) Meta

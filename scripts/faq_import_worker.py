@@ -36,6 +36,7 @@ from psycopg.rows import dict_row  # noqa: E402
 
 from app.deps import get_settings  # noqa: E402
 from app.embeddings import generate_embedding  # noqa: E402
+from app.faq_text import normalize_faq_text  # noqa: E402
 
 
 async def main() -> None:
@@ -66,8 +67,11 @@ async def main() -> None:
                 row = await cur.fetchone()
                 emb_model = (row or {}).get("embedding_model")
 
+                # D5: se embedea la pregunta NORMALIZADA (casefold, sin tildes
+                # ni puntuación) — el mismo espacio vectorial que usa
+                # _try_faq_rag para las queries de los clientes.
                 embedding = await generate_embedding(
-                    question,
+                    normalize_faq_text(question),
                     settings,
                     task_type="RETRIEVAL_DOCUMENT",
                     embedding_model=emb_model,

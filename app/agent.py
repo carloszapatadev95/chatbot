@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+from difflib import SequenceMatcher
 from typing import Any
 
 import httpx
@@ -11,6 +12,7 @@ import psycopg
 
 from .config import Settings
 from .embeddings import generate_embedding
+from .faq_text import normalize_faq_text
 from .providers import provider_factory, NotImplementedProviderException
 from .tools import (
     TOOLS_SCHEMA,
@@ -56,6 +58,14 @@ _VALID_BUSINESS_MODELS = ("services", "retail", "hybrid")
 # CASO-10 aprobado (docs/PLAN-FAQ-RAG-CASO-10.md).
 _FAQ_SIM_DIRECT = 0.85
 _FAQ_SIM_CONTEXT = 0.4
+
+# D5 — Pre-check de TEXTO normalizado (casefold, sin tildes ni puntuación)
+# contra las preguntas de la KB, ANTES de pagar embedding. Evidencia real
+# (2026-10-17): "cual es tu horario de atencion" (WhatsApp sin tildes) daba
+# sim semántica 0.786 < 0.85 y terminaba en LLM; con texto normalizado su
+# ratio difuso es ~0.93 → respuesta directa gratis. Mismo bar de confianza
+# que el semántico (0.85): NO se baja el umbral de embeddings.
+_FAQ_STR_DIRECT = 0.85
 
 # ---------------------------------------------------------------------------
 # Ahorro de tokens: ventanas y recortes aplicados SIEMPRE, en el agente
@@ -4212,11 +4222,43 @@ async def _try_faq_rag(
             if await has_kb.fetchone() is None:
                 return None
 
-            # Embedding del QUERY con el modelo por defecto (settings
-            # gemini_embedding_model), idéntico al que usó /embed al persistir
-            # los vectores de la KB (agnóstico del LLM del tenant).
+            # D5 — Pre-check de TEXTO normalizado (casefold, sin tildes ni
+            # puntuación) contra las preguntas de la KB: en WhatsApp casi
+            # nadie tilda y esas variantes caían bajo el umbral semántico
+            # (evidencia real 2026-10-17: "cual es tu horario de atencion"
+            # → sim 0.786 < 0.85 → LLM). Con texto normalizado el ratio
+            # difuso captura el caso y responde textual SIN embedding ni LLM.
+            cur = await conn.execute(
+                "SELECT fe.id AS str_faq_id, fe.question, fe.answer "
+                "FROM faq_entries fe "
+                "WHERE fe.tenant_id = %(tenant_id)s AND fe.is_active = true "
+                "ORDER BY fe.id LIMIT 1000",
+                {"tenant_id": tenant_id},
+            )
+            str_rows = await cur.fetchall()
+            norm_msg = normalize_faq_text(text)
+            best_ratio, best_row = 0.0, None
+            for str_row in str_rows or []:
+                ratio = SequenceMatcher(
+                    None, norm_msg, normalize_faq_text(str_row["question"])
+                ).ratio()
+                if ratio > best_ratio:
+                    best_ratio, best_row = ratio, str_row
+            if best_row is not None and best_ratio >= _FAQ_STR_DIRECT:
+                return {
+                    "action": "direct",
+                    "sim": float(best_ratio),
+                    "faq_id": best_row["str_faq_id"],
+                    "reply": _shortcut_response(best_row["answer"], conversation_id),
+                    "via": "str",
+                }
+
+            # Embedding del QUERY NORMALIZADO: el importador embedea las
+            # preguntas de la KB ya normalizadas (mismo espacio vectorial en
+            # ambos lados), con el modelo por defecto (settings
+            # gemini_embedding_model), agnóstico del LLM del tenant.
             query_vec = await generate_embedding(
-                text, settings, task_type="RETRIEVAL_QUERY"
+                norm_msg or text, settings, task_type="RETRIEVAL_QUERY"
             )
             if not query_vec:
                 return None
@@ -4250,6 +4292,7 @@ async def _try_faq_rag(
             "sim": sim,
             "faq_id": row["faq_id"],
             "reply": _shortcut_response(row["answer"], conversation_id),
+            "via": "embedding",
         }
 
     if sim >= _FAQ_SIM_CONTEXT:
@@ -4655,7 +4698,8 @@ async def _process_impl(
         if faq_rag is not None:
             if faq_rag["action"] == "direct":
                 logger.info(
-                    "AHORRO_TOKEN route=faq_direct tenant=%s conv=%s sim=%.3f faq=%s sin_LLM=True",
+                    "AHORRO_TOKEN route=faq_direct via=%s tenant=%s conv=%s sim=%.3f faq=%s sin_LLM=True",
+                    faq_rag.get("via", "embedding"),
                     tenant_id, conversation_id, faq_rag["sim"], faq_rag["faq_id"],
                 )
                 return faq_rag["reply"]

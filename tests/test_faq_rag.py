@@ -28,12 +28,14 @@ def _min_settings():
 
 
 class _FakeConn:
-    """Pseudo-conexión psycopg async: primer execute() responde el fail-fast de
-    KB, el segundo el top-1 de similitud."""
+    """Pseudo-conexión psycopg async. Despacha POR SQL (no por orden de
+    ejecución): fail-fast de KB, listado para el pre-check de texto (D5)
+    y top-1 semántico."""
 
-    def __init__(self, has_kb: bool, faq_row: dict | None):
+    def __init__(self, has_kb: bool, faq_row: dict | None, str_rows: list | None = None):
         self._has_kb = has_kb
         self._faq_row = faq_row
+        self._str_rows = str_rows
         self.executed = []
 
     async def __aenter__(self):
@@ -44,13 +46,20 @@ class _FakeConn:
 
     async def execute(self, sql, params=None):
         self.executed.append(sql)
-        if len(self.executed) == 1:
+        if "SELECT 1 FROM faq_embeddings" in sql:
             has_kb = self._has_kb
 
             async def kb_fetchone():
                 return [1] if has_kb else None
 
             return SimpleNamespace(fetchone=kb_fetchone)
+        if "AS str_faq_id" in sql:
+            rows = list(self._str_rows or [])
+
+            async def str_fetchall():
+                return rows
+
+            return SimpleNamespace(fetchall=str_fetchall)
         faq_row = self._faq_row
 
         async def q_fetchone():
@@ -59,11 +68,11 @@ class _FakeConn:
         return SimpleNamespace(fetchone=q_fetchone)
 
 
-def _patch_pg(has_kb: bool = True, faq_row: dict | None = None):
+def _patch_pg(has_kb: bool = True, faq_row: dict | None = None, str_rows: list | None = None):
     """Parchea app.agent.psycopg con una conexión fake. Devuelve el módulo fake
     (permite inspeccionar si se consultó la BD) y el patcher sin empezar (los
     tests lo activan con `with patcher:`)."""
-    conn = _FakeConn(has_kb, faq_row)
+    conn = _FakeConn(has_kb, faq_row, str_rows)
     fake_pg = MagicMock()
     fake_pg.AsyncConnection.connect = AsyncMock(return_value=conn)
     patcher = patch("app.agent.psycopg", fake_pg)
@@ -72,6 +81,14 @@ def _patch_pg(has_kb: bool = True, faq_row: dict | None = None):
 
 def _faq_row(sim: float, question: str = "¿Hacen envíos?", answer: str = "Sí, a todo el país."):
     return {"faq_id": 7, "question": question, "answer": answer, "similarity": sim}
+
+
+def _str_rows(*triples):
+    """Filas del listado para el pre-check de texto (D5): (faq_id, pregunta, respuesta)."""
+    return [
+        {"str_faq_id": fid, "question": question, "answer": answer}
+        for fid, question, answer in triples
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +250,126 @@ async def test_rag_mensaje_vacio_devuelve_none():
         result = await _try_faq_rag("   ", "t-1", "conv-f", _min_settings())
     assert result is None
     assert len(conn.executed) == 0
+
+
+# ---------------------------------------------------------------------------
+# D5 — Pre-check de texto normalizado (WhatsApp sin tildes) antes del embedding
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_rag_str_match_sin_tildes_directo_sin_embedding():
+    """Caso WhatsApp: nadie tilda. "hacen envios a domicilio?" debe dar la
+    respuesta textual de la KB SIN pagar embedding ni LLM."""
+    fake_pg, conn, patcher = _patch_pg(
+        has_kb=True,
+        faq_row=_faq_row(sim=0.5),
+        str_rows=_str_rows((44, "¿Hacen envíos a domicilio?", "Sí, también retiro en tienda.")),
+    )
+    with patcher, patch(
+        "app.agent.generate_embedding",
+        new_callable=AsyncMock,
+        return_value=[0.1] * 768,
+    ) as embed:
+        result = await _try_faq_rag("hacen envios a domicilio?", "t-1", "conv-f", _min_settings())
+    assert result is not None
+    assert result["action"] == "direct"
+    assert result["via"] == "str"
+    assert result["sim"] >= 0.85
+    assert result["faq_id"] == 44
+    assert result["reply"]["reply"] == "Sí, también retiro en tienda."
+    # El pre-check de texto es gratis: ni embedding ni LLM.
+    embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rag_str_match_caso_real_whatsapp_sin_tildes():
+    """Evidencia real 2026-10-17: "cual es tu horario de atencion" (redacción
+    coloquial, sin tildes) contra la FAQ "¿Cuál es el horario de atención?"
+    daba sim semántica 0.786 → LLM. Con texto normalizado: directa y gratis."""
+    fake_pg, conn, patcher = _patch_pg(
+        has_kb=True,
+        faq_row=_faq_row(sim=0.786),
+        str_rows=_str_rows(
+            (33, "¿Cuál es el horario de atención?", "Atendemos de lunes a sábado, de 9:00 am a 6:00 pm.")
+        ),
+    )
+    with patcher, patch(
+        "app.agent.generate_embedding",
+        new_callable=AsyncMock,
+        return_value=[0.1] * 768,
+    ) as embed:
+        result = await _try_faq_rag(
+            "cual es tu horario de atencion", "t-1", "conv-f", _min_settings()
+        )
+    assert result is not None
+    assert result["action"] == "direct"
+    assert result["via"] == "str"
+    assert result["sim"] >= 0.85
+    embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rag_pregunta_exacta_con_tildes_via_str():
+    """La pregunta EXACTA ya no paga embedding: el pre-check de texto la
+    resuelve con ratio 1.0 antes del camino semántico."""
+    fake_pg, conn, patcher = _patch_pg(
+        has_kb=True,
+        faq_row=_faq_row(sim=0.99),
+        str_rows=_str_rows((7, "¿Hacen envíos?", "Sí, a todo el país.")),
+    )
+    with patcher, patch(
+        "app.agent.generate_embedding",
+        new_callable=AsyncMock,
+        return_value=[0.1] * 768,
+    ) as embed:
+        result = await _try_faq_rag("¿Hacen envíos?", "t-1", "conv-f", _min_settings())
+    assert result is not None and result["action"] == "direct"
+    assert result["via"] == "str"
+    assert result["sim"] == pytest.approx(1.0)
+    embed.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_rag_str_no_cruza_preguntas_distintas():
+    """El pre-check de texto NO debe responder una FAQ distinta con palabras
+    parecidas: cae al camino semántico (contexto) como antes."""
+    fake_pg, conn, patcher = _patch_pg(
+        has_kb=True,
+        faq_row=_faq_row(sim=0.62, question="¿Puedo cancelar mi cita?"),
+        str_rows=_str_rows((7, "¿Puedo cancelar mi cita?", "Sí, avísanos con 24h de antelación.")),
+    )
+    with patcher, patch(
+        "app.agent.generate_embedding",
+        new_callable=AsyncMock,
+        return_value=[0.1] * 768,
+    ):
+        result = await _try_faq_rag("puedo pagar con paypal", "t-1", "conv-f", _min_settings())
+    assert result is not None
+    assert result["action"] == "context"
+    assert "via" not in result
+
+
+@pytest.mark.asyncio
+async def test_rag_semantic_embedea_query_normalizada():
+    """Sin match de texto, la query se embedea NORMALIZADA (mismo espacio
+    vectorial que los documentos del importador)."""
+    fake_pg, conn, patcher = _patch_pg(
+        has_kb=True,
+        faq_row=_faq_row(sim=0.93),
+        str_rows=_str_rows((44, "¿Hacen envíos a domicilio?", "Sí, también retiro en tienda.")),
+    )
+    with patcher, patch(
+        "app.agent.generate_embedding",
+        new_callable=AsyncMock,
+        return_value=[0.1] * 768,
+    ) as embed:
+        result = await _try_faq_rag("¿cuánto tarda el envío?", "t-1", "conv-f", _min_settings())
+    assert result is not None
+    assert result["action"] == "direct"
+    assert result["via"] == "embedding"
+    embed.assert_awaited_once()
+    # El texto enviado al embedding es el normalizado, no el crudo.
+    assert embed.await_args.args[0] == "cuanto tarda el envio"
 
 
 # ---------------------------------------------------------------------------
