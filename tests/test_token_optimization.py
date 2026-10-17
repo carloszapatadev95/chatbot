@@ -22,16 +22,18 @@ from app.agent import (
 # deliberadamente holgados (~120% de los valores del refactor) para que un
 # cambio marginal de redacción no los rompa, pero cualquier regla nueva
 # sustancial debe caber o compensarse recortando verborrea.
+# Baseline re-medido 17-oct-2026 (D6: reglas de formato de opciones con
+# iconos/keycaps, _OPTIONS_FORMAT_RULES ≈ +490 chars en los tres prompts).
 _EXPECTED = {
-    "services": 1993,
-    "retail": 4522,
-    "hybrid": 5018,
+    "services": 2481,
+    "retail": 5010,
+    "hybrid": 5506,
 }
 
 _LIMITS = {
-    "services": 2400,
-    "retail": 5500,
-    "hybrid": 6100,
+    "services": 2977,
+    "retail": 6012,
+    "hybrid": 6607,
 }
 
 

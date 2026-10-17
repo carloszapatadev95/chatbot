@@ -792,7 +792,7 @@ async def _orders_by_phone_reply(
             f"{'Retiro en el local' if o.get('fulfillment_type') == 'PICKUP' else 'Envío a domicilio'}."
             f"{_expiry_of(o)}"
         )
-        return _resp(f"Tienes 1 pedido:\n\n{line}\n\n¿Deseas consultarlo, modificarlo o cancelarlo?")
+        return _resp(f"📦 *Tienes 1 pedido:*\n\n{line}\n\n¿Deseas consultarlo, modificarlo o cancelarlo?")
 
     lines = []
     for i, o in enumerate(orders[:10], 1):
@@ -801,12 +801,12 @@ async def _orders_by_phone_reply(
             for it in (o.get("items") or [])[:3]
         )
         lines.append(
-            f"{i}. {o.get('order_number')} — {_badge_of(o)} — "
+            f"{_keycap(i)} {o.get('order_number')} — {_badge_of(o)} — "
             f"${_as_float(o.get('total'), 0.0):.2f} ({items_txt})"
             f"{_expiry_of(o)}"
         )
     return _resp(
-        f"Tus pedidos ({result.get('total', len(orders))}):\n\n"
+        f"📦 *Tus pedidos* ({result.get('total', len(orders))}):\n\n"
         + "\n".join(lines)
         + "\n\nEnvíame el código (ORD-XXXX) de uno para verlo, modificarlo o cancelarlo."
     )
@@ -3275,7 +3275,11 @@ def _looks_like_service_listing(text: str | None) -> bool:
     if not t:
         return False
     items = re.findall(
-        r"(?:^|\n)\s*\d{1,2}\s*[.)]\s+\*{0,2}[^*\n]{2,60}\*{0,2}\s*"
+        # Enumeración de opciones: '1.' / '1)' clásico O keycap '1️⃣' (dígito +
+        # VS16 + U+20E3 — el estilo WhatsApp del producto). El contenido sigue
+        # exigiendo duración o precio, así que un listado de horas sueltas
+        # ('1. 09:00 am') sigue SIN contar como listado de servicios.
+        r"(?:^|\n)\s*\d{1,2}(?:\ufe0f\u20e3|\s*[.)])\s*\*{0,2}[^*\n]{2,60}\*{0,2}\s*"
         r"(?:\(\s*\d+\s*(?:min|min\.|minutos?)\s*\)|[-–—]\s*\$|\$\s?\d[\d.,]*)",
         t,
         re.IGNORECASE,
@@ -3496,6 +3500,34 @@ def _derive_prompt_cache_key(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _keycap(n: int) -> str:
+    """Número 'bonito' para enumerar opciones en WhatsApp: 1️⃣ … 9️⃣.
+
+    El dígito vive DENTRO del keycap, así que los flujos de selección
+    ('opción 2', 'el 3', '2 para el lunes') no cambian. No existe keycap
+    compuesto desde el 10 → número plano ('10.') para no romper el mapeo.
+    """
+    return f"{n}\ufe0f\u20e3" if 1 <= n <= 9 else f"{n}."
+
+
+# Estilo visual de las listas de OPCIONES en WhatsApp (petición de producto:
+# "que enumere con iconos y se vea bonito"). Compartido por los tres prompts
+# (services/retail/hybrid) para que el formato sea idéntico en todos los
+# negocios. _looks_like_service_listing reconoce AMBOS formatos (keycap y
+# '1.'), así que los guards no dependen del estilo.
+_OPTIONS_FORMAT_RULES = (
+    "FORMATO DE OPCIONES (OBLIGATORIO): cuando enumeres opciones que el cliente "
+    "elige (servicios, horarios, productos), UNA por línea con NÚMEROS KEYCAP "
+    "1️⃣ 2️⃣ 3️⃣ … hasta 9️⃣ y '10.' desde la 10 (sin '1.' ni viñetas), manteniendo el "
+    "orden EXACTO de la tool (opción 1 = primer resultado). Encabezado con icono "
+    "(📋 servicios · 📅 fecha · 🕒 horarios · 🛍️ productos) y ⏱️ para duraciones. "
+    "Ejemplo:\n"
+    "📋 *Servicios:*\n"
+    "1️⃣ *Consulta General* — $800 · ⏱️ 45 min\n"
+    "2️⃣ *Limpieza Dental* — $500 · ⏱️ 30 min"
+)
+
+
 def _PROMPT_SERVICES(name: str, tone: str) -> str:
     return (
         f"Eres {name}, la RECEPCIONISTA por WhatsApp de un negocio de SERVICIOS "
@@ -3530,7 +3562,7 @@ def _PROMPT_SERVICES(name: str, tone: str) -> str:
         "personal, NO omitas, NO intercales. El número del cliente se mapea directo "
         "a ese orden.\n"
         "- Responde en español CONCISO (3-5 líneas), amable y sin repetir listas ya "
-        "mostradas."
+        "mostradas.\n\n" + _OPTIONS_FORMAT_RULES
     )
 
 
@@ -3605,7 +3637,7 @@ def _PROMPT_RETAIL(name: str, tone: str, catalog_landing_url: str | None = None)
         "explícito, llama cancel_order con el código (ej. 'cancela mi pedido ORD-0001').\n"
         "- PAID/LOCKED: ya pagado/procesado, NO admite modificaciones ni cancelación.\n"
         "- MODIFICAR un PENDING: modify_order con order_number y product_id REALES de "
-        "search_catalog."
+        "search_catalog.\n\n" + _OPTIONS_FORMAT_RULES
     )
 
     if catalog_landing_url:
@@ -3688,6 +3720,7 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "- MODIFICAR un PENDING: modify_order con order_number y product_id REALES de "
         "search_catalog.\n"
         "- Responde en español CONCISO (3-5 líneas), sin repetir listas ya mostradas."
+        "\n\n" + _OPTIONS_FORMAT_RULES
     )
     if catalog_landing_url:
         base += _catalog_large_section("hybrid", catalog_landing_url)

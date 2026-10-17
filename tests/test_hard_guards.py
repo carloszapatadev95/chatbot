@@ -170,6 +170,10 @@ class TestServiceListingExemption:
         "1. **Consulta General** (45 min) - $800.00\n2. **Limpieza** (30 min) $500",
         "\n1. Consulta General (45 min)\n2. Limpieza Dental (30 min)\n3.",
         "1. **Ventilador** - $60.00\n2. **Cama** - $180.00",  # retail
+        # Estilo WhatsApp con keycaps (D6): el dígito vive dentro del emoji
+        "1️⃣ *Consulta General* — $800 · ⏱️ 45 min\n2️⃣ *Limpieza Dental* — $500 · ⏱️ 30 min",
+        "📋 *Servicios:*\n1️⃣ *Consulta General* — $800\n2️⃣ *Limpieza Dental* — $500",
+        "🛍️ *Catálogo:*\n1️⃣ *Cama* — $180\n2️⃣ *Plancha* — $17",
     ])
     def test_looks_like_service_listing(self, text):
         assert _looks_like_service_listing(text) is True
@@ -496,3 +500,17 @@ async def test_process_service_listing_with_soft_closing_reaches_client():
     assert "Extracción" in out["reply"]
     assert out["reply"] != "Un momento, estoy verificando eso con el sistema y te confirmo en seguida."
     assert out["booking_success"] is False
+
+# ---------------------------------------------------------------------------
+# _keycap — numeración "bonita" de opciones para WhatsApp (1️⃣ … 9️⃣)
+# ---------------------------------------------------------------------------
+
+def test_keycap_de_numeros_para_whatsapp():
+    from app.agent import _keycap
+
+    assert _keycap(1) == "1\ufe0f\u20e3"
+    assert _keycap(9) == "9\ufe0f\u20e3"
+    # No existe keycap compuesto desde el 10 → número plano para no romper
+    # el mapeo de selección.
+    assert _keycap(10) == "10."
+    assert _keycap(3) == "3\ufe0f\u20e3"
