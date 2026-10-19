@@ -43,6 +43,24 @@ class Settings(BaseSettings):
     )
     tool_timeout_seconds: float = 15.0
 
+    # --- Integración GeoLub (inteligencia de mercado, OPCIONAL) ---
+    # Las tools de mercado SOLO se exponen a los tenants del allowlist
+    # GEO_LUB_TENANTS (ids separados por coma) y si hay token configurado.
+    # Sin token o sin allowlist quedan OCULTAS para todos (R1: aislamiento).
+    geolub_base_url: str = Field(
+        default="http://host.docker.internal:8080/api/v1",
+        validation_alias=AliasChoices("GEO_LUB_API_URL", "GEOLUB_API_URL"),
+    )
+    geolub_api_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("GEO_LUB_API_TOKEN", "GEOLUB_API_TOKEN"),
+    )
+    geolub_tenants: str = Field(
+        default="",
+        validation_alias=AliasChoices("GEO_LUB_TENANTS", "GEOLUB_TENANTS"),
+    )
+    geolub_timeout_seconds: float = 12.0
+
     # --- Clave de cifrado en reposo de las API keys de proveedores ---
     # Fernet (base64, 32 bytes). Ver `app/provider_keys.py`.
     agent_encryption_key: str = ""

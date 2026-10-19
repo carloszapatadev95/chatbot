@@ -394,9 +394,81 @@ TOOLS_SCHEMA: list[dict] = [
                     },
                 },
             },
+            # ---------------- INTELIGENCIA GEOLUB (solo allowlist) -------
+            # Se añaden al schema del LLM únicamente cuando el tenant está
+            # en GEO_LUB_TENANTS: el resto de tenants jamás las ve (R1).
+            {
+                "name": "search_lubricant_market",
+                "description": (
+                    "Busca en el mapa REAL de competidores del mercado de lubricantes: "
+                    "qué locales venden una marca, su abastecimiento, nivel de precios, "
+                    "dirección, teléfono y ventas estimadas del local. Úsala cuando el "
+                    "usuario pregunte dónde consigue una marca, qué locales la venden, "
+                    "si hay escasez, o datos de un competidor concreto."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "brand": {
+                            "type": "string",
+                            "description": (
+                                "Marca opcional a filtrar (ej. Mobil, Shell, PDV, "
+                                "Castrol, Total). Sin marca, devuelve todos los locales."
+                            ),
+                        },
+                        "stock_status": {
+                            "type": "string",
+                            "enum": ["Abastecido", "Escasez", "Sin stock de marcas líderes"],
+                            "description": "Filtro opcional por estado de abastecimiento del local.",
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "get_lubricant_market_analytics",
+                "description": (
+                    "Resumen del mercado de lubricantes: participación de marcas, "
+                    "dominantes en vitrina, estructura del canal, abastecimiento, "
+                    "precios promedio por marca y top locales por ventas estimadas. "
+                    "Úsala para preguntas amplias sobre el mercado o el negocio."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+            },
         ],
     },
 ]
+
+# ---------------------------------------------------------------------------
+# Tools de GeoLub (inteligencia de mercado) — NO son tools del anfitrión:
+# se consumen DIRECTO desde la API v1 de GeoLub (Bearer token propio) y solo
+# se exponen a los tenants del allowlist (R1: nunca a todos los tenants).
+# ---------------------------------------------------------------------------
+GEOLUB_TOOL_NAMES: tuple[str, ...] = (
+    "search_lubricant_market",
+    "get_lubricant_market_analytics",
+)
+
+
+def geolub_enabled_for_tenant(settings, tenant_id: str | None) -> bool:
+    """True si GeoLub está configurado (token) y el tenant está en el allowlist.
+
+    El allowlist (settings.geolub_tenants) es una lista de ids separados por
+    coma. Sin token o sin allowlist, ninguna conversación ve las tools.
+    """
+    token = (getattr(settings, "geolub_api_token", "") or "").strip()
+    if not token or not tenant_id:
+        return False
+    allow = {
+        t.strip()
+        for t in (getattr(settings, "geolub_tenants", "") or "").split(",")
+        if t.strip()
+    }
+    return tenant_id in allow
 
 # Qué tools se exponen por modelo de negocio. La autoridad es `business_model`
 # del tenant (columna de la BD), NO el contenido del mensaje del cliente.
@@ -438,11 +510,17 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
 VALID_BUSINESS_MODELS = tuple(BUSINESS_MODEL_TOOLS.keys())
 
 
-def schemas_for_business_model(business_model: str | None) -> list[dict]:
+def schemas_for_business_model(
+    business_model: str | None, geolub_enabled: bool = False
+) -> list[dict]:
     """Devuelve el TOOLS_SCHEMA filtrado al modelo de negocio del tenant.
 
-    'services' → 5 tools de agenda; 'retail' → 3 tools de venta;
-    'hybrid' → las 8. Cualquier valor desconocido cae a 'services' (defensivo).
+    'services' → 5 tools de agenda; 'retail' → 7 tools de venta;
+    'hybrid' → todas. Cualquier valor desconocido cae a 'services' (defensivo).
+
+    Las tools de GeoLub (inteligencia de mercado) son ORTOGONALES al modelo
+    de negocio: se añaden SOLO si geolub_enabled (tenant del allowlist), a
+    cualquiera de los tres modelos.
     """
     bm = (business_model or "services").lower()
     names = BUSINESS_MODEL_TOOLS.get(bm, BUSINESS_MODEL_TOOLS["services"])
@@ -451,6 +529,12 @@ def schemas_for_business_model(business_model: str | None) -> list[dict]:
         for fn in TOOLS_SCHEMA[0].get("function_declarations", [])
         if fn.get("name") in names
     ]
+    if geolub_enabled:
+        decls.extend(
+            fn
+            for fn in TOOLS_SCHEMA[0].get("function_declarations", [])
+            if fn.get("name") in GEOLUB_TOOL_NAMES
+        )
     return [{"function_declarations": decls}]
 
 
@@ -1140,8 +1224,101 @@ async def _dispatch(
         return await _get_customer_orders(
             tenant_id, args, client, conversation_id, customer_phone
         )
+    elif tool_name == "search_lubricant_market":
+        return await _search_lubricant_market(args)
+    elif tool_name == "get_lubricant_market_analytics":
+        return await _get_lubricant_market_analytics()
     else:
         raise ValueError(f"Unknown tool: {tool_name}")
+
+
+# ---------------------------------------------------------------------------
+# Tools de GeoLub (inteligencia de mercado — API propia con Bearer token)
+# ---------------------------------------------------------------------------
+# Consumen DIRECTO la API v1 de GeoLub (no el adaptador del anfitrión): el
+# token y la URL viven en Settings (GEO_LUB_API_URL / GEO_LUB_API_TOKEN).
+# Solo el dispatcher las invoca cuando el LLM de un tenant del allowlist las
+# llama; el schema nunca las expone al resto (R1).
+
+async def _geolub_request(path: str, params: dict[str, str] | None = None) -> dict:
+    """GET a la API de GeoLub con errores amigables para el LLM."""
+    from app.deps import get_settings
+
+    settings = get_settings()
+    try:
+        async with httpx.AsyncClient(
+            base_url=(settings.geolub_base_url or "").rstrip("/"),
+            headers={
+                "Authorization": f"Bearer {settings.geolub_api_token}",
+                "Accept": "application/json",
+            },
+            timeout=settings.geolub_timeout_seconds,
+        ) as client:
+            resp = await client.get(path, params=params)
+    except httpx.TimeoutException:
+        logger.warning("GeoLub timeout path=%s", path)
+        return {"error": {"code": "market_timeout", "detail": "La consulta al mercado tardó demasiado."}}
+    except httpx.RequestError as exc:
+        logger.warning("GeoLub request error: %s", exc)
+        return {"error": {"code": "market_unreachable", "detail": "Servicio de mercado no disponible."}}
+
+    if resp.status_code != 200:
+        return {"error": {"code": "market_error", "detail": f"GeoLub respondió {resp.status_code}."}}
+
+    return _safe_json(resp)
+
+
+async def _search_lubricant_market(args: dict[str, Any]) -> dict:
+    """Locales del mercado real: marca, abastecimiento, precios y estimación."""
+    brand = str(args.get("brand") or "").strip()
+    stock = str(args.get("stock_status") or "").strip()
+
+    params: dict[str, str] = {}
+    if brand:
+        params["brand"] = brand
+    if stock:
+        params["stock"] = stock
+
+    data = await _geolub_request("/competitors", params=params or None)
+    if "error" in data:
+        return data
+
+    locales: list[dict] = []
+    for c in data.get("data") or []:
+        if not isinstance(c, dict):
+            continue
+        market = c.get("market") or {}
+        locales.append({
+            "name": c.get("name"),
+            "type": c.get("type"),
+            "address": c.get("address"),
+            "phone": c.get("phone"),
+            "brands": c.get("brands") or [],
+            "stock_status": market.get("stock_status"),
+            "price_level": market.get("price_level"),
+            "dominant_brand": market.get("dominant_brand"),
+            "sales_estimate": c.get("sales_estimate"),
+            "maps_url": (c.get("links") or {}).get("maps"),
+        })
+
+    return {
+        "locales": locales,
+        "total": (data.get("meta") or {}).get("total", len(locales)),
+        "filtered_by_brand": brand or None,
+        "filtered_by_stock": stock or None,
+    }
+
+
+async def _get_lubricant_market_analytics() -> dict:
+    """Resumen del mercado: participación, canal, precios y ranking.
+
+    GeoLub envuelve la respuesta en {"data": {...}}; se aplana para que el
+    LLM reciba las métricas directamente.
+    """
+    data = await _geolub_request("/analytics")
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        return data["data"]
+    return data
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ from .tools import (
     get_catalog_products,
     get_checkout_state,
     get_stored_slots,
+    geolub_enabled_for_tenant,
     reset_checkout_field,
     schemas_for_business_model,
     store_catalog_products,
@@ -3386,6 +3387,22 @@ def _temporal_anchor(config: dict) -> str:
     )
 
 
+_GEOLUB_PROMPT_BLOCK = """
+
+## INTELIGENCIA DE MERCADO (GeoLub)
+Además de tus funciones normales, puedes consultar datos REALES del mercado de
+lubricantes con dos tools:
+- search_lubricant_market: locales competidores que venden una marca (con
+  abastecimiento, nivel de precios, dirección, teléfono y ventas estimadas).
+- get_lubricant_market_analytics: resumen del mercado (participación de
+  marcas, precios promedio, top locales por ventas estimadas).
+Úsalas SOLO cuando el usuario pregunte por el mercado, la competencia o dónde
+conseguir una marca; para pedidos y citas del negocio usa tus tools normales.
+Los datos que devuelven son reales: NUNCA inventes locales, marcas ni precios.
+Si una tool devuelve error, dilo con naturalidad y ofrece continuar el flujo.
+"""
+
+
 def _build_stable_prompt_core(config: dict) -> str:
     """NÚCLEO ESTABLE del system prompt — la porción CACHEABLE del particionador.
 
@@ -4384,13 +4401,24 @@ async def _process_impl(
     # de prefijo del proveedor) y la cola volátil (fecha, Nivel A/B, teléfono)
     # al final — el hash del core alimenta la key derivada, nunca IDs persistidos.
     stable_prompt_core = _build_stable_prompt_core(config)
-    system_prompt = stable_prompt_core + _build_volatile_prompt_tail(
-        config, customer_phone
+
+    # GeoLub (inteligencia de mercado): SOLO tenants del allowlist. El bloque
+    # de prompt se antepone a la cola volátil sin tocar el núcleo estable:
+    # el hash del core (que alimenta la key derivada) permanece intacto.
+    geolub_on = geolub_enabled_for_tenant(settings, tenant_id)
+    geolub_block = _GEOLUB_PROMPT_BLOCK if geolub_on else ""
+
+    system_prompt = (
+        stable_prompt_core
+        + geolub_block
+        + _build_volatile_prompt_tail(config, customer_phone)
     )
 
     # Fresh Start: las tools expuestas al LLM las decide SOLO el business_model
     # del tenant (columna de BD), nunca el contenido del mensaje del cliente.
-    tools = schemas_for_business_model(business_model)
+    # Las tools de mercado se añaden aparte, por allowlist (R1) y de forma
+    # ortogonal al modelo de negocio.
+    tools = schemas_for_business_model(business_model, geolub_enabled=geolub_on)
 
     # Bloqueo de transición Cita→Venta: si el cliente acaba de responder con un
     # número de la lista de horarios que YA mostró check_availability, la cita
@@ -4406,15 +4434,16 @@ async def _process_impl(
     retail_locked = _retail_flow_locked(business_model, conversation_id, message)
     if slot_pending:
         # La reserva pendiente gana sobre el aislamiento de venta: agenda SOLO
-        # (cubre hybrid con carrito activo).
-        tools = schemas_for_business_model("services")
+        # (cubre hybrid con carrito activo). Las tools de mercado se mantienen
+        # por allowlist: son de solo lectura y no interfieren en el flujo.
+        tools = schemas_for_business_model("services", geolub_enabled=geolub_on)
         retail_locked = False
         logger.info(
             "Slot pending (conv=%s): reservation obligatory, catalog tools hidden — no transition to sale",
             conversation_id,
         )
     elif retail_locked:
-        tools = schemas_for_business_model("retail")
+        tools = schemas_for_business_model("retail", geolub_enabled=geolub_on)
         logger.info(
             "Retail flow isolated (conv=%s): agenda tools hidden from LLM",
             conversation_id,
