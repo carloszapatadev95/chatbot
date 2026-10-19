@@ -404,7 +404,8 @@ TOOLS_SCHEMA: list[dict] = [
                     "qué locales venden una marca, su abastecimiento, nivel de precios, "
                     "dirección, teléfono y ventas estimadas del local. Úsala cuando el "
                     "usuario pregunte dónde consigue una marca, qué locales la venden, "
-                    "si hay escasez, o datos de un competidor concreto."
+                    "si hay escasez, o datos de un competidor concreto (en ese caso usa "
+                    "el parámetro name con el nombre del local)."
                 ),
                 "parameters": {
                     "type": "object",
@@ -420,6 +421,15 @@ TOOLS_SCHEMA: list[dict] = [
                             "type": "string",
                             "enum": ["Abastecido", "Escasez", "Sin stock de marcas líderes"],
                             "description": "Filtro opcional por estado de abastecimiento del local.",
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": (
+                                "Nombre (o parte del nombre) de un competidor concreto. "
+                                "Úsalo cuando el usuario pregunte por un local específico "
+                                "(ej. '¿cuánto vende X?') para recibir solo ese local con "
+                                "sus ventas estimadas."
+                            ),
                         },
                     },
                     "required": [],
@@ -1272,12 +1282,15 @@ async def _search_lubricant_market(args: dict[str, Any]) -> dict:
     """Locales del mercado real: marca, abastecimiento, precios y estimación."""
     brand = str(args.get("brand") or "").strip()
     stock = str(args.get("stock_status") or "").strip()
+    name = str(args.get("name") or "").strip()
 
     params: dict[str, str] = {}
     if brand:
         params["brand"] = brand
     if stock:
         params["stock"] = stock
+    if name:
+        params["name"] = name
 
     data = await _geolub_request("/competitors", params=params or None)
     if "error" in data:
