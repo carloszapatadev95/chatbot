@@ -191,6 +191,31 @@ TOOLS_SCHEMA: list[dict] = [
                     "required": ["reference"],
                 },
             },
+            {
+                "name": "change_appointment_service",
+                "description": (
+                    "CAMBIA el servicio de una cita existente (CONFIRMED o PENDING_PAYMENT) "
+                    "sin modificar fecha/hora ni profesional. Usa cuando el cliente quiere "
+                    "cambiar el servicio de una cita ya agendada (ej. 'cambiar mi cita 555123 a "
+                    "Limpieza Dental'). El appointment_id y el service_id DEBEN venir de "
+                    "resultados REALES de get_customer_appointments y get_services_and_staff. "
+                    "Nunca inventes IDs."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "appointment_id": {
+                            "type": "string",
+                            "description": "ID de la cita (UUID, de get_customer_appointments).",
+                        },
+                        "service_id": {
+                            "type": "string",
+                            "description": "ID del nuevo servicio (de get_services_and_staff).",
+                        },
+                    },
+                    "required": ["appointment_id", "service_id"],
+                },
+            },
             # ------------------------- MUNDO E-COMMERCE ---------------------
             {
                 "name": "search_catalog",
@@ -489,6 +514,7 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
         "create_appointment",
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
+        "change_appointment_service",
         "confirm_payment",
     ],
     "retail": [
@@ -506,6 +532,7 @@ BUSINESS_MODEL_TOOLS: dict[str, list[str]] = {
         "create_appointment",
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
+        "change_appointment_service",
         "confirm_payment",
         "search_catalog",
         "add_to_cart",
@@ -1212,6 +1239,10 @@ async def _dispatch(
         return await _reschedule_or_cancel_appointment(
             tenant_id, args, client, conversation_id, customer_phone, customer_id
         )
+    elif tool_name == "change_appointment_service":
+        return await _change_appointment_service(
+            tenant_id, args, client, conversation_id, customer_phone, customer_id
+        )
     elif tool_name == "confirm_payment":
         return await _confirm_payment(
             tenant_id, args, client, conversation_id, customer_phone, customer_id
@@ -1659,6 +1690,67 @@ async def _reschedule_or_cancel_appointment(
             "status": body.get("status", "RESCHEDULED"),
         }
     return _problem_from_body(resp, body, "reschedule_error")
+
+
+async def _change_appointment_service(
+    tenant_id: str,
+    args: dict[str, Any],
+    client: httpx.AsyncClient,
+    conversation_id: str | None,
+    customer_phone: str | None,
+    customer_id: str | None,
+) -> dict:
+    """Cambia el servicio de una cita existente (CONFIRMED o PENDING_PAYMENT).
+    
+    SOLO cambia service_id y end_time (según duración del nuevo servicio).
+    No toca fecha/hora ni staff. Valida disponibilidad del staff y reglas de
+    negocio en Laravel.
+    """
+    appointment_id = str(args.get("appointment_id") or "").strip()
+    service_id = str(args.get("service_id") or "").strip()
+    cid = str(customer_id or "me").strip()
+    phone = str(customer_phone or "").strip()
+
+    if not appointment_id or not service_id:
+        return {
+            "error": {
+                "code": "missing_args",
+                "detail": "appointment_id y service_id son obligatorios.",
+            }
+        }
+
+    path = f"/appointments/{appointment_id}/service"
+    params: dict[str, str] = {"customer_id": cid}
+    if phone and cid == "me":
+        params["phone"] = phone
+
+    payload: dict[str, Any] = {"service_id": service_id}
+
+    try:
+        resp = await client.patch(path, params=params, json=payload, timeout=20.0)
+    except httpx.TimeoutException:
+        return {
+            "error": {"code": "change_service_timeout", "detail": "El cambio de servicio tardó demasiado."}
+        }
+    except httpx.RequestError:
+        return {
+            "error": {"code": "change_service_unreachable", "detail": "No se pudo conectar con el sistema de citas."}
+        }
+
+    body = _safe_json(resp)
+    if resp.status_code in (200, 201):
+        # Cambio concretado: limpiar el "servicio en curso" stale para que no
+        # afecte a futuros agendamientos de esta conversación.
+        clear_slots_cache(conversation_id)
+        return {
+            "done": True,
+            "action": "CHANGE_SERVICE",
+            "appointment": body if isinstance(body, dict) else {},
+            "appointment_id": body.get("id") or appointment_id,
+            "service_id": service_id,
+            "status": body.get("status", "CONFIRMED"),
+        }
+    return _problem_from_body(resp, body, "change_service_error")
 
 
 async def _confirm_payment(

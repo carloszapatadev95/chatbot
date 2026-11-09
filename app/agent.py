@@ -5,7 +5,7 @@ import json
 import logging
 import re
 from difflib import SequenceMatcher
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 import psycopg
@@ -688,6 +688,7 @@ _APPOINTMENT_CODE_RE = re.compile(
     r"código\s*:?\s*(\d{6})|"                          # "código: 273636"
     r"(?:cita|turno)\s*:?\s*(\d{6})|"                  # "cita 273636", "turno 273636"
     r"#\s*(\d{6})(?:\s|$)"                             # "#273636"
+    r"\b(\d{6})\b"                                     # "273636" solo (número de 6 dígitos)
     r")",
     re.IGNORECASE,
 )
@@ -1337,12 +1338,275 @@ async def _try_direct_appointment_manage(
     }
 
 
-def _normalize_appointment_code(match: re.Match[str]) -> str:
-    """Extrae los 6 dígitos de un match de _APPOINTMENT_CODE_RE."""
-    for g in match.groups():
-        if g:
-            return g
-    return ""
+async def _try_change_appointment_service(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+    business_model: str,
+    tenant_tz: str,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Shortcut determinista: CAMBIAR el servicio de una cita existente.
+    
+    Detecta mensajes como "cambiar mi cita 555123 a Limpieza Dental" o
+    "quiero otro servicio para mi cita 555123".
+    
+    Reglas:
+      1. Solo aplica a business_model services y hybrid.
+      2. Detecta código de cita (6 dígitos) + intención de cambiar servicio.
+      3. Llama a get_customer_appointments para obtener citas REALES.
+      4. Filtra por booking_code y verifica que la cita exista y sea del cliente.
+      5. Extrae el nombre del servicio del mensaje y coteja contra servicios REALES.
+      6. Llama a change_appointment_service (tool) para ejecutar el cambio.
+    
+    Devuelve un dict de respuesta estilo ChatResponse, o None si no aplica."""
+    if business_model not in ("services", "hybrid"):
+        return None
+    if not message or not message.strip():
+        return None
+
+    text = message.strip()
+
+    # Detectar intención de cambiar servicio
+    change_service_re = re.compile(
+        r"\b(?:"
+        r"cambiar|cambi|modificar|cambio\s+de\s+servicio|"
+        r"quiero\s+(?:otro\s+)?servici|"
+        r"servicio\s+(?:otro|diferente)|"
+        r"cambiar\s+mi\s+servicio|modificar\s+mi\s+servicio|"
+        r"otro\s+servicio|servicio\s+diferente"
+        r")\b",
+        re.IGNORECASE,
+    )
+    if not change_service_re.search(text):
+        return None
+
+    # Detectar código de cita (6 dígitos con etiqueta opcional)
+    code_re = re.compile(
+        r"\b(?:"
+        r"código\s+de\s+(?:cita|turno)|"
+        r"código|"
+        r"cita|"
+        r"turno"
+        r")\s*:?\s*(\d{6})\b",
+        re.IGNORECASE,
+    )
+    code_match = code_re.search(text)
+    if not code_match:
+        return None
+
+    booking_code = code_match.group(1)
+
+    # Obtener citas del cliente desde Laravel
+    tool_result = await execute_tool(
+        "get_customer_appointments",
+        {"future_only": True, "status": "CONFIRMED,PENDING_PAYMENT"},
+        tenant_id,
+        http_client,
+        customer_phone,
+        customer_id,
+        conversation_id,
+    )
+    result = tool_result.get("result") or {}
+    error = result.get("error") if isinstance(result, dict) else None
+
+    if tool_result.get("error") or error or not isinstance(result, dict):
+        return {
+            "reply": "No pude consultar tus citas en este momento. Intenta de nuevo en unos segundos.",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    appointments = result.get("appointments") or []
+
+    if not appointments:
+        return {
+            "reply": f"No encontré ninguna cita con el código {booking_code} a tu nombre. ¿Puedes verificarlo?",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # Buscar la cita por booking_code
+    match = None
+    for appt in appointments:
+        if str(appt.get("booking_code")) == booking_code:
+            match = appt
+            break
+
+    if not match:
+        return {
+            "reply": f"No encontré ninguna cita con el código {booking_code} a tu nombre. ¿Puedes verificarlo?",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # Extraer el nombre del servicio del mensaje y cotejar con servicios REALES
+    service_name = await _extract_service_name_from_text(text, tenant_id, http_client)
+    if not service_name:
+        return {
+            "reply": (
+                f"Para cambiar el servicio de tu cita {booking_code}, dime cuál servicio deseas "
+                f"(ej. 'cambiar a Limpieza Dental')."
+            ),
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # Ejecutar el cambio de servicio
+    try:
+        change_result = await execute_tool(
+            "change_appointment_service",
+            {
+                "appointment_id": str(match.get("id")),
+                "service_id": str(service_name.get("id") or service_name.get("product_id") or ""),
+            },
+            tenant_id,
+            http_client,
+            customer_phone,
+            customer_id,
+            conversation_id,
+            tenant_tz,
+        )
+        change_result_inner = change_result.get("result") or {}
+        change_error = change_result.get("error")
+
+        if change_result.get("error") or change_error or not isinstance(change_result_inner, dict):
+            c_err = (change_error or {}).get("code") if isinstance(change_error, dict) else None
+            if c_err == "booking_rule_violation":
+                return {
+                    "reply": f"No puedo cambiar el servicio de tu cita {booking_code}: {change_error.get('detail', '') if isinstance(change_error, dict) else change_error}",
+                    "tool_calls": [],
+                    "assistant_embedding": None,
+                    "conversation_id": conversation_id,
+                    "urgency_level": "NORMAL",
+                    "empty_response": False,
+                    "booking_success": False,
+                    "reminder_action": None,
+                }
+            if c_err == "booking_conflict":
+                return {
+                    "reply": f"El nuevo servicio no tiene disponibilidad en ese horario para tu cita {booking_code}. Intenta con otro horario o servicio.",
+                    "tool_calls": [],
+                    "assistant_embedding": None,
+                    "conversation_id": conversation_id,
+                    "urgency_level": "NORMAL",
+                    "empty_response": False,
+                    "booking_success": False,
+                    "reminder_action": None,
+                }
+            return {
+                "reply": f"No pude cambiar el servicio de tu cita {booking_code}. Intenta de nuevo en unos segundos.",
+                "tool_calls": [],
+                "assistant_embedding": None,
+                "conversation_id": conversation_id,
+                "urgency_level": "NORMAL",
+                "empty_response": False,
+                "booking_success": False,
+                "reminder_action": None,
+            }
+
+        # Éxito
+        new_service = change_result_inner.get("service_name") or str(
+            service_name.get("name") or "Servicio"
+        )
+        return {
+            "reply": (
+                f"¡Listo! Tu cita {booking_code} ha sido actualizada:\\n\\n"
+                f"Servicio: {new_service}\\n"
+                f"Fecha: {change_result_inner.get('start_time', '')}\\n"
+                f"Estado: {change_result_inner.get('status', 'CONFIRMED')}\\n\\n"
+                "¿Hay algo más en lo que pueda ayudarte?"
+            ),
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": True,
+            "reminder_action": None,
+        }
+
+    except Exception:
+        logger.exception("Direct change service failed")
+        return None
+
+
+async def _extract_service_name_from_text(
+    text: str,
+    tenant_id: str,
+    http_client: httpx.AsyncClient,
+) -> Optional[Any]:
+    """Extrae el nombre del servicio del mensaje buscando coincidencia con
+    servicios REALES del tenant (obtenidos vía API de Laravel)."""
+    try:
+        resp = await http_client.get(
+            f"/tenants/{tenant_id}/services", timeout=20.0
+        )
+    except (httpx.TimeoutException, httpx.RequestError):
+        return None
+
+    if resp.status_code != 200:
+        return None
+
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+
+    if isinstance(data, dict):
+        services = data.get("services", [])
+    elif isinstance(data, list):
+        services = data
+    else:
+        services = []
+    if not isinstance(services, list):
+        return []
+
+    text_lower = text.lower()
+
+    logger.info(
+        "_extract_service_name_from_text: tenant=%s text=%r services=%s",
+        tenant_id, text, [s.get("name") for s in services if isinstance(s, dict)],
+    )
+
+    for service in services:
+        if not isinstance(service, dict):
+            continue
+        service_name = str(service.get("name", "")).lower()
+        if service_name and service_name in text_lower:
+            logger.info(
+                "_extract_service_name_from_text: MATCH service=%s text=%r",
+                service_name, text_lower,
+            )
+            return service
+
+    logger.info(
+        "_extract_service_name_from_text: NO MATCH text=%r services=%s",
+        text_lower, [str(s.get("name", "")) for s in services if isinstance(s, dict)],
+    )
+    return None
 
 
 async def _resolve_order_modification(
@@ -5044,6 +5308,35 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return direct
+
+    # Cambiar servicio de cita existente (services/hybrid): detecta mensajes
+    # como "cambiar mi cita 555123 a Limpieza Dental" y ejecuta el cambio
+    # directamente vía BookingService sin pasar por el LLM.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and business_model in ("services", "hybrid")
+    ):
+        try:
+            change_service_result = await _try_change_appointment_service(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                customer_id=customer_id,
+                conversation_id=conversation_id,
+                business_model=business_model,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("Direct change service failed", exc_info=True)
+            change_service_result = None
+        if change_service_result is not None:
+            logger.info(
+                "AHORRO_TOKEN route=direct_change_service tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return change_service_result
 
     # Gestión directa de citas (services/hybrid): consultar citas por código
     # (ej. "cita 273636", "código de cita: 273636") o listar las citas del
