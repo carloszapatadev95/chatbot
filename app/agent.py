@@ -3941,13 +3941,13 @@ _NON_PRODUCT_INFO_INTENT_RE = re.compile(
 # para responder con datos REALES de Laravel (GET /tenants/{id}/services).
 _SERVICES_INFO_QUERY_RE = re.compile(
     r"\b(?:"
-    r"qué\s+(?:servicios?|ofrecen|tienen|manejan|hay)\b|"
+    r"(?:¿|¡)?\s*(?:qué|que)\s+(?:servicios?|ofrecen|tienen|manejan|hay)\b|"
     r"cuáles\s+son\s+(?:sus\s+)?servicios\b|"
     r"listado\s+de\s+servicios\b|"
     r"servicios?\s+(?:y\s+precios|disponibles|que\s+(?:ofrecen|tienen))\b|"
-    r"¿?qué\s+ofrecen\b|"
+    r"(?:¿|¡)?\s*(?:qué|que)\s+ofrecen\b|"
     r"servicios?\s+de\s+(?:el|la)\s+(?:cl[aá]nica|negocio|taller|empresa)\b|"
-    r"servicios\s+y\s+precios\b|"
+    r"servicios\s+y\s+precios\b"
     r")",
     re.IGNORECASE,
 )
@@ -4342,6 +4342,11 @@ async def _try_services_info(
         return None
     text = (message or "").strip()
     if not text or not _SERVICES_INFO_QUERY_RE.search(text):
+        return None
+    # Defensa en profundidad: si el cliente pide explícitamente agendar una
+    # cita (no solo consultar qué servicios hay), dejar que el flujo de booking
+    # procese el mensaje en vez de devolver la lista de servicios.
+    if _is_booking_request(text):
         return None
     # No secuestrar si hay flujo de compra activo (carrito con ítems)
     try:
