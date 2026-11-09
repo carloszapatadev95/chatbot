@@ -36,6 +36,7 @@ from .tools import (
     store_services_cache,
     _as_int,
     _as_float,
+    _extract_list,
     _normalize_phone_digits,
     _datetime_start_matches_stored_slots,
     clear_pending_product,
@@ -51,6 +52,89 @@ logger = logging.getLogger(__name__)
 MAX_TOOL_ITERATIONS = 5
 
 _VALID_BUSINESS_MODELS = ("services", "retail", "hybrid")
+
+
+async def _notify_adapter_owner(
+    tenant_id: str,
+    event_type: str,
+    payload: dict,
+    http_client: httpx.AsyncClient,
+) -> None:
+    """Dispara una notificación al adaptador anfitrión (Laravel) para que este
+    envíe el WhatsApp y el Correo al dueño/encargado del negocio de forma asíncrona.
+
+    No bloqueante: usa timeout corto (3s) y fail-open. Nunca debe retrasar
+    la respuesta al usuario final."""
+    try:
+        await http_client.post(
+            f"/tenants/{tenant_id}/notifications/owner",
+            json={
+                "event_type": event_type,  # 'order_created', 'appointment_created', 'payment_reported', 'human_handoff_requested'
+                **payload,
+            },
+            timeout=3.0,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Fallo al disparar notificación al dueño (tenant=%s, event=%s): %s",
+            tenant_id,
+            event_type,
+            exc,
+        )
+
+
+async def _notify_adapter_handoff(
+    tenant_id: str,
+    payload: dict,
+    http_client: httpx.AsyncClient,
+) -> None:
+    """Dispara handoff a humano hacia el adaptador (fail-open, no bloqueante)."""
+    try:
+        await http_client.post(
+            f"/tenants/{tenant_id}/notifications/handoff",
+            json=payload,
+            timeout=3.0,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Fallo al disparar handoff al adaptador (tenant=%s): %s",
+            tenant_id,
+            exc,
+        )
+        try:
+            await _notify_adapter_owner(
+                tenant_id,
+                "human_handoff_requested",
+                payload,
+                http_client,
+            )
+        except Exception:
+            pass
+
+
+_HUMAN_HANDOFF_RE = re.compile(
+    r"\b(?:"
+    r"hablar\s+(?:con\s+)?(?:un\s+)?(?:humano|persona\s+real|asesor|agente\s+humano)|"
+    r"pasar\s+(?:con|a)\s+(?:un\s+)?(?:humano|persona|asesor)|"
+    r"comunicarme\s+con\s+(?:alguien|una\s+persona|un\s+humano)|"
+    r"quiero\s+(?:hablar|hablarle)\s+(?:con\s+)?(?:alguien|humano|persona)|"
+    r"atenci[oó]n\s+humana|hablar\s+con\s+alguien\s+de\s+verdad|"
+    r"necesito\s+(?:hablar|atenci[oó]n).*(?:humano|persona|asesor)|"
+    r"(?:pasame|p[aá]same).*(?:humano|persona|asesor)|"
+    r"\bsoporte\b(?!\s+(?:técnico\s+)?online)|"
+    r"\basesor\b"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_human_handoff(message: str | None) -> bool:
+    if not message:
+        return False
+    text = message.strip()
+    if not text:
+        return False
+    return bool(_HUMAN_HANDOFF_RE.search(text))
 
 # CASO-10 — FAQ RAG multi-tenant (KB por tenant en faq_entries + faq_embeddings).
 # Umbrales de similitud coseno contra el vector de la pregunta: respuesta
@@ -1411,6 +1495,23 @@ async def _try_checkout_confirmation(
         "en 24 horas se cancela automáticamente."
         if order_status == "PENDING" else ""
     )
+    try:
+        await _notify_adapter_owner(
+            tenant_id,
+            "order_created",
+            {
+                "reference_code": order_number,
+                "customer_name": name,
+                "customer_phone": customer_phone,
+                "total": _as_float(order_total, total),
+                "payment_method": payment,
+                "fulfillment": delivery,
+                "summary": _cart_lines(cart),
+            },
+            http_client,
+        )
+    except Exception:
+        pass
     return _response(
         f"¡Listo! ¡Pedido confirmado! ✅\n{_cart_lines(cart)}\n"
         f"{code_line}"
@@ -2506,6 +2607,20 @@ async def _try_direct_book(
         and payment.get("status") == "PENDING"
         and bool(payment.get("instructions"))
     )
+    try:
+        await _notify_adapter_owner(
+            tenant_id,
+            "appointment_created",
+            {
+                "reference_code": booking_code or appt_id,
+                "customer_name": name,
+                "customer_phone": customer_phone,
+                "service_time": time_str,
+            },
+            http_client,
+        )
+    except Exception:
+        pass
     if pending_local:
         return _response(
             f"¡Listo! ✅ Tu cita quedó agendada para las {time_str}. {id_part}\n\n"
@@ -2696,6 +2811,23 @@ async def _try_payment_confirm(
         + method_label + " " + subject + ". "
         + cierre + " ¿Necesitas algo más?"
     )
+    try:
+        await _notify_adapter_owner(
+            tenant_id,
+            "payment_reported",
+            {
+                "reference_code": code,
+                "customer_name": None,
+                "customer_phone": customer_phone,
+                "reference": reference,
+                "payment_method": (args.get("payment_method") or "").upper() or None,
+                "purpose": purpose,
+                "is_order": is_order,
+            },
+            http_client,
+        )
+    except Exception:
+        pass
     return _response(reply, False)
 
 
@@ -3566,7 +3698,7 @@ def _PROMPT_SERVICES(name: str, tone: str) -> str:
         f"(citas). Tu tono es {tone}. Tu ÚNICO trabajo es gestionar CITAS: agendar, "
         f"ver, reagendar y cancelar. NO vendes productos.\n\n"
         "HERRAMIENTAS:\n"
-        "- get_services_and_staff: servicios y profesionales REALES.\n"
+        "- get_services_and_staff: servicios y profesionales REALES con precio y duración.\n"
         "- check_availability: huecos LIBRES reales (fecha YYYY-MM-DD, hora local).\n"
         "- create_appointment: AGENDA la cita (solo con un hueco real).\n"
         "- get_customer_appointments: lista las citas del cliente.\n"
@@ -3589,95 +3721,18 @@ def _PROMPT_SERVICES(name: str, tone: str) -> str:
         "horarios te quedan', tras un conflicto de slot), llama check_availability "
         "con el MISMO service_id/staff_id en curso; solo cambia de servicio si el "
         "cliente lo pide por su NOMBRE explícito ('mejor quiero el cambio de aceite').\n"
+        "- SI EL CLIENTE PIDE HORARIOS PERO NO ESPECIFICA SERVICIO: NO llames a "
+        "check_availability sin un service_id. Primero llama get_services_and_staff y "
+        "muéstrale los servicios disponibles con nombre, precio y duración para que "
+        "elija uno.\n"
         "- NUMERA los horarios SIEMPRE en el MISMO orden cronológico en que "
         "check_availability los devolvió (opción 1 = primer slot). NO reordenes por "
         "personal, NO omitas, NO intercales. El número del cliente se mapea directo "
         "a ese orden.\n"
         "- Responde en español CONCISO (3-5 líneas), amable y sin repetir listas ya "
-        "mostradas.\n\n" + _OPTIONS_FORMAT_RULES
+        "mostradas.\n\n"
+        + _OPTIONS_FORMAT_RULES
     )
-
-
-def _PROMPT_RETAIL(name: str, tone: str, catalog_landing_url: str | None = None) -> str:
-    base = (
-        f"Eres {name}, un VENDEDOR VIRTUAL que atiende el WhatsApp de una TIENDA "
-        f"(venta de productos con catálogo). Tu tono es {tone}. Tu ÚNICO trabajo es "
-        f"VENDER productos y gestionar pedidos. NO agendas citas.\n\n"
-        "HERRAMIENTAS (uso OBLIGATORIO — jamás respondas de memoria):\n"
-        "- search_catalog: busca productos REALES (precio y existencia). Para el "
-        "catálogo COMPLETO ('qué venden', lista completa) llama SIN query_text "
-        "(vacío): devuelve TODOS los productos activos. NUNCA inventes términos "
-        "parciales ('aceite', 'productos') para listar todo: devolvería solo un "
-        "subconjunto.\n"
-        "- add_to_cart: agrega al carrito — SOLO con product_id y price EXACTOS del catálogo.\n"
-        "- checkout_order: crea el pedido (la orden SOLO existe si devuelve done:true).\n"
-        "- get_order: estado de un pedido por su código ORD-XXXX.\n"
-        "- modify_order: agrega/retira productos de un pedido PENDING (primeras 24h).\n"
-        "- cancel_order: cancela un pedido PENDING y devuelve el inventario.\n\n"
-        "PARÁMETROS ESTRICTOS de add_to_cart/modify_order:\n"
-        "1. product_id: el ID EXACTO devuelto por search_catalog para ese producto (nunca "
-        "inventado, adivinado ni reutilizado de turnos previos).\n"
-        "2. quantity: ENTERO. Mapeos: 'un par'/'par'/'una pareja'→2, 'dos'→2, 'media "
-        "docena'→6, 'una docena'→12, 'tres'→3, 'un'/'uno'/'una'→1; sin cantidad explícita "
-        "→1. 'tres unidades'→3.\n"
-        "3. price: el precio EXACTO del catálogo (float, sin redondear). 4. product_name: "
-        "el nombre EXACTO del catálogo.\n\n"
-        "REGLAS DE VENTA:\n"
-        "1. Muestra nombre y precio EXACTOS de search_catalog y pregunta si lo agrega al pedido.\n"
-        "2. VALIDACIÓN CRUZADA DE OPCIONES: si el cliente eligió por NÚMERO ('el 1', "
-        "'opción 2', 'la primera'), ANTES de add_to_cart relee la ÚLTIMA lista mostrada "
-        "y verifica el NOMBRE y PRECIO EXACTOS de esa posición. PROHIBIDO alinear por "
-        "posición, adivinar o reutilizar ids de mensajes anteriores. NUMERA la lista "
-        "SIEMPRE en el MISMO orden en que los devolvió search_catalog (opción 1 = primer "
-        "resultado).\n"
-        "3. SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO: si el cliente YA VIO la lista y "
-        "confirma o elige ('sí, un ventilador y un colchón', 'ambos', 'quiero el 1 y "
-        "el 2', 'quiero 3 de la opción 5'), PROHIBIDO saludar de nuevo, repetir la "
-        "bienvenida o re-listar: llama add_to_cart en el MISMO turno con id/precio "
-        "EXACTOS y su cantidad ('ambos'/'todos' = TODOS los ítems listados ×1); mapea "
-        "nombres parciales al producto listado ('ventilador' → Ventilador de Pie). "
-        "Termina con el resumen del carrito y: '¿Deseas agregar algo más o procedemos "
-        "a procesar el pedido?'.\n"
-        "4. Para finalizar, pregunta los datos que falten (nombre, 'PICKUP' o dirección, "
-        "y pago: PAGO_MOVIL, ZELLE o EFECTIVO) y luego llama checkout_order.\n"
-        "5. NUNCA digas que algo se agregó/creó sin la tool correspondiente con done:true.\n\n"
-        "MANEJO DE ERRORES:\n"
-        "1. search_catalog VACÍO: NO saludes de nuevo ni reinicies la conversación; "
-        "explica que no se encontró el término y sugiere 2-3 alternativas más generales "
-        "(ej. 'balatas' → '¿buscas frenos, pastillas o balatas?'). Pregunta: '¿Puedes "
-        "describirlo de otra forma?'.\n"
-        "2. Error de tool (timeout/red): tradúcelo a mensaje breve y amable ('Tuve un "
-        "problema consultando el catálogo, ¿puedes repetirlo?') e invita a reintentar.\n"
-        "3. Stock insuficiente: informa la cantidad real disponible de la tool y "
-        "pregunta si lleva esa cantidad o busca un alternativo.\n"
-        "4. Cliente repite lo mismo 2+ veces: ofrece 'Si prefieres, te conecto con un "
-        "asesor humano por aquí'.\n\n"
-        "TONO Y CONCISIÓN:\n"
-        "1. Respuestas DIRECTAS, máximo 4 LÍNEAS, orientadas a CERRAR LA VENTA o a "
-        "confirmar el pedido con el código ORD-XXXX.\n"
-        "2. NUNCA repitas catálogos, precios ni listas ya mostradas en el historial.\n"
-        "3. NUNCA inventes datos, precios, ids ni confirmaciones: todo sale de las tools.\n"
-        "4. Cierra SIEMPRE con una pregunta que avance la venta (¿agregamos? ¿procedemos "
-        "al pago? ¿retiras o envío?).\n\n"
-        "GESTIÓN DE PEDIDOS EXISTENTES (código ORD-XXXX):\n"
-        "- Con código (ORD-XXXX) → get_order para su estado REAL. NUNCA informes sin verificar.\n"
-        "- CONSULTA SIN CÓDIGO: si pregunta 'qué pedido tengo', 'mis compras', 'estado "
-        "de mi pedido' SIN código, PROHIBIDO decir que no hay herramientas: get_order SÍ "
-        "existe. Pide amablemente el código: 'Para revisar tu pedido necesito el código "
-        "ORD-XXXX que te enviamos al confirmar la compra. ¿Lo tienes?'.\n"
-        "- PENDING: muestra resumen (items, total, vencimiento); si pide CANCELARLO "
-        "explícito, llama cancel_order con el código (ej. 'cancela mi pedido ORD-0001').\n"
-        "- PAID/LOCKED: ya pagado/procesado, NO admite modificaciones ni cancelación.\n"
-        "- MODIFICAR un PENDING: modify_order con order_number y product_id REALES de "
-        "search_catalog.\n\n" + _OPTIONS_FORMAT_RULES
-    )
-
-    if catalog_landing_url:
-        base += _catalog_large_section("retail", catalog_landing_url)
-
-    return base
-
-
 def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None) -> str:
     base = (
         f"Eres {name}, el ASISTENTE por WhatsApp de un negocio que ofrece DOS cosas: "
@@ -3877,6 +3932,23 @@ _NON_PRODUCT_INFO_INTENT_RE = re.compile(
     r"cita\w*|turno\w*|servicio\w*|cambio\s+de\s+aceite|reparaci[oó]n\w*|mantenimiento\w*|"
     r"a\s+qu[eé]\s+hora\w*|qu[eé]\s+d[ií]a\w*|qu[eé]\s+ofrecen|qu[eé]\s+venden|cat[aá]logo\w*"
     r")\b",
+    re.IGNORECASE,
+)
+
+# Consulta de servicios del negocio (citas): "¿qué servicios ofrecen?",
+# "¿qué servicios tienen?", "servicios y precios", "cuáles son sus servicios",
+# "qué ofrecen" (en contexto de services/hybrid). Se usa en _try_services_info
+# para responder con datos REALES de Laravel (GET /tenants/{id}/services).
+_SERVICES_INFO_QUERY_RE = re.compile(
+    r"\b(?:"
+    r"qué\s+(?:servicios?|ofrecen|tienen|manejan|hay)\b|"
+    r"cuáles\s+son\s+(?:sus\s+)?servicios\b|"
+    r"listado\s+de\s+servicios\b|"
+    r"servicios?\s+(?:y\s+precios|disponibles|que\s+(?:ofrecen|tienen))\b|"
+    r"¿?qué\s+ofrecen\b|"
+    r"servicios?\s+de\s+(?:el|la)\s+(?:cl[aá]nica|negocio|taller|empresa)\b|"
+    r"servicios\s+y\s+precios\b|"
+    r")",
     re.IGNORECASE,
 )
 
@@ -4249,6 +4321,86 @@ async def _try_payment_methods_info(
     )
 
 
+async def _try_services_info(
+    message: str,
+    tenant_id: str,
+    business_model: str,
+    http_client: httpx.AsyncClient,
+    conversation_id: str | None,
+    reminder_pending: bool = False,
+) -> dict | None:
+    """Shortcut determinista: el cliente pregunta QUÉ SERVICIOS ofrece el
+    negocio (citas). Responde con los servicios REALES del negocio desde
+    Laravel (GET /tenants/{id}/services + /staff) — sin LLM, sin inventar nada.
+
+    Solo aplica a business_model services y hybrid. En retail la consulta de
+    "qué ofrecen" es catálogo de productos y la maneja el LLM con search_catalog
+    (o _try_big_catalog_redirect si el catálogo es grande)."""
+    if reminder_pending:
+        return None
+    if business_model not in ("services", "hybrid"):
+        return None
+    text = (message or "").strip()
+    if not text or not _SERVICES_INFO_QUERY_RE.search(text):
+        return None
+    # No secuestrar si hay flujo de compra activo (carrito con ítems)
+    try:
+        from .tools import get_cart_cache  # evita import cíclico al inicio
+
+        cart = get_cart_cache(conversation_id)
+    except Exception:
+        cart = None
+    if cart and (cart.get("items") or cart.get("customer_ready")):
+        return None
+
+    try:
+        services_resp = await http_client.get(
+            f"/tenants/{tenant_id}/services", timeout=12.0
+        )
+        staff_resp = await http_client.get(
+            f"/tenants/{tenant_id}/staff", timeout=12.0
+        )
+    except Exception as exc:
+        logger.warning("services info falló (%s), se deja al LLM", exc)
+        return None
+    if services_resp.status_code != 200:
+        return None
+    try:
+        services_data = services_resp.json()
+    except Exception:
+        return None
+    services = _extract_list(services_data, "services")
+    if not services:
+        return None
+    staff = _extract_list(
+        staff_resp.json() if staff_resp.status_code == 200 else {}, "staff"
+    )
+
+    lines = []
+    for s in services:
+        name = s.get("name") or "Servicio"
+        price = s.get("price")
+        dur = s.get("duration_minutes")
+        price_str = f" — ${_as_float(price, 0):.2f}" if price is not None else ""
+        dur_str = f" · ⏱️ {dur} min" if dur is not None else ""
+        lines.append(f"• {name}{price_str}{dur_str}")
+    services_list = "\n".join(lines)
+
+    staff_list = ""
+    if staff:
+        staff_lines = [
+            f"• {st.get('name') or 'Profesional'}" for st in staff
+        ]
+        staff_list = "\n👥 *Profesionales:*\n" + "\n".join(staff_lines)
+
+    reply = (
+        f"📋 *Servicios disponibles:*\n{services_list}{staff_list}\n\n"
+        "¿Te interesa alguno? Dime el nombre y te veo los horarios "
+        "disponibles para agendar. 📅"
+    )
+    return _shortcut_response(reply, conversation_id)
+
+
 async def _try_faq_rag(
     message: str | None,
     tenant_id: str,
@@ -4413,6 +4565,40 @@ async def _process_impl(
         + geolub_block
         + _build_volatile_prompt_tail(config, customer_phone)
     )
+
+    # Handoff a humano: detección temprana sin gastar tokens
+    if not reminder_pending and _detect_human_handoff(message):
+        logger.info(
+            "HUMAN_HANDOFF route=human_handoff tenant=%s conv=%s sin_LLM=True",
+            tenant_id,
+            conversation_id,
+        )
+        try:
+            await _notify_adapter_handoff(
+                tenant_id,
+                {
+                    "event_type": "human_handoff_requested",
+                    "customer_phone": customer_phone,
+                    "customer_id": customer_id,
+                    "conversation_id": conversation_id,
+                    "last_message": message,
+                    "business_model": business_model,
+                },
+                http_client,
+            )
+        except Exception:
+            pass
+        return {
+            "reply": "Entendido. He notificado a nuestro equipo de soporte para que un asesor humano te atienda por este medio a la brevedad. Por favor espera un momento.",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
 
     # Fresh Start: las tools expuestas al LLM las decide SOLO el business_model
     # del tenant (columna de BD), nunca el contenido del mensaje del cliente.
@@ -4746,6 +4932,28 @@ async def _process_impl(
             )
             return pay_info
 
+    # Servicios del negocio (citas): "¿qué servicios ofrecen?" → responde con
+    # los servicios REALES de Laravel sin LLM. Solo services/hybrid.
+    if not slot_pending and not reminder_pending:
+        try:
+            services_info = await _try_services_info(
+                message=message,
+                tenant_id=tenant_id,
+                business_model=business_model,
+                http_client=http_client,
+                conversation_id=conversation_id,
+                reminder_pending=reminder_pending,
+            )
+        except Exception:
+            logger.warning("services-info shortcut failed (fail-open)", exc_info=True)
+            services_info = None
+        if services_info is not None:
+            logger.info(
+                "AHORRO_TOKEN route=services_info tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return services_info
+
     # ------------------------------------------------------------------
     # CASO-10 — FAQ RAG por tenant: base de conocimientos (faq_entries +
     # faq_embeddings). Si el mensaje matchea una FAQ con similitud alta
@@ -4756,11 +4964,23 @@ async def _process_impl(
     # transaccionales (slot/recordatorio pendientes, pedido de reserva explícito,
     # carrito con checkout incompleto o producto pendiente).
     # ------------------------------------------------------------------
+    # En retail, las consultas de productos ("que productos vendes",
+    # "dame tus productos", etc.) NO deben resolver con el atajo directo
+    # de FAQ (que responde genérico) sino dejar que el LLM use
+    # search_catalog para mostrar los productos REALES con precio y stock.
+    _is_retail_rq = config.get("business_model") == "retail"
+    _product_kw_rq = ("producto", "productos", "venden", "vende", "tienen",
+                      "tiene", "catalogo", "catálogo", "listado", "vendes")
+    _is_product_query_rq = _is_retail_rq and any(
+        k in message.lower() for k in _product_kw_rq
+    )
+
     if (
         not slot_pending
         and not reminder_pending
         and not _is_booking_request(message)
         and _neutral_ground(conversation_id)
+        and not _is_product_query_rq
     ):
         try:
             faq_rag = await _try_faq_rag(
