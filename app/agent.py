@@ -677,6 +677,37 @@ def _cart_lines(cart: dict | None) -> str:
 # (solo PENDING); aquí NUNCA se muestran uuids internos ni se ejecuta una tool
 # sin antes verificar el estado real del pedido en Laravel.
 _ORDER_CODE_RE = re.compile(r"\b(ORD[\s\-–—_]*\d{1,6})\b", re.IGNORECASE)
+
+# Código de cita (booking_code): 6 dígitos, SIEMPRE con una etiqueta explícita
+# ("código de cita", "código", "cita", "turno", "#") para evitar falsos
+# positivos con números sueltos (precios, fechas, etc.). No requiere prefijo ORD
+# porque los códigos de cita de services/hybrid son números puros.
+_APPOINTMENT_CODE_RE = re.compile(
+    r"(?:"
+    r"código\s+de\s+(?:cita|turno)\s*:?\s*(\d{6})|"   # "código de cita: 273636"
+    r"código\s*:?\s*(\d{6})|"                          # "código: 273636"
+    r"(?:cita|turno)\s*:?\s*(\d{6})|"                  # "cita 273636", "turno 273636"
+    r"#\s*(\d{6})(?:\s|$)"                             # "#273636"
+    r")",
+    re.IGNORECASE,
+)
+
+# Consulta de citas del cliente: "mis citas", "ver mis citas", "quien atiende mi
+# cita", "cuándo es mi cita", "estado de mi cita", "ver mis turnos".
+_APPOINTMENT_QUERY_RE = re.compile(
+    r"\b(?:"
+    r"mis\s+(?:citas?|turnos?)\b|"
+    r"ver\s+(?:mis\s+)?(?:citas?|turnos?)\b|"
+    r"citas?\s+(?:pendientes|próximas|programadas|activas)\b|"
+    r"qu[eé]?n\s+atiende\s+(?:mi\s+)?cita\b|"
+    r"cu[eá]ndo\s+es\s+(?:mi\s+)?cita\b|"
+    r"estado\s+de\s+(?:mi\s+)?cita\b|"
+    r"qu[eé]\s+cita\s+tengo\b|"
+    r"c[\u00f3]mo\s+est[aá]\s+mi\s+cita\b"
+    r")",
+    re.IGNORECASE,
+)
+
 _ORDER_CANCEL_RE = re.compile(
     r"\b(?:canc[eé]l\w*|anul\w*|elimin\w*|dejar\s+sin\s+efecto)\b",
     re.IGNORECASE,
@@ -1122,6 +1153,196 @@ async def _try_direct_order_manage(
         return None
 
     return _response(_pending_summary())
+
+
+async def _try_direct_appointment_manage(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+    business_model: str,
+    tenant_tz: str,
+    http_client: httpx.AsyncClient,
+) -> dict | None:
+    """Shortcut determinista de GESTIÓN DE CITAS por código o consulta directa.
+
+    Solo aplica a business_model services y hybrid. Reglas:
+      1. Detecta códigos de cita (6 dígitos, ej. 273636) o consultas de citas
+         ("mis citas", "quien atiende mi cita", "cuándo es mi cita").
+      2. Llama a get_customer_appointments para obtener las citas REALES del
+         cliente desde Laravel — nunca se inventa información.
+      3. Si se menciona un código específico, filtra por booking_code y muestra
+         solo esa cita (quién atiende, fecha, hora, servicio, estado).
+      4. Si es consulta general ("mis citas"), lista las citas activas del
+         cliente (máx. 5).
+
+    Devuelve un dict de respuesta estilo ChatResponse, o None si el mensaje no
+    menciona ningún código de cita ni intención de ver citas."""
+    if business_model not in ("services", "hybrid"):
+        return None
+    if not message or not message.strip():
+        return None
+
+    text = message.strip()
+
+    # Detectar código de cita explícito (6 dígitos)
+    code_match = _APPOINTMENT_CODE_RE.search(text)
+    # Detectar intención de ver citas
+    want_appointments = bool(_APPOINTMENT_QUERY_RE.search(text))
+
+    if not code_match and not want_appointments:
+        return None
+
+    # Obtener las citas del cliente desde Laravel
+    tool_result = await execute_tool(
+        "get_customer_appointments",
+        {"future_only": True, "status": "CONFIRMED,PENDING_PAYMENT"},
+        tenant_id,
+        http_client,
+        customer_phone,
+        customer_id,
+        conversation_id,
+    )
+    result = tool_result.get("result") or {}
+    error = result.get("error") if isinstance(result, dict) else None
+
+    if tool_result.get("error") or error or not isinstance(result, dict):
+        return {
+            "reply": "No pude consultar tus citas en este momento. Intenta de nuevo en unos segundos.",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    appointments = result.get("appointments") or []
+    total = result.get("total", 0)
+
+    if not appointments:
+        if code_match:
+            code = _normalize_appointment_code(code_match)
+            return {
+                "reply": f"No encontré ninguna cita con el código {code} a tu nombre. ¿Puedes verificarlo?",
+                "tool_calls": [],
+                "assistant_embedding": None,
+                "conversation_id": conversation_id,
+                "urgency_level": "NORMAL",
+                "empty_response": False,
+                "booking_success": False,
+                "reminder_action": None,
+            }
+        return {
+            "reply": "No tienes citas registradas en este momento. ¿Quieres agendar una nueva?",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # Si hay código específico, buscar ese booking_code
+    if code_match:
+        code = _normalize_appointment_code(code_match)
+        match = None
+        for appt in appointments:
+            if str(appt.get("booking_code")) == code:
+                match = appt
+                break
+        if not match:
+            return {
+                "reply": f"No encontré ninguna cita con el código {code} a tu nombre. ¿Puedes verificarlo?",
+                "tool_calls": [],
+                "assistant_embedding": None,
+                "conversation_id": conversation_id,
+                "urgency_level": "NORMAL",
+                "empty_response": False,
+                "booking_success": False,
+                "reminder_action": None,
+            }
+
+        # Mostrar la cita específica
+        service = match.get("service") or "Servicio"
+        staff = match.get("staff_name") or "Profesional"
+        start_time = match.get("start_time", "")
+        status = match.get("status", "CONFIRMED")
+        booking_code = match.get("booking_code", code)
+
+        # Formatear fecha/hora de forma amigable
+        try:
+            from datetime import datetime
+            dt = datetime.fromisoformat(start_time.replace("Z", "+00:00")) if start_time else None
+            fecha_str = dt.strftime("%d/%m/%Y") if dt else ""
+            hora_str = dt.strftime("%I:%M %p") if dt else ""
+        except Exception:
+            fecha_str = ""
+            hora_str = start_time
+
+        reply = (
+            f"📋 Tu cita {booking_code}\n\n"
+            f"Servicio: {service}\n"
+            f"Profesional: {staff}\n"
+            f"Fecha: {fecha_str} {hora_str}\n"
+            f"Estado: {status}\n\n"
+            "¿Deseas reagendarla o cancelarla?"
+        )
+        return {
+            "reply": reply,
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # Consulta general: listar las citas del cliente (máx. 5)
+    lines = ["📋 Tus citas:"]
+    for appt in appointments[:5]:
+        code = appt.get("booking_code", "—")
+        service = appt.get("service") or "Servicio"
+        staff = appt.get("staff_name") or "Profesional"
+        start_time = appt.get("start_time", "")
+        status = appt.get("status", "CONFIRMED")
+        try:
+            from datetime import datetime
+            dt = datetime.fromisoformat(start_time.replace("Z", "+00:00")) if start_time else None
+            fecha_str = dt.strftime("%d/%m/%Y") if dt else ""
+            hora_str = dt.strftime("%I:%M %p") if dt else ""
+        except Exception:
+            fecha_str = ""
+            hora_str = start_time
+        lines.append(
+            f"• {code} — {service} con {staff} — {fecha_str} {hora_str} — {status}"
+        )
+    if total > 5:
+        lines.append(f"...y {total - 5} cita(s) más.")
+    lines.append("\nDime el código de una cita para ver detalles o reagendar/cancelar.")
+
+    return {
+        "reply": "\n".join(lines),
+        "tool_calls": [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "booking_success": False,
+        "reminder_action": None,
+    }
+
+
+def _normalize_appointment_code(match: re.Match[str]) -> str:
+    """Extrae los 6 dígitos de un match de _APPOINTMENT_CODE_RE."""
+    for g in match.groups():
+        if g:
+            return g
+    return ""
 
 
 async def _resolve_order_modification(
@@ -4823,6 +5044,36 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return direct
+
+    # Gestión directa de citas (services/hybrid): consultar citas por código
+    # (ej. "cita 273636", "código de cita: 273636") o listar las citas del
+    # cliente ("mis citas", "quien atiende mi cita"). Permite al cliente
+    # verificar su cita recién agendada sin pasar por el LLM.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and business_model in ("services", "hybrid")
+    ):
+        try:
+            appt_manage = await _try_direct_appointment_manage(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                customer_id=customer_id,
+                conversation_id=conversation_id,
+                business_model=business_model,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("Direct appointment manage failed", exc_info=True)
+            appt_manage = None
+        if appt_manage is not None:
+            logger.info(
+                "AHORRO_TOKEN route=direct_appointment_manage tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return appt_manage
 
     # Motor local global (CASO-06 Fase 2 + órdenes retail 01-oct): el confirm
     # corre para TODOS los rubros. En servicios/hybrid la referencia aterriza
