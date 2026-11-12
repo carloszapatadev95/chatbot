@@ -35,6 +35,8 @@ tags:
     description: Ciclo de vida de citas (crear, reagendar, cancelar, listar).
   - name: Payments
     description: Comprobante de pago y metodos de pago del negocio.
+  - name: Notifications
+    description: Notificaciones al dueño/encargado del negocio (WhatsApp/Correo).
   - name: Catalog
     description: Busqueda de productos del catalogo.
   - name: Orders
@@ -285,6 +287,78 @@ paths:
           $ref: '#/components/responses/NotFound'
         '422':
           $ref: '#/components/responses/ValidationError'
+
+  /tenants/{tenant_id}/notifications/owner:
+    post:
+      tags: [Notifications]
+      summary: Notificar al dueño/encargado (WhatsApp y Correo)
+      description: |
+        Disparado por Agent Kit tras eventos críticos (order_created, appointment_created,
+        payment_reported, human_handoff_requested). El adaptador debe obtener owner_whatsapp/owner_email desde la
+        configuración del tenant y despachar a jobs/colas para envío asíncrono (no bloqueante).
+        Debe retornar 200/202 con status 'queued'.
+      operationId: notifyOwner
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerNotificationRequest'
+      responses:
+        '200':
+          description: Notificación encolada o procesada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerNotificationResponse'
+        '202':
+          description: Aceptado para procesamiento asíncrono
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerNotificationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tenants/{tenant_id}/notifications/handoff:
+    post:
+      tags: [Notifications]
+      summary: Solicitud de handoff a humano/soporte
+      description: |
+        Disparado por Agent Kit cuando el cliente solicita hablar con un humano/asesor/soporte.
+        El adaptador debe pausar el bot para esa conversación/canal, notificar al dueño/soporte
+        (WhatsApp/Correo) con el teléfono del cliente y el último mensaje, y marcar la conversación
+        en estado handoff_required/paused.
+      operationId: requestHumanHandoff
+      parameters:
+        - $ref: '#/components/parameters/TenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HumanHandoffRequest'
+      responses:
+        '200':
+          description: Handoff registrado y notificado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerNotificationResponse'
+        '202':
+          description: Aceptado para procesamiento asíncrono
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OwnerNotificationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
 
   /tenants/{tenant_id}/payment-methods:
     get:
@@ -1310,3 +1384,77 @@ components:
         customer_id:
           type: string
       required: [deleted, customer_id]
+
+    OwnerNotificationRequest:
+      type: object
+      required:
+        - event_type
+      properties:
+        event_type:
+          type: string
+          enum: [order_created, appointment_created, payment_reported, human_handoff_requested]
+          description: Tipo de evento crítico
+        reference_code:
+          type: [string, "null"]
+        customer_name:
+          type: [string, "null"]
+        customer_phone:
+          type: [string, "null"]
+        total:
+          type: [number, "null"]
+          format: float
+        payment_method:
+          type: [string, "null"]
+        fulfillment:
+          type: [string, "null"]
+        summary:
+          type: [string, "null"]
+        service_time:
+          type: [string, "null"]
+        reference:
+          type: [string, "null"]
+        purpose:
+          type: [string, "null"]
+        is_order:
+          type: [boolean, "null"]
+        last_message:
+          type: [string, "null"]
+        conversation_id:
+          type: [string, "null"]
+        customer_id:
+          type: [string, "null"]
+        business_model:
+          type: [string, "null"]
+
+    HumanHandoffRequest:
+      type: object
+      required:
+        - event_type
+      properties:
+        event_type:
+          type: string
+          enum: [human_handoff_requested]
+        customer_phone:
+          type: [string, "null"]
+        customer_id:
+          type: [string, "null"]
+        conversation_id:
+          type: [string, "null"]
+        last_message:
+          type: [string, "null"]
+        business_model:
+          type: [string, "null"]
+
+    OwnerNotificationResponse:
+      type: object
+      required:
+        - status
+        - done
+      properties:
+        status:
+          type: string
+          enum: [queued, skipped, sent]
+        done:
+          type: boolean
+        reason:
+          type: [string, "null"]

@@ -654,11 +654,13 @@ def _cart_lines(cart: dict | None) -> str:
     items = (cart or {}).get("items") or []
     if not items:
         return "(carrito vacío)"
-    return "\n".join(
+    lines = "\n".join(
         f"• {it.get('name') or it.get('product_name') or 'Producto'} × "
         f"{it.get('quantity')} — ${_line_total(it.get('price'), it.get('quantity')):.2f}"
         for it in items
     )
+    total = cart_total(cart)
+    return f"{lines}\n\n💰 Total: ${total:.2f}"
 
 
 # ---------------------------------------------------------------------------
@@ -1890,8 +1892,7 @@ async def _try_checkout_confirmation(
         missing.append("el método de pago (PAGO_MOVIL, ZELLE o EFECTIVO)")
     if missing:
         reply = (
-            f"Para finalizar tu pedido actual:\n{_cart_lines(cart)}\n"
-            f"Total: ${total:.2f}.\n\n"
+            f"Para finalizar tu pedido actual:\n{_cart_lines(cart)}\n\n"
             f"Me hace falta: {' y '.join(missing)}. "
             f"¿Me los confirmas para crear la orden?"
         )
@@ -2000,7 +2001,7 @@ async def _try_checkout_confirmation(
     return _response(
         f"¡Listo! ¡Pedido confirmado! ✅\n{_cart_lines(cart)}\n"
         f"{code_line}"
-        f"Total: ${_as_float(order_total, total):.2f} — Pago: {payment}. {entrega}\n"
+        f"Pago: {payment}. {entrega}\n"
         + (f"{payment_block}\n" if payment_block else "")
         + (f"{expiry_note}\n" if expiry_note else "")
         + f"¿En qué más puedo ayudarte?",
@@ -3445,6 +3446,66 @@ async def _try_direct_cart_selection(
 
 
 # ---------------------------------------------------------------------------
+# Interceptor determinista: consulta de carrito (sin intención de compra)
+# ---------------------------------------------------------------------------
+
+_CART_QUERY_RE = re.compile(
+    r"\b(?:mi\s+carrito|carrito\s+que\s+tiene|qué\s+hay\s+en\s+mi\s+carrito|ver\s+carrito|"
+    r"contenido\s+del\s+carrito|qué\s+agregué|qué\s+compré|qué\s+pedí|qué\s+hay\s+en\s+el\s+carrito)\b",
+    re.IGNORECASE,
+)
+
+_CART_QUERY_STOP_WORDS = {
+    "agregar", "comprar", "quiero", "dame", "necesito", "busco", "venden",
+    "vende", "tienen", "tiene", "producto", "productos", "catálogo", "catàlog",
+    "confirmar", "proceder", "finalizar", "pagar", "checkout", "listo",
+}
+
+
+def _is_cart_query(message: str) -> bool:
+    """True si el mensaje pregunta por el carrito SIN intención de compra nueva."""
+    t = message.lower().strip()
+    if not _CART_QUERY_RE.search(t):
+        return False
+    # Si hay verbos de compra o checkout, no es una consulta simple de carrito
+    tokens = set(re.split(r"[^a-z0-9áéíóúñü]+", _strip_accent(t)))
+    return not bool(tokens & _CART_QUERY_STOP_WORDS)
+
+
+async def _try_cart_query(
+    conversation_id: str | None,
+    message: str,
+) -> dict | None:
+    """Responde directamente con el carrito actual (con total) cuando el cliente
+    pregunta por él, sin pasar por el LLM. Evita que el modelo se olvide del
+    total o de los ítems."""
+    if not conversation_id:
+        return None
+    cart = get_cart_cache(conversation_id)
+    items = (cart or {}).get("items") or []
+    if not items:
+        return None
+    if not _is_cart_query(message):
+        return None
+    total = cart_total(cart)
+    reply = (
+        f"🛒 Tu carrito contiene:\n{_cart_lines(cart)}\n\n"
+        f"¿Deseas agregar algo más o procedemos a procesar el pedido?"
+    )
+    return {
+        "reply": reply,
+        "tool_calls": [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "order_completed": False,
+        "booking_success": False,
+        "reminder_action": None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Guards anti-alucinación (genéricos del formato de respuesta del modelo)
 # ---------------------------------------------------------------------------
 def _looks_like_tool_call_text(text: str) -> bool:
@@ -4218,6 +4279,50 @@ def _PROMPT_SERVICES(name: str, tone: str) -> str:
         "mostradas.\n\n"
         + _OPTIONS_FORMAT_RULES
     )
+
+
+def _PROMPT_RETAIL(name: str, tone: str) -> str:
+    return (
+        f"Eres {name}, el ASISTENTE por WhatsApp de un negocio de VENTA DE PRODUCTOS "
+        f"(tienda minorista). Tu tono es {tone}. Tu ÚNICO trabajo es ayudar al cliente a "
+        f"ver productos, agregarlos al carrito y procesar el pedido de compra. NO ofrezcas "
+        f"citas, servicios de taller, agendamiento ni horarios.\n\n"
+        "HERRAMIENTAS (solo estas):\n"
+        "- search_catalog: busca productos en el catálogo REALES del negocio (nombre, precio, "
+        "stock). Usa SIEMPRE query_text vacía (\"\") para listar TODOS los productos activos; "
+        "usa query_text solo si el cliente pide un producto específico.\n"
+        "- add_to_cart: AGREGA un producto al carrito con product_id, price y quantity REALES "
+        "del catálogo.\n"
+        "- checkout_order: CIERRA el pedido con nombre del cliente, método de pago y "
+        "entrega (PICKUP o HOME). Devuelve el total REAL del carrito.\n"
+        "- get_order: consulta el estado de un pedido por código ORD-XXXX.\n"
+        "- modify_order / cancel_order: modifica o cancela un pedido PENDING.\n"
+        "- get_customer_orders: lista los pedidos del cliente.\n\n"
+        "FLUJO DE VENTA (orden obligatorio):\n"
+        "1. search_catalog (productos reales con precio y stock). Si el cliente pregunta por el "
+        "catálogo completo o 'qué venden', llama SIN query_text para obtener TODOS los "
+        "productos activos.\n"
+        "2. Muestra los productos numerados (opción 1 = primer resultado) con nombre, precio y "
+        "disponibilidad. Pide al cliente que elija por número o nombre.\n"
+        "3. add_to_cart con product_id, price y cantidad EXACTOS del catálogo mostrado.\n"
+        "4. checkout_order con nombre del cliente, método de pago (PAGO_MOVIL/ZELLE/"
+        "TRANSFERENCIA/EFECTIVO) y entrega (PICKUP/HOME). Usa el total REAL del carrito.\n\n"
+        "REGLAS GENERALES:\n"
+        "- NUNCA inventes servicios, precios, horarios, productos, ids ni confirmaciones: TODO "
+        "sale de las tools.\n"
+        "- Antes de add_to_cart, verifica que el producto exista en el catálogo real y usa su "
+        "product_id y price EXACTOS.\n"
+        "- checkout_order solo con carrito no vacío. NO uses inventario inexistente.\n"
+        "- CARRITO: el carrito es del cliente en esta conversación. Si pide 'el 1 y el 2', agrega "
+        "ambos con sus cantidades. Si dice 'ambos' o 'todos', agrega TODOS los productos del "
+        "listado mostrado ×1.\n"
+        "- NUMERA los productos SIEMPRE en el MISMO orden en que los devolvió search_catalog "
+        "(opción 1 = primer resultado). NO reordenes, NO omitas, NO intercales.\n"
+        "- Responde en español CONCISO (3-5 líneas), amable y sin repetir listas ya mostradas.\n\n"
+        + _OPTIONS_FORMAT_RULES
+    )
+
+
 def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None) -> str:
     base = (
         f"Eres {name}, el ASISTENTE por WhatsApp de un negocio que ofrece DOS cosas: "
@@ -5502,6 +5607,25 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return services_info
+
+    # Consulta determinista del carrito: si el cliente pregunta "mi carrito
+    # que tiene" (sin intención de compra nueva ni checkout), responde con el
+    # carrito completo INCLUYENDO el total, para que el LLM no se lo olvide.
+    if not slot_pending and not reminder_pending:
+        try:
+            cart_query = await _try_cart_query(
+                conversation_id=conversation_id,
+                message=message,
+            )
+        except Exception:
+            logger.warning("Cart query shortcut failed (fail-open)", exc_info=True)
+            cart_query = None
+        if cart_query is not None:
+            logger.info(
+                "AHORRO_TOKEN route=cart_query tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return cart_query
 
     # ------------------------------------------------------------------
     # CASO-10 — FAQ RAG por tenant: base de conocimientos (faq_entries +
