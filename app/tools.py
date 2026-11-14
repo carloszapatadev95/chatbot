@@ -2086,6 +2086,10 @@ def _order_problem_response(
             "code": code,
             "detail": data.get("detail") or "",
             "http_status": resp.status_code,
+            # `reason` lo agrega Laravel cuando el 409 es por ventana de pago
+            # vencida (PENDING con expires_at pasada) y no por estado cerrado:
+            # el agente responde "tu pedido venció" en vez de "ya fue procesado".
+            "reason": errors.get("reason") if isinstance(errors, dict) else None,
         },
     }
 

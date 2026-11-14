@@ -754,6 +754,16 @@ _ORDER_HISTORY_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Referencia EXPLÍCITA al carrito: manda sobre cualquier intención de "modificar"
+# el pedido. Bug real: "si agrega una cama mas y 2 planchas AL CARRITO" matcheaba
+# _ORDER_MODIFY_RE (agrega/más) y, con un ORD cacheado en la conversación, el
+# interceptor de gestión de pedidos lo secuestraba y hacía PATCH sobre la orden
+# (que además podía estar vencida) en vez de agregar al carrito.
+_CART_REFERENCE_RE = re.compile(
+    r"\b(?:carrito|carritos|bolsa)\b|\b(?:al|en|mi|del|el|la|los|las)\s+carrito\b",
+    re.IGNORECASE,
+)
+
 # Consulta libre de métodos de pago (el cliente pregunta CÓMO PAGAR sin cita ni
 # pedido en curso). Determinista: NUNCA inventar datos; solo se responde con
 # tenants.config.payment_methods reales desde Laravel.
@@ -820,6 +830,27 @@ def _order_expiry_label(expires_at: str | None, tenant_tz: str) -> str:
         return f"vence el {local.strftime('%d/%m a las %H:%M')} (hora del negocio)"
     except Exception:
         return str(expires_at)
+
+
+def _order_is_expired(order: dict) -> bool:
+    """True si el pedido PENDING ya cumplió su ventana de pago (expires_at pasada).
+
+    Laravel responde 409 order_not_modifiable + reason=expired a cualquier PATCH
+    sobre un pedido vencido; el agente lo detecta ANTES para no secuestrar la
+    intención de modificar y dejar que el carrito/LLM responda.
+    """
+    expires_at = (order or {}).get("expires_at")
+    if not expires_at:
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt <= datetime.now(timezone.utc)
+    except (TypeError, ValueError):
+        return False
 
 
 async def _orders_by_phone_reply(
@@ -972,6 +1003,17 @@ async def _try_direct_order_manage(
         return None
 
     text = message.strip()
+
+    # El CARRITO manda: si el cliente menciona el carrito, el mensaje es del flujo
+    # de compra (agregar/quitar), NO una gestión del pedido existente — aunque
+    # traiga verbos de modificación y haya un ORD cacheado en la conversación.
+    if _CART_REFERENCE_RE.search(text):
+        logger.info(
+            "Order manage skipped: message references the cart (conv=%s) msg=%r",
+            conversation_id, text[:80],
+        )
+        return None
+
     code_match = _ORDER_CODE_RE.search(text)
 
     if code_match:
@@ -1013,6 +1055,9 @@ async def _try_direct_order_manage(
             return None
 
     # Guardar el código (explícito o cacheado) como el último ORD referenciado.
+    # Se guarda sin status todavía; más abajo, cuando se conoce el estado REAL
+    # del pedido, se re-guarda con él para que un pedido cerrado deje de estar
+    # "sticky" (get_last_order_code lo purga si no es PENDING).
     store_last_order_code(conversation_id, code)
 
     want_cancel = bool(_ORDER_CANCEL_RE.search(text))
@@ -1074,6 +1119,22 @@ async def _try_direct_order_manage(
     payment = order.get("payment_method") or ""
     fulfillment = "Retiro en el local" if order.get("fulfillment_type") == "PICKUP" else "Envío a domicilio"
     expiry = _order_expiry_label(order.get("expires_at"), tenant_tz)
+
+    # El estado REAL manda sobre el sticky: un pedido cerrado o vencido no puede
+    # secuestrar una intención de MODIFICAR. Consultar/cancelar sí puede reusar
+    # el código (el cliente pregunta por "ese" pedido que acaba de ver); agregar
+    # o quitar productos NO: el cliente casi siempre quiere el carrito o un
+    # pedido nuevo, y el PATCH sobre un pedido cerrado solo devuelve 409.
+    if want_modify and (status != "PENDING" or _order_is_expired(order)):
+        logger.info(
+            "Order manage: modify intent over a non-modifiable order (conv=%s) "
+            "code=%s status=%s expired=%s -> delegating",
+            conversation_id, code, status, _order_is_expired(order),
+        )
+        clear_last_order_code(conversation_id)
+        return None
+
+    store_last_order_code(conversation_id, code, status=status)
 
     def _pending_summary() -> str:
         lines = [
@@ -1709,7 +1770,9 @@ async def _resolve_order_modification(
     )
     mres = mod_result.get("result") or {}
     if mod_result.get("error") or not (isinstance(mres, dict) and mres.get("done")):
-        err_code = (mres.get("error") or {}).get("code") if isinstance(mres, dict) else None
+        err = (mres.get("error") or {}) if isinstance(mres, dict) else {}
+        err_code = err.get("code")
+        err_reason = err.get("reason")
         if err_code == "order_forbidden":
             reply = (
                 f"Este pedido {code} pertenece a otro cliente. Si crees que es un "
@@ -1720,7 +1783,17 @@ async def _resolve_order_modification(
                 f"No encontré ningún pedido con el código {code}. ¿Puedes "
                 "verificarlo en tu confirmación de compra?"
             )
+        elif err_code == "order_not_modifiable" and err_reason == "expired":
+            # El pedido sigue PENDING pero su plazo de pago (24 h) ya venció:
+            # no se puede modificar, hay que hacer uno nuevo.
+            clear_last_order_code(conversation_id)
+            reply = (
+                f"El pedido {code} ya venció: su plazo de pago de 24 horas expiró, "
+                "así que no puedo agregarle productos. ¿Quieres que hagamos un "
+                "pedido nuevo?"
+            )
         elif err_code == "order_not_modifiable":
+            clear_last_order_code(conversation_id)
             reply = (
                 f"No pude modificar {code}: ya no está pendiente (fue pagado o "
                 "procesado)."
@@ -2019,11 +2092,28 @@ async def _try_checkout_confirmation(
 # mapeando cada "opción N" contra el catálogo REAL cacheado de la conversación
 # (el resultado del último search_catalog), con el product_id y el price
 # EXACTOS de esa posición. Si algo no cuadra, devuelve None y el LLM procesa.
+_WORD_NUMBERS = {
+    "un": 1, "uno": 1, "una": 1,
+    "dos": 2, "tres": 3, "cuatro": 4, "cinco": 5,
+    "seis": 6, "siete": 7, "ocho": 8, "nueve": 9,
+    "diez": 10, "once": 11, "doce": 12, "trece": 13,
+    "catorce": 14, "quince": 15, "veinte": 20,
+    "treinta": 30,
+}
+
 _OPTION_SELECT_RE = re.compile(
     r"(?:"
     # forma A: cantidad + ("opción N" | "de la N"/"de la opción N")
     r"(?:\b(?P<qty>\d{1,2})\s*(?:unidades?\s+)?(?:de\s+|del\s+|de la\s+|de las\s+)?)"
     r"(?:\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<op_opt>\d{1,2})|\b(?:la|el)\s*(?P<la_opt>\d{1,2}))"
+    r"|"
+    # forma C: CANTIDAD DESPUÉS de la opción — "opción 1 dos unidades",
+    # "opción 2: 3 unidades". Se evalúa ANTES que la forma B para que el motor
+    # regex consuma el bloque completo; si no, B hacía match solo con "opción N"
+    # y la cantidad quedaba fuera (bug: "opcion 1 dos unidades" → 1 unidad).
+    r"\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<opt_post>\d{1,2})\s*(?:,|y|e)?\s*"
+    r"(?P<qty_post>\d{1,2}|un(?:o|a)?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|"
+    r"once|doce|trece|catorce|quince|veinte|treinta)\s*(?:unidades?|unid\.?)?\b"
     r"|"
     # forma B: "opción N" sin cantidad (se interpreta como 1)
     r"\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<opt_only>\d{1,2})"
@@ -2034,8 +2124,9 @@ _OPTION_SELECT_RE = re.compile(
 
 def _parse_option_selections(message: str | None) -> list[tuple[int, int]]:
     """Extrae pares (cantidad, índice_de_opción) de un mensaje estilo
-    'quiero 3 de la opción 1, 1 de la opción 3, 2 de la opción 5' o
-    '2 de la 1 y 1 de la 3'. 'opción N' sin cantidad se interpreta como 1.
+    'quiero 3 de la opción 1, 1 de la opción 3, 2 de la opción 5',
+    '2 de la 1 y 1 de la 3' o 'opción 1 dos unidades, opción 2 3 unidades'.
+    'opción N' sin cantidad se interpreta como 1.
     También captura selección SOLO numérica/ordinal ('el 1 y el 2',
     'quiero el 1 y el 2', 'la primera y la tercera') SIEMPRE que el mensaje
     completo sea una lista de números/ordinales sin palabras de producto
@@ -2046,10 +2137,18 @@ def _parse_option_selections(message: str | None) -> list[tuple[int, int]]:
         return []
     selections: list[tuple[int, int]] = []
     for m in _OPTION_SELECT_RE.finditer(text):
-        qty_raw = m.group("qty")
-        opt_raw = m.group("op_opt") or m.group("la_opt") or m.group("opt_only")
+        qty_raw = m.group("qty") or m.group("qty_post")
+        opt_raw = (
+            m.group("op_opt") or m.group("la_opt")
+            or m.group("opt_only") or m.group("opt_post")
+        )
         try:
-            qty = int(qty_raw) if qty_raw else 1
+            if qty_raw is None:
+                qty = 1
+            elif str(qty_raw).isdigit():
+                qty = int(qty_raw)
+            else:
+                qty = _WORD_NUMBERS.get(str(qty_raw).lower(), 0)
             opt = int(opt_raw)
         except (TypeError, ValueError):
             continue
