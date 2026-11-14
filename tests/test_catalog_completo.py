@@ -35,10 +35,11 @@ def test_search_catalog_schema_describes_full_catalog():
 
 
 def test_retail_prompt_forbids_partial_queries():
+    """El prompt se comprimió (refactor de ahorro de tokens): se verifica la
+    REGLA, no el copy exacto."""
     prompt = _PROMPT_RETAIL("Vendedor", "amable")
-    assert "catálogo COMPLETO" in prompt
+    assert "TODOS los productos" in prompt
     assert "SIN query_text" in prompt
-    assert "NUNCA inventes términos parciales" in prompt
 
 
 def test_hybrid_prompt_forbids_partial_queries():

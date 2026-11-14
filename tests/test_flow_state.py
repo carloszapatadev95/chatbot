@@ -24,6 +24,19 @@ from app.tools import (
 )
 
 
+def _checkout_payload(client) -> dict:
+    """Payload del POST a /orders (checkout_order).
+
+    El agente hace más de un POST por turno (checkout + aviso al owner por
+    /notifications/owner), así que `await_args` (el ÚLTIMO) ya no es el checkout.
+    """
+    for call in client.post.await_args_list:
+        url = call.args[0] if call.args else call.kwargs.get("url", "")
+        if isinstance(url, str) and url.endswith("/orders"):
+            return call.kwargs.get("json") or {}
+    raise AssertionError(f"no se hizo POST a /orders; llamadas: {client.post.await_args_list}")
+
+
 @pytest.fixture(autouse=True)
 def _clean_caches():
     from app.tools import _CART_CACHE, _CHECKOUT_STATE_CACHE
@@ -200,7 +213,7 @@ def test_checkout_trigger_executes():
     assert result["order_completed"] is True
     assert "Pedido confirmado" in result["reply"]
     assert "$66.00" in result["reply"]
-    submitted = client.post.await_args.kwargs["json"]
+    submitted = _checkout_payload(client)
     assert submitted["payment_method"] == "PAGO_MOVIL"
     assert submitted["customer_name"] == "Juan Pérez"
     assert submitted["delivery_address"] == "PICKUP"
@@ -289,7 +302,7 @@ def test_checkout_trigger_passes_all_data_from_message():
     )
     assert result is not None
     assert result["order_completed"] is True
-    submitted = client.post.await_args.kwargs["json"]
+    submitted = _checkout_payload(client)
     assert submitted["payment_method"] == "ZELLE"
     assert submitted["delivery_address"] == "HOME"
     assert submitted["customer_name"] == "Carlos Zapata"
@@ -415,7 +428,7 @@ def test_checkout_gathers_name_then_payment_across_turns():
     )
     assert r3 is not None
     assert r3["order_completed"] is True
-    submitted = client.post.await_args.kwargs["json"]
+    submitted = _checkout_payload(client)
     assert submitted["customer_name"] == "María González"
     assert submitted["payment_method"] == "ZELLE"
     assert submitted["delivery_address"] == "PICKUP"
@@ -495,7 +508,7 @@ def test_checkout_auto_fires_when_all_three_fields_known():
     )
     assert r is not None
     assert r["order_completed"] is True
-    submitted = client.post.await_args.kwargs["json"]
+    submitted = _checkout_payload(client)
     assert submitted["customer_name"] == "Pedro López"
     assert submitted["payment_method"] == "PAGO_MOVIL"
     assert submitted["delivery_address"] == "HOME"
@@ -590,7 +603,7 @@ def test_checkout_bare_name_with_payment_completes():
         )
     )
     assert r is not None and r["order_completed"] is True
-    submitted = client.post.await_args.kwargs["json"]
+    submitted = _checkout_payload(client)
     assert submitted["customer_name"] == "Carlos Zapata"
     assert submitted["payment_method"] == "EFECTIVO"
     assert submitted["delivery_address"] == "PICKUP"
@@ -637,7 +650,7 @@ def test_checkout_bare_name_after_confirm_flow():
         )
     )
     assert r2 is not None and r2["order_completed"] is True
-    submitted = client.post.await_args.kwargs["json"]
+    submitted = _checkout_payload(client)
     assert submitted["customer_name"] == "Carlos Zapata"
     assert submitted["payment_method"] == "EFECTIVO"
     assert submitted["delivery_address"] == "PICKUP"

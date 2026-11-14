@@ -326,7 +326,7 @@ def test_hybrid_prompt_has_flow_continuity_rule():
 def test_retail_prompt_mentions_quantities_add_to_cart():
     prompt = agent._PROMPT_RETAIL("Vendedor", "amable")
     assert "CANTIDAD" in prompt or "cantidad" in prompt
-    assert "unidades" in prompt
+    assert "cantidades" in prompt
 
 
 def test_hybrid_system_prompt_isolation_rule():

@@ -40,6 +40,7 @@ ALL_NAMES = {
     "modify_order",
     "cancel_order",
     "get_customer_orders",
+    "change_appointment_service",
 }
 
 
@@ -57,6 +58,7 @@ def test_schemas_for_business_model_services_only_citas():
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
         "confirm_payment",
+        "change_appointment_service",
     }
     assert "search_catalog" not in names
 
@@ -314,7 +316,7 @@ async def test_retail_schema_only_passed_when_retail_model():
     assert names == {"search_catalog", "add_to_cart", "checkout_order", "get_order", "modify_order", "cancel_order", "get_customer_orders"}
     assert "create_appointment" not in names
     system = provider.calls[0]["system_prompt"]
-    assert "VENDEDOR" in system
+    assert "VENTA DE PRODUCTOS" in system
 
 
 @pytest.mark.asyncio
@@ -332,6 +334,7 @@ async def test_services_schema_only_passed_when_services_model():
         "get_customer_appointments",
         "reschedule_or_cancel_appointment",
         "confirm_payment",
+        "change_appointment_service",
     }
     assert "search_catalog" not in names
     system = provider.calls[0]["system_prompt"]

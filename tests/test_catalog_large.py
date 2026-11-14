@@ -282,17 +282,23 @@ def test_retail_prompt_no_large_catalog():
     prompt = _PROMPT_RETAIL("Vendedor", "amable")
     assert "CATÁLOGO GRANDE" not in prompt
     # Los strings existentes NO se rompen
-    assert "catálogo COMPLETO" in prompt
+    assert "TODOS los productos" in prompt
     assert "SIN query_text" in prompt
 
 
 def test_retail_prompt_with_large_catalog():
-    """Con landing_url → sección Nivel A/B aparece con la URL."""
-    prompt = _PROMPT_RETAIL("Vendedor", "amable", "https://turnia.test/t/tienda")
-    assert "CATÁLOGO GRANDE" in prompt
-    assert "NIVEL A" in prompt
-    assert "NIVEL B" in prompt
-    assert "turnia.test/t/tienda" in prompt
+    """Con landing_url → sección Nivel A/B aparece con la URL.
+
+    La sección se extrajo a `_catalog_large_section(bm, url)` (cola volátil del
+    prompt) y `_PROMPT_RETAIL(name, tone)` ya no recibe la URL.
+    """
+    from app.agent import _catalog_large_section
+
+    section = _catalog_large_section("retail", "https://turnia.test/t/tienda")
+    assert "CATÁLOGO GRANDE" in section
+    assert "NIVEL A" in section
+    assert "NIVEL B" in section
+    assert "turnia.test/t/tienda" in section
 
 
 def test_hybrid_prompt_no_large_catalog():

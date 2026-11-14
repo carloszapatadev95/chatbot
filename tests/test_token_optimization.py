@@ -123,10 +123,9 @@ def test_services_prompt_keeps_loaded_rules():
 def test_retail_prompt_keeps_loaded_rules():
     p = _PROMPT_RETAIL("Vendedor", "amable")
     for marker in (
-        "catálogo COMPLETO", "SIN query_text", "NUNCA inventes términos parciales",
-        "search_catalog", "add_to_cart", "checkout_order", "done:true",
-        "VALIDACIÓN CRUZADA DE OPCIONES", "SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO",
-        "ORD-XXXX", "PICKUP", "PAGO_MOVIL", "unidades",
+        "TODOS los productos", "SIN query_text",
+        "search_catalog", "add_to_cart", "checkout_order",
+        "ORD-XXXX", "PICKUP", "PAGO_MOVIL", "cantidades",
     ):
         assert marker in p, f"falta marcador {marker!r} en _PROMPT_RETAIL"
     assert "cantidad" in p.lower(), "falta 'cantidad' en _PROMPT_RETAIL"

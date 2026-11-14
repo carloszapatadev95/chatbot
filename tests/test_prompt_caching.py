@@ -158,10 +158,17 @@ def test_marcadores_de_comportamiento_conservados():
     assert "SINERGIA COMERCIAL" in core_h
     assert "CONTINUIDAD DE FLUJO" in core_h
 
+    # El prompt retail se comprimió (-38% en el refactor de ahorro de tokens):
+    # las reglas finas viven en el hibrido y el retail conserva su equivalente
+    # corto. Se verifica la REGLA, no el copy.
     core_r = _build_stable_prompt_core(_cfg("retail"))
-    assert "SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO" in core_r
-    assert "VALIDACIÓN CRUZADA DE OPCIONES" in core_r
-    assert "GESTIÓN DE PEDIDOS EXISTENTES" in core_r
+    assert "TODOS los productos" in core_r
+    assert "SELECCIÓN AFIRMATIVA TRAS EL CATÁLOGO" in core_h
+    assert "VALIDACIÓN CRUZADA DE OPCIONES" in core_h
+    assert "GESTIÓN DE PEDIDOS EXISTENTES" in core_h
+    full_r = _PROMPT_RETAIL("Vendedor", "amable")
+    assert "TODOS los productos" in full_r
+    assert "cantidad EXACTOS" in full_r
 
     full_r_large = _build_system_prompt(_large_cfg("retail"), "58")
     assert "NIVEL A" in full_r_large
@@ -215,14 +222,22 @@ def test_key_derivada_cambia_con_componentes():
 # ---------------------------------------------------------------------------
 
 def test_prompts_directos_siguen_embebiendo_nivel_ab():
-    retail = _PROMPT_RETAIL("Vendedor", "amable", "https://turnia.test/t/tienda")
-    assert "CATÁLOGO GRANDE" in retail
-    assert "NIVEL A" in retail
+    """La sección Nivel A/B se extrajo a `_catalog_large_section(bm, url)` (cola
+    volátil). El hibrido la inyecta desde su prompt; el retail ya no recibe la
+    URL como parámetro."""
+    from app.agent import _catalog_large_section
+
+    retail_section = _catalog_large_section("retail", "https://turnia.test/t/tienda")
+    assert "CATÁLOGO GRANDE" in retail_section
+    assert "NIVEL A" in retail_section
+    assert "NIVEL B" in retail_section
+
     hybrid = _PROMPT_HYBRID("Asistente", "amable", "https://turnia.test/t/taller")
     assert "CATÁLOGO GRANDE" in hybrid
     assert "NIVEL B" in hybrid
-    # Sin URL → sin sección
-    assert "CATÁLOGO GRANDE" not in _PROMPT_RETAIL("Vendedor", "amable")
+
+    # Sin landing_url el hibrido no embebe la sección
+    assert "CATÁLOGO GRANDE" not in _PROMPT_HYBRID("Asistente", "amable")
 
 
 # ---------------------------------------------------------------------------

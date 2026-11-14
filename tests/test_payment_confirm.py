@@ -100,9 +100,15 @@ async def test_confirm_ok_registra_referencia_y_responde():
     assert "301455" in result["reply"]
     assert result["booking_success"] is False
     assert result["tool_calls"][0]["tool"] == "confirm_payment"
-    # El POST fue a la ruta de confirmación por cliente (flujo normal).
-    call = client.post.call_args
-    assert "/customers/me/payments/confirm" in call.args[0]
+    # El POST fue a la ruta de confirmación por cliente (flujo normal). El agente
+    # además avisa al owner (/notifications/owner), así que se busca la llamada
+    # de confirmación entre todas, no la última.
+    confirm_calls = [
+        c for c in client.post.await_args_list
+        if "/customers/me/payments/confirm" in (c.args[0] if c.args else "")
+    ]
+    assert confirm_calls, client.post.await_args_list
+    call = confirm_calls[0]
     assert call.kwargs["params"]["phone"] == "+584245791021"
 
 
@@ -190,7 +196,11 @@ async def test_referencia_desnuda_con_pago_pendiente_registra():
         "231456", "inv-1", "+58", None, "cv", "retail", client,
     )
     assert result is not None
-    client.post.assert_called_once()
+    # Se confirma el pago y además se avisa al owner (notificaciones/owner):
+    # ya no es un único POST.
+    urls = [c.args[0] if c.args else c.kwargs.get("url", "") for c in client.post.await_args_list]
+    assert any("/customers/me/payments/confirm" in u for u in urls), urls
+    assert any("/notifications/owner" in u for u in urls), urls
 
 
 @pytest.mark.asyncio
