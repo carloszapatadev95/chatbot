@@ -832,6 +832,37 @@ def _order_expiry_label(expires_at: str | None, tenant_tz: str) -> str:
         return str(expires_at)
 
 
+def _to_tenant_tz(value: Any, tenant_tz: str | None):
+    """Convierte un timestamp ISO (que Laravel devuelve en UTC) a la zona del
+    negocio. Devuelve None si no se puede parsear.
+
+    Bug real: la ficha y el listado de "mis citas" formateaban el `start_time`
+    crudo, así que una cita de las 3:00 PM de Caracas (19:00 UTC) se mostraba
+    como "07:00 PM" — la misma cita aparecía dos horas más tarde en el listado
+    que en la confirmación de la reserva.
+    """
+    if not value:
+        return None
+    try:
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(ZoneInfo(tenant_tz or "UTC"))
+    except Exception:
+        return None
+
+
+def _appointment_when(start_time: Any, tenant_tz: str | None) -> tuple[str, str]:
+    """(fecha, hora) de una cita en la zona del negocio: "16/11/2026", "3:00 PM"."""
+    dt = _to_tenant_tz(start_time, tenant_tz)
+    if dt is None:
+        return "", str(start_time or "")
+    return dt.strftime("%d/%m/%Y"), dt.strftime("%I:%M %p").lstrip("0")
+
+
 def _order_is_expired(order: dict) -> bool:
     """True si el pedido PENDING ya cumplió su ventana de pago (expires_at pasada).
 
@@ -1337,15 +1368,8 @@ async def _try_direct_appointment_manage(
         status = match.get("status", "CONFIRMED")
         booking_code = match.get("booking_code", code)
 
-        # Formatear fecha/hora de forma amigable
-        try:
-            from datetime import datetime
-            dt = datetime.fromisoformat(start_time.replace("Z", "+00:00")) if start_time else None
-            fecha_str = dt.strftime("%d/%m/%Y") if dt else ""
-            hora_str = dt.strftime("%I:%M %p") if dt else ""
-        except Exception:
-            fecha_str = ""
-            hora_str = start_time
+        # Formatear fecha/hora de forma amigable, en la zona del negocio
+        fecha_str, hora_str = _appointment_when(start_time, tenant_tz)
 
         reply = (
             f"📋 Tu cita {booking_code}\n\n"
@@ -1374,14 +1398,7 @@ async def _try_direct_appointment_manage(
         staff = appt.get("staff_name") or "Profesional"
         start_time = appt.get("start_time", "")
         status = appt.get("status", "CONFIRMED")
-        try:
-            from datetime import datetime
-            dt = datetime.fromisoformat(start_time.replace("Z", "+00:00")) if start_time else None
-            fecha_str = dt.strftime("%d/%m/%Y") if dt else ""
-            hora_str = dt.strftime("%I:%M %p") if dt else ""
-        except Exception:
-            fecha_str = ""
-            hora_str = start_time
+        fecha_str, hora_str = _appointment_when(start_time, tenant_tz)
         lines.append(
             f"• {code} — {service} con {staff} — {fecha_str} {hora_str} — {status}"
         )
