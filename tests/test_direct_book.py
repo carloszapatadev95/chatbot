@@ -566,3 +566,75 @@ def test_direct_book_online_sin_payment_link_falla_a_local(monkeypatch):
     assert "checkout.stripe.com" not in out["reply"]
     assert "seña" not in out["reply"]
     assert "Código de cita: 445566" in out["reply"]
+
+# ---------------------------------------------------------------------------
+# Regresión 14-nov-2026: el número de una PREGUNTA DE GESTIÓN no es un slot
+# ---------------------------------------------------------------------------
+# En vivo: el asistente preguntó "indícame el número de la opción para
+# REAGENDAR tu cita" y el cliente respondió "1". _try_direct_book lo interpretó
+# como selección de slot del cache y CREÓ UNA CITA NUEVA (código 290997) en vez
+# de mover la existente, que quedó intacta.
+
+_MANAGE_CTX = [
+    {"role": "user", "content": "903954 reagendar para el 17 a las 9am"},
+    {
+        "role": "model",
+        "content": "1️⃣ 02:00 PM\n2️⃣ 03:00 PM\n\n"
+                   "Por favor, indícame el número de la opción que prefieres "
+                   "para realizar el cambio de tu cita.",
+    },
+]
+
+
+def test_last_assistant_asks_manage_detecta_reagendamiento() -> None:
+    from app.agent import _last_assistant_asks_manage
+
+    assert _last_assistant_asks_manage(_MANAGE_CTX) is True
+    # Laravel manda los turnos del bot como role="model"
+    assert _last_assistant_asks_manage(
+        [{"role": "model", "content": "¿Deseas reagendarla o cancelarla?"}]
+    ) is True
+    # Una lista de slots normal NO es gestión
+    assert _last_assistant_asks_manage(
+        [{"role": "model", "content": "1️⃣ 09:00 AM — Dr. Pérez\n2️⃣ 10:00 AM — Dra. Ríos"}]
+    ) is False
+    assert _last_assistant_asks_manage(None) is False
+
+
+def test_direct_book_skips_when_last_turn_is_reschedule_question(monkeypatch):
+    """Un '1' tras una pregunta de reagendamiento NO reserva: debe continuar el
+    LLM con reschedule_or_cancel_appointment."""
+    _seed_slots()
+    from app import agent
+
+    async def fake_execute(*a, **kw):
+        raise AssertionError("execute_tool no debió llamarse: no es una reserva nueva")
+
+    monkeypatch.setattr(agent, "execute_tool", fake_execute)
+    out = asyncio.run(agent._try_direct_book(
+        message="1",
+        tenant_id=TENANT,
+        customer_phone=None,
+        customer_id=None,
+        context=_MANAGE_CTX,
+        conversation_id=CONV,
+        business_model="services",
+        tenant_tz="UTC",
+        http_client=None,
+    ))
+    assert out is None
+
+
+def test_slot_selection_pending_false_tras_pregunta_de_gestion(monkeypatch):
+    """El estado 'slot pending' es un falso positivo en flujo de gestión: si no,
+    fuerza la reserva (force_slot=True) y se salta el guard."""
+    _seed_slots()
+    from app import agent
+
+    assert agent._slot_selection_pending(
+        "services", CONV, TENANT, "1", False, context=_MANAGE_CTX
+    ) is False
+    # Sin la pregunta de gestión, el mismo "1" sí es slot pendiente
+    assert agent._slot_selection_pending(
+        "services", CONV, TENANT, "1", False, context=None
+    ) is True

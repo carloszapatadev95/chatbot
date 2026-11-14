@@ -328,6 +328,7 @@ def _slot_selection_pending(
     tenant_id: str,
     message: str | None,
     reminder_pending: bool = False,
+    context: list[dict] | None = None,
 ) -> bool:
     """True si el cliente acaba de responder con un número/ordinal a la lista de
     horarios que check_availability devolvió y que el agente ya mostró
@@ -342,8 +343,14 @@ def _slot_selection_pending(
     Restricciones para no robarle el número a la venta: si el mensaje tiene
     selecciones de carrito por opción ('2 de la opción 1') o palabras de compra
     ('3 unidades del filtro'), NO es un slot (el índice pertenece al carrito).
+
+    Tampoco es slot cuando la última pregunta del asistente fue de GESTIÓN de
+    cita (reagendar/cancelar): ahí el número elige profesional/horario de una
+    cita EXISTENTE, no un slot de reserva nueva.
     """
     if business_model not in ("services", "hybrid") or reminder_pending:
+        return False
+    if _last_assistant_asks_manage(context):
         return False
     if not message or not message.strip():
         return False
@@ -3056,6 +3063,45 @@ def _normalize_provider_config(value: Any) -> dict:
     return {}
 
 
+# El asistente está en un flujo de GESTIÓN de cita (reagendar/cancelar) y acaba
+# de pedir una elección numerada (profesional, horario, cita). Bug real: el
+# cliente respondió "1" a "indícame el número de la opción para REAGENDAR" y
+# _try_direct_book lo interpretó como selección de slot del cache → creó una
+# cita NUEVA (196029) en vez de mover la 903954, que quedó intacta.
+_MANAGE_QUESTION_RE = re.compile(
+    r"(?:reagend\w*|reprogram\w*|"
+    # "el cambio de tu cita", "cambiar la fecha", "cambiar de horario"...
+    r"cambi[oe]\w*(?:\s+(?:de\s+)?)?\s*(?:tu|la|mi|el|esta|de|del)?\s*(?:cita|fecha|hora|horario)|"
+    r"nuev[ao]\s+(?:fecha|hora|horario|dia| d[ií]a)|"
+    r"cancel\w*(?:\s+(?:tu|la|mi|el|esta|de))*\s*cita|"
+    r"con\s+qui[eé]n\s+(?:prefiere|desea|quieres|te\s+atiende)|"
+    r"qu[eé]\s+cita\s+(?:deseas|quieres)\s+(?:reagendar|cancelar|ver)|"
+    r"dime\s+el\s+c[oó]digo\s+de\s+una\s+cita)",
+    re.IGNORECASE,
+)
+
+
+def _last_assistant_asks_manage(context: list[dict] | None) -> bool:
+    """True si el ÚLTIMO turno del asistente fue una pregunta de gestión de cita
+    (reagendar/cancelar), no una lista de horarios para reservar.
+
+    Se usa para que un número del cliente no sea secuestrado por el atajo de
+    reserva: en ese contexto el número elige profesional/horario/cita de un
+    flujo de GESTIÓN que debe continuar el LLM."""
+    if not context:
+        return False
+    for msg in reversed(context):
+        if not isinstance(msg, dict):
+            continue
+        # Laravel manda los turnos del bot como role="model" (ver
+        # ProcessIncomingWhatsApp::recentHistory); el /chat directo usa
+        # "assistant". Aceptamos ambos.
+        if str(msg.get("role") or "").lower() not in ("assistant", "model"):
+            continue
+        return bool(_MANAGE_QUESTION_RE.search(str(msg.get("content") or "")))
+    return False
+
+
 async def _try_direct_book(
     message: str,
     tenant_id: str,
@@ -3093,6 +3139,18 @@ async def _try_direct_book(
     if not force_slot and not _is_booking_request(message) and _has_active_purchase_flow(conversation_id, message):
         logger.info(
             "Direct book blocked: active purchase flow (conv=%s, message=%r)",
+            conversation_id, (message or "")[:80],
+        )
+        return None
+    # El cliente está respondiendo a una pregunta de GESTIÓN (reagendar/cancelar),
+    # no eligiendo un slot de una reserva nueva: el número pertenece a esa
+    # elección y debe continuar el LLM con reschedule_or_cancel_appointment.
+    # Se evalúa incluso con force_slot=True, porque el estado "slot pending" es
+    # un falso positivo en este contexto (el número no es de una reserva nueva).
+    if _last_assistant_asks_manage(context):
+        logger.info(
+            "Direct book blocked: la última pregunta del asistente es de gestión "
+            "de cita (conv=%s, message=%r)",
             conversation_id, (message or "")[:80],
         )
         return None
@@ -5325,7 +5383,8 @@ async def _process_impl(
     # una reserva pendiente. Un mensaje de compra explícito ("3 unidades del
     # filtro") NUNCA es slot (ver _slot_selection_pending).
     slot_pending = _slot_selection_pending(
-        business_model, conversation_id, tenant_id, message, reminder_pending
+        business_model, conversation_id, tenant_id, message, reminder_pending,
+        context=context,
     )
 
     retail_locked = _retail_flow_locked(business_model, conversation_id, message)
