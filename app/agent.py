@@ -3953,6 +3953,50 @@ def _explicit_service_change_request(
     return False
 
 
+def _message_names_service(text: str | None, conversation_id: str | None) -> bool:
+    """True si el mensaje menciona por NOMBRE alguno de los servicios reales del
+    tenant (cotejado contra `_SERVICES_CACHE`, la lista que devolvió
+    get_services_and_staff)."""
+    norm = _strip_accent(text or "").lower().strip()
+    if len(norm) < 3:
+        return False
+    for svc in get_cached_services(conversation_id):
+        name = _strip_accent(str(svc.get("name") or "")).lower().strip()
+        if len(name) >= 3 and name in norm:
+            return True
+    return False
+
+
+# El cliente pregunta por CUPOS/HORARIOS sin decir de qué servicio.
+# `dispon\w*` (no `disponibilidad`) porque los clientes escriben variantes con
+# error de tipeo: el caso real fue "tienes disponobilidad" (sin la i).
+_AVAILABILITY_ASK_RE = re.compile(
+    r"\b(?:horari[oa]s?|dispon\w*|cupos?|turnos?)\b",
+    re.IGNORECASE,
+)
+
+
+def _availability_needs_service_choice(message: str | None, conversation_id: str | None) -> bool:
+    """True si el cliente pide horarios SIN nombrar el servicio y NO hay una lista
+    de horarios recién mostrada en la conversación.
+
+    Bug real (15-nov): tras CERRAR un reagendamiento de "Limpieza Dental", el
+    cliente preguntó "perdon para el 18 a las 10 am tienes disponibilidad" y el
+    modelo respondió "no disponemos a las 10:00 AM para Limpieza Dental" — un
+    servicio que el cliente no mencionó en ese turno, arrastrado del historial.
+    `check_availability` exige service_id, así que sin esta regla el modelo
+    elige uno por su cuenta.
+
+    Si HAY slots cacheados (el asistente acaba de mostrar una lista), el mensaje
+    responde a ESA lista y la continuidad de servicio es correcta: no aplica."""
+    text = (message or "").strip()
+    if not text or not _AVAILABILITY_ASK_RE.search(text):
+        return False
+    if get_stored_slots(conversation_id):
+        return False
+    return not _message_names_service(text, conversation_id)
+
+
 def _enforce_service_continuity(
     conversation_id: str | None,
     args: dict[str, Any],
@@ -4229,13 +4273,14 @@ def _temporal_anchor(config: dict) -> str:
         f"{_MONTHS_ES[now.month - 1]} de {now.year}"
     )
     return (
-        "\n\nDATO DE TIEMPO REAL (REFERENCIA ÚNICA DE FECHA — PRIORIDAD ABSOLUTA):\n"
+        "\n\nDATO DE TIEMPO REAL (referencia única — prioridad absoluta):\n"
         f"- Hoy es {fecha} (zona horaria del negocio: {tz_name}).\n"
-        "- Calcula estrictamente 'hoy', 'mañana', 'pasado mañana' y el nombre del día "
-        "de la semana SOLO desde esta fecha. JAMÁS uses conocimiento interno, fechas "
-        "de entrenamiento ni las contradigas.\n"
-        "- Cuando el cliente pida una fecha ('mañana', 'el sábado', 'el 15'), tradúcela "
-        "a formato YYYY-MM-DD según esta referencia y pásala a check_availability."
+        "- Calcula 'hoy', 'mañana', 'pasado mañana' y el día de la semana SOLO desde esta "
+        "fecha; nunca uses conocimiento interno ni fechas de entrenamiento.\n"
+        "- Traduce la fecha pedida ('mañana', 'el sábado', 'el 15') a YYYY-MM-DD y pásala "
+        "a check_availability.\n"
+        "- Día sin mes ('el 10', 'para el 5'): es el día del MES EN CURSO. Si ya pasó, NO "
+        "lo muevas al mes siguiente: di que ya pasó y pide el mes ('¿el 10 de diciembre?').\n"
     )
 
 
@@ -4437,14 +4482,13 @@ def _PROMPT_SERVICES(name: str, tone: str) -> str:
         "nuevo horario + reschedule_or_cancel_appointment (RESCHEDULE). Cancelar: "
         "reschedule_or_cancel_appointment (CANCEL). NUNCA reagendes ni canceles "
         "citas que YA pasaron.\n"
-        "- CONTINUIDAD DE SERVICIO: si el cliente vuelve a pedir horarios ('qué "
-        "horarios te quedan', tras un conflicto de slot), llama check_availability "
-        "con el MISMO service_id/staff_id en curso; solo cambia de servicio si el "
-        "cliente lo pide por su NOMBRE explícito ('mejor quiero el cambio de aceite').\n"
-        "- SI EL CLIENTE PIDE HORARIOS PERO NO ESPECIFICA SERVICIO: NO llames a "
-        "check_availability sin un service_id. Primero llama get_services_and_staff y "
-        "muéstrale los servicios disponibles con nombre, precio y duración para que "
-        "elija uno.\n"
+        "- CONTINUIDAD DE SERVICIO: si el cliente responde a una lista de horarios que "
+        "ACABAS de mostrar ('y el 19 a las 9?' tras mostrar Limpieza Dental), repite "
+        "check_availability con ESE service_id y muestra la lista nueva; NO le preguntes "
+        "otra vez qué servicio quiere.\n"
+        "- SIN SERVICIO: si ya cerraste la gestión (cita creada/reagendada/cancelada) y el "
+        "cliente pregunta por horarios sin nombrar servicio, NO adivines: llama "
+        "get_services_and_staff y pregúntale cuál (nombre, precio y duración).\n"
         "- NUMERA los horarios SIEMPRE en el MISMO orden cronológico en que "
         "check_availability los devolvió (opción 1 = primer slot). NO reordenes por "
         "personal, NO omitas, NO intercales. El número del cliente se mapea directo "
@@ -4539,12 +4583,18 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "= TODOS los ítems listados ×1); mapea nombres parciales al producto listado "
         "('ventilador' → Ventilador de Pie). Termina con el resumen del carrito y la pregunta "
         "'¿Deseas agregar algo más o procedemos a procesar el pedido?'.\n"
-        "- CONTINUIDAD DE SERVICIO (AGENDA): si el cliente vuelve a pedir horarios ('qué "
-        "horarios te quedan', tras un conflicto de slot), repite check_availability con el "
-        "MISMO service_id y staff_id en curso; solo cambia de servicio si lo pide por su "
-        "NOMBRE explícito ('mejor el cambio de aceite'). NUMERA los horarios SIEMPRE en el "
-        "MISMO orden cronológico devuelto (opción 1 = primer slot); NO reordenes por "
-        "personal, NO omitas, NO intercales.\n"
+        "- CONTINUIDAD DE SERVICIO (AGENDA): mantén el servicio si el cliente responde a "
+        "una lista de horarios que ACABAS de mostrar. EJEMPLO OBLIGATORIO: si acabas de "
+        "mostrar los horarios de 'Limpieza Dental' para el 18 y el cliente dice 'y el 19 a "
+        "las 9?', el servicio SIGUE siendo Limpieza Dental → repite check_availability con "
+        "el MISMO service_id y muéstrale la lista nueva; NO le preguntes otra vez qué "
+        "servicio quiere. La continuidad se ROMPE solo cuando ya cerraste la gestión "
+        "(reserva creada o cita reagendada/cancelada) y el cliente vuelve a preguntar por "
+        "disponibilidad: ahí NO reutilices el anterior, llama get_services_and_staff, "
+        "muéstrale los servicios y pregunta cuál. Solo cambia de servicio si lo pide por "
+        "su NOMBRE explícito ('mejor el cambio de aceite'). NUMERA los horarios SIEMPRE "
+        "en el MISMO orden cronológico devuelto (opción 1 = primer slot); NO reordenes "
+        "por personal, NO omitas, NO intercales.\n"
         "SINERGIA COMERCIAL (negocio híbrido):\n"
         "- VISIBILIDAD DUAL: este negocio SIEMPRE ofrece SERVICIOS del taller (citas) y "
         "REPUESTOS de la tienda (venta). NUNCA ignores una pregunta mecánica diciendo que "
@@ -6061,6 +6111,33 @@ async def _process_impl(
                 + "\nElige UNO exacto de la lista y vuelve a llamar la tool."
             )
             history.append({"role": "user", "content": corrective})
+            continue
+
+        # Sin lista recién mostrada y sin servicio nombrado: el modelo NO puede
+        # adivinar el servicio (bug real 15-nov: arrastró "Limpieza Dental" de un
+        # reagendamiento ya cerrado). Se descarta la llamada y se le obliga a
+        # preguntar cuál servicio antes de consultar.
+        if any(tc.get("name") == "check_availability" for tc in valid_calls) and _availability_needs_service_choice(message, conversation_id):
+            logger.info(
+                "SERVICE-ASK: check_availability sin servicio en el mensaje y sin "
+                "lista reciente (conv=%s, msg=%r) -> se pide el servicio",
+                conversation_id, (message or "")[:80],
+            )
+            history.append({
+                "role": "model",
+                "content": response.text or "",
+                "tool_calls": [],
+            })
+            history.append({
+                "role": "user",
+                "content": (
+                    "El cliente pidió horarios SIN indicar de qué servicio, y no hay "
+                    "una lista de horarios recién mostrada en esta conversación. NO "
+                    "llames check_availability: primero llama get_services_and_staff y "
+                    "pregúntale cuál de los servicios desea (con nombre, precio y "
+                    "duración). No asumas el servicio de una gestión anterior."
+                ),
+            })
             continue
 
         if valid_calls:

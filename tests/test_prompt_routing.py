@@ -4,7 +4,8 @@ from app.agent import _build_system_prompt, _WEEKDAYS_ES
 def test_temporal_anchor_inyecta_fecha_real_dinamica():
     prompt = _build_system_prompt({"business_model": "hybrid"})
     assert "DATO DE TIEMPO REAL" in prompt
-    assert "REFERENCIA ÚNICA DE FECHA" in prompt
+    assert "DATO DE TIEMPO REAL" in prompt
+    assert "MES EN CURSO" in prompt
     assert "Hoy es" in prompt
     assert any(day in prompt for day in _WEEKDAYS_ES)
     assert "de septiembre" in prompt or "2026" in prompt
