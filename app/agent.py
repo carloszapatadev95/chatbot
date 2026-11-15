@@ -45,6 +45,9 @@ from .tools import (
     store_cart_snapshot,
     persist_conversation_state,
     hydrate_conversation_state,
+    store_reschedule_target,
+    get_reschedule_target,
+    clear_reschedule_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -3953,6 +3956,99 @@ def _explicit_service_change_request(
     return False
 
 
+# El cliente pide MOVER una cita existente a otra fecha/hora/profesional.
+_RESCHEDULE_INTENT_RE = re.compile(
+    r"\b(?:reagend\w*|reprogram\w*|cambi[ae]?r?\s+(?:la|mi|el|de)\s+(?:cita|turno|fecha|hora)|"
+    r"mover\s+(?:la|mi|el)\s+(?:cita|turno)|nueva\s+fecha\s+para\s+(?:mi|la)\s+cita|"
+    r"otro\s+medico|otro\s+profesional|otro\s+doctor|otra\s+doctora)\b",
+    re.IGNORECASE,
+)
+
+# El cliente quiere una cita NUEVA (no mover la existente): rompe el estado de
+# reagendamiento para que create_appointment vuelva a ser válido.
+_NUEVA_CITA_RE = re.compile(
+    r"\b(?:cita|turno)\s+nueva\b|\bagendar\s+(?:una|otra)\s+(?:cita|turno)\b|"
+    r"\bdejar\s+(?:la|mi)\s+cita\s+como\s+est[aá]\b",
+    re.IGNORECASE,
+)
+
+
+async def _remember_reschedule_target(
+    message: str | None,
+    tenant_id: str,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+) -> None:
+    """Fija el OBJETIVO de un reagendamiento en curso (global, no por tenant).
+
+    Si el cliente pide mover una cita y se puede resolver cuál es (porque trae el
+    código de 6 dígitos o porque el cliente tiene UNA sola cita futura), se guarda
+    en `_RESCHEDULE_CACHE`. El guard del loop lo usa para impedir que el modelo
+    cuele un `create_appointment` y duplique la cita.
+
+    Es lo que falló en vivo: el cliente pidió reagendar, el modelo mostró los
+    horarios del otro profesional y al elegir el número llamó create_appointment
+    → cita NUEVA (876233) con la original (102950) intacta.
+
+    No resuelve nada cuando la cita es ambigua (varias futuras sin código): ahí
+    el modelo pregunta y el guard no aplica."""
+    if not conversation_id or not message:
+        return
+    # El cliente pidió una cita NUEVA: el reagendamiento dejó de aplicar.
+    if _NUEVA_CITA_RE.search(message):
+        clear_reschedule_target(conversation_id)
+        return
+    if get_reschedule_target(conversation_id):
+        return
+    if not _RESCHEDULE_INTENT_RE.search(message):
+        return
+
+    code_match = _APPOINTMENT_CODE_RE.search(message)
+    try:
+        res = await execute_tool(
+            "get_customer_appointments",
+            {"future_only": True, "status": "CONFIRMED,PENDING_PAYMENT"},
+            tenant_id, http_client, customer_phone, customer_id, conversation_id,
+            tenant_tz="UTC",
+        )
+    except Exception:
+        logger.warning("Reschedule target: falló get_customer_appointments", exc_info=True)
+        return
+
+    result = res.get("result") or {}
+    if not isinstance(result, dict):
+        return
+    appointments = result.get("appointments") or []
+
+    chosen = None
+    if code_match:
+        wanted = next((g for g in code_match.groups() if g), None)
+        chosen = next(
+            (a for a in appointments if str(a.get("booking_code") or "") == wanted),
+            None,
+        )
+    elif len(appointments) == 1:
+        chosen = appointments[0]
+
+    if not chosen or not chosen.get("id"):
+        return
+
+    store_reschedule_target(
+        conversation_id,
+        appointment_id=str(chosen["id"]),
+        service_id=chosen.get("service_id"),
+        staff_id=chosen.get("staff_id"),
+        booking_code=chosen.get("booking_code"),
+    )
+    logger.info(
+        "RESCHEDULE-TARGET conv=%s code=%s service=%s staff=%s",
+        conversation_id, chosen.get("booking_code"),
+        chosen.get("service_id"), chosen.get("staff_id"),
+    )
+
+
 def _message_names_service(text: str | None, conversation_id: str | None) -> bool:
     """True si el mensaje menciona por NOMBRE alguno de los servicios reales del
     tenant (cotejado contra `_SERVICES_CACHE`, la lista que devolvió
@@ -5479,6 +5575,22 @@ async def _process_impl(
             "conversation_id": conversation_id,
         }
 
+    # REAGENDAMIENTO EN CURSO: si el cliente pide mover una cita, se fija el
+    # objetivo (cita real) para que el guard del loop impida que create_appointment
+    # la duplique. Es global: aplica a cualquier tenant y cliente.
+    if not reminder_pending and business_model in ("services", "hybrid"):
+        try:
+            await _remember_reschedule_target(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                customer_id=customer_id,
+                conversation_id=conversation_id,
+                http_client=http_client,
+            )
+        except Exception:
+            logger.warning("remember_reschedule_target failed", exc_info=True)
+
     # Gestión determinista de pedidos por código ORD-XXXX: cualquier mensaje que
     # mencione un código de pedido se gestiona aquí (consultar estado o cancelar
     # un PENDING; rechazo amable si PAID/LOCKED/CANCELLED) ANTES del checkout
@@ -6136,6 +6248,37 @@ async def _process_impl(
                     "llames check_availability: primero llama get_services_and_staff y "
                     "pregúntale cuál de los servicios desea (con nombre, precio y "
                     "duración). No asumas el servicio de una gestión anterior."
+                ),
+            })
+            continue
+
+        # REAGENDAMIENTO EN CURSO: si el cliente pidió mover una cita y ya hay un
+        # objetivo resuelto, create_appointment NO puede colarse (crearía una cita
+        # NUEVA y dejaría la original intacta). Se descarta y se inyecta la tool
+        # correcta con el appointment_id REAL y el slot elegido.
+        _resched_target = get_reschedule_target(conversation_id)
+        if _resched_target and any(tc.get("name") == "create_appointment" for tc in valid_calls):
+            logger.warning(
+                "RESCHEDULE-GUARD: create_appointment durante un reagendamiento "
+                "(conv=%s code=%s) -> se fuerza reschedule_or_cancel_appointment",
+                conversation_id, _resched_target.get("booking_code"),
+            )
+            history.append({
+                "role": "model",
+                "content": response.text or "",
+                "tool_calls": [],
+            })
+            history.append({
+                "role": "user",
+                "content": (
+                    "El cliente está REAGENDANDO la cita "
+                    f"{_resched_target.get('booking_code') or _resched_target['appointment_id']}, "
+                    "NO creando una nueva. PROHIBIDO create_appointment. Usa "
+                    "reschedule_or_cancel_appointment con "
+                    f"appointment_id='{_resched_target['appointment_id']}', "
+                    "action='RESCHEDULE', new_datetime_start=<el slot elegido> y "
+                    "new_staff_id=<el profesional elegido>. Si el slot elegido no "
+                    "está en la lista real, vuelve a mostrar la disponibilidad."
                 ),
             })
             continue

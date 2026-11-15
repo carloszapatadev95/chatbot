@@ -1135,6 +1135,57 @@ def clear_last_order_code(conversation_id: str | None) -> None:
         _LAST_ORDER_CACHE.pop(conversation_id, None)
 
 
+# ---------------------------------------------------------------------------
+# Estado de REAGENDAMIENTO en curso
+# ---------------------------------------------------------------------------
+# Bug real (15-nov, cliente de la clínica): pidió "puedes reagendar la cita para
+# el 17 a las 2 pm", el modelo mostró los horarios del otro profesional y, al
+# elegir el cliente el número 6, llamó create_appointment en vez de
+# reschedule_or_cancel_appointment(RESCHEDULE) → creó una SEGUNDA cita y dejó la
+# original intacta. El tool sí soporta new_staff_id; lo que faltaba era estado
+# que impidiera que create_appointment se colara en un reagendamiento.
+#
+# Esto es GLOBAL del agente (no por tenant ni por cliente): el guard del loop
+# aplica a cualquier conversación que tenga un objetivo de reagendamiento.
+_RESCHEDULE_CACHE: dict[str, dict] = {}
+_RESCHEDULE_TTL = 30 * 60  # 30 min, como el resto de caches de flujo
+
+
+def store_reschedule_target(
+    conversation_id: str | None,
+    appointment_id: str,
+    service_id: str | None = None,
+    staff_id: str | None = None,
+    booking_code: str | None = None,
+) -> None:
+    if not conversation_id or not appointment_id:
+        return
+    _RESCHEDULE_CACHE[conversation_id] = {
+        "appointment_id": str(appointment_id),
+        "service_id": str(service_id) if service_id else None,
+        "staff_id": str(staff_id) if staff_id else None,
+        "booking_code": str(booking_code) if booking_code else None,
+        "ts": _now_ts(),
+    }
+
+
+def get_reschedule_target(conversation_id: str | None) -> dict | None:
+    if not conversation_id:
+        return None
+    entry = _RESCHEDULE_CACHE.get(conversation_id)
+    if not entry:
+        return None
+    if _now_ts() - entry.get("ts", 0) > _RESCHEDULE_TTL:
+        _RESCHEDULE_CACHE.pop(conversation_id, None)
+        return None
+    return entry
+
+
+def clear_reschedule_target(conversation_id: str | None) -> None:
+    if conversation_id:
+        _RESCHEDULE_CACHE.pop(conversation_id, None)
+
+
 def clear_agent_caches(conversation_id: str | None) -> None:
     clear_cart_cache(conversation_id)
     clear_slots_cache(conversation_id)
@@ -1142,6 +1193,7 @@ def clear_agent_caches(conversation_id: str | None) -> None:
     clear_services_cache(conversation_id)
     clear_last_order_code(conversation_id)
     clear_pending_product(conversation_id)
+    clear_reschedule_target(conversation_id)
 
 
 def _purge_expired() -> None:
@@ -1164,6 +1216,9 @@ def _purge_expired() -> None:
     for cid, entry in list(_PENDING_PRODUCT_CACHE.items()):
         if now - entry.get("ts", 0) > _PENDING_PRODUCT_TTL:
             _PENDING_PRODUCT_CACHE.pop(cid, None)
+    for cid, entry in list(_RESCHEDULE_CACHE.items()):
+        if now - entry.get("ts", 0) > _RESCHEDULE_TTL:
+            _RESCHEDULE_CACHE.pop(cid, None)
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -1680,7 +1735,9 @@ async def _reschedule_or_cancel_appointment(
     if resp.status_code in (200, 201):
         consume_slot(conversation_id, new_start, new_staff or None)
         # Reagendamiento concretado: limpiar el "servicio en curso" stale (mismo
-        # principio que create_appointment) para no secuestrar una reserva nueva.
+        # principio que create_appointment) para no secuestrar una reserva nueva,
+        # y consumir el objetivo de reagendamiento (ya se movió la cita).
+        clear_reschedule_target(conversation_id)
         clear_slots_cache(conversation_id)
         return {
             "done": True,
