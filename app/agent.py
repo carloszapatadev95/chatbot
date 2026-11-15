@@ -22,6 +22,7 @@ from .tools import (
     execute_tool,
     get_cached_services,
     get_cart_cache,
+    remove_from_cart_cache,
     get_catalog_products,
     get_checkout_state,
     get_stored_slots,
@@ -771,6 +772,12 @@ _ORDER_HISTORY_QUERY_RE = re.compile(
 # (que además podía estar vencida) en vez de agregar al carrito.
 _CART_REFERENCE_RE = re.compile(
     r"\b(?:carrito|carritos|bolsa)\b|\b(?:al|en|mi|del|el|la|los|las)\s+carrito\b",
+    re.IGNORECASE,
+)
+
+# El cliente quiere SACAR un producto del carrito (no del pedido).
+_REMOVE_FROM_CART_RE = re.compile(
+    r"\b(?:quita|quita(?:r|lo|los)?|elimina(?:r)?|saca(?:r)?|borra(?:r)?|retira(?:r)?)\b",
     re.IGNORECASE,
 )
 
@@ -2044,6 +2051,19 @@ async def _try_checkout_confirmation(
             # El pago intentado no era válido: se olvida para que el cliente
             # re-elija uno correcto (los demás campos quedan intactos).
             reset_checkout_field(conversation_id, "payment")
+        # Stock insuficiente: el detalle de Laravel ya nombra los productos
+        # ("No hay suficiente stock para: X-922."). Se le dice al cliente y se
+        # le ofrece quitar el producto, porque NO existe tool para borrar del
+        # carrito: sin esta salida el cliente quedaría atascado con un carrito
+        # que no puede pagar.
+        if code == "insufficient_stock":
+            detail = (result.get("error") or {}).get("detail") if isinstance(result, dict) else None
+            logger.warning("Checkout trigger: stock insuficiente (%s)", detail)
+            return _response(
+                (detail or "No hay suficiente stock para uno de los productos del carrito.")
+                + " ¿Quieres que quite ese producto del carrito y sigamos con el resto?",
+                order_done=False,
+            )
         logger.warning("Checkout trigger error: %s", tool_error or result)
         return _response(
             known.get(code, "No pude crear la orden. Revisa los datos y vuelve a intentarlo."),
@@ -3103,6 +3123,77 @@ def _last_assistant_asks_manage(context: list[dict] | None) -> bool:
             continue
         return bool(_MANAGE_QUESTION_RE.search(str(msg.get("content") or "")))
     return False
+
+
+async def _try_remove_from_cart(
+    message: str,
+    conversation_id: str | None,
+    tenant_id: str,
+    tenant_tz: str | None = None,
+) -> dict | None:
+    """Quita del carrito los productos que el cliente nombra.
+
+    Sin esta salida el cliente quedaba atascado: si un producto sin stock
+    entraba al carrito (no hay validación al agregar), el checkout fallaba con
+    'no hay suficiente stock' y NO existía forma de sacarlo — el carrito solo se
+    vaciaba con un checkout exitoso o un saludo limpio.
+
+    Se dispara con un verbo de QUITAR + un nombre que matchee un item del
+    carrito. No aplica si el mensaje es una pregunta.
+    """
+    text = message or ""
+    if not conversation_id or not _REMOVE_FROM_CART_RE.search(text):
+        return None
+    if "?" in text or "¿" in text:
+        return None
+
+    cart = get_cart_cache(conversation_id)
+    items = (cart or {}).get("items") or []
+    if not items:
+        return None
+
+    norm = _strip_accent(text.lower())
+    kept, removed = [], []
+    for item in items:
+        name = _strip_accent(str(item.get("name") or "")).lower().strip()
+        if len(name) >= 3 and name in norm:
+            removed.append(item)
+        else:
+            kept.append(item)
+
+    # Pronombre sin nombre ("sí, quítalo"): si el carrito tiene UN solo producto
+    # distinto, es obvio cuál es. Si hay varios, no se adivina.
+    remove_all = False
+    if not removed:
+        distinct = {str(i.get("product_id") or i.get("name")) for i in items}
+        if len(distinct) == 1:
+            removed = list(items)
+            remove_all = True
+
+    if not removed:
+        return None
+
+    updated = remove_from_cart_cache(
+        conversation_id,
+        product_ids=[str(i.get("product_id")) for i in removed],
+        remove_all=remove_all,
+    ) or {"items": []}
+    cart = updated
+    kept = updated.get("items") or []
+
+    lines = [f"🗑️ Quité del carrito: {', '.join(str(i.get('name') or 'producto') for i in removed)}."]
+    if kept:
+        lines.append("")
+        lines.append("🛒 *Carrito actual:*")
+        for item in kept:
+            qty = _as_int(item.get("quantity"), 1)
+            lines.append(f"• {qty}× {item.get('name')} — ${_as_float(item.get('price'), 0.0) * qty:.2f}")
+        lines.append(f"\n💰 Total: ${cart_total(cart):.2f}")
+        lines.append("¿Deseas agregar algo más o procedemos a procesar el pedido?")
+    else:
+        lines.append("El carrito quedó vacío. ¿Quieres agregar otra cosa?")
+
+    return _shortcut_response("\n".join(lines), conversation_id)
 
 
 async def _try_direct_book(
@@ -5689,6 +5780,30 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return pending_flow
+
+    # Quitar un producto del carrito: el cliente pide sacarlo ("quita el x922").
+    # Sin esta salida, un carrito con un producto sin stock quedaba atascado.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and business_model in ("retail", "hybrid")
+    ):
+        try:
+            removed = await _try_remove_from_cart(
+                message=message,
+                conversation_id=conversation_id,
+                tenant_id=tenant_id,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
+            )
+        except Exception:
+            logger.warning("remove from cart failed", exc_info=True)
+            removed = None
+        if removed is not None:
+            logger.info(
+                "AHORRO_TOKEN route=remove_from_cart tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return removed
 
     # Checkout Trigger (persistencia del carrito): si el cliente tiene ítems en
     # el carrito y confirma el cierre ("confirmar", "proceder", "finalizar",

@@ -908,6 +908,40 @@ def get_cart_cache(conversation_id: str | None) -> dict | None:
     return entry
 
 
+def remove_from_cart_cache(
+    conversation_id: str | None,
+    product_ids: list[str] | None = None,
+    remove_all: bool = False,
+) -> dict | None:
+    """Quita items del carrito en memoria.
+
+    `product_ids` explícitos, o `remove_all=True` cuando el cliente pide vaciar
+    el carrito. Devuelve el estado resultante (o None sin conversación).
+
+    Sin esto no había forma de sacar un producto del carrito: solo se vaciaba
+    con un checkout exitoso o un saludo limpio, así que un producto sin stock
+    dejaba al cliente atascado con un carrito que no podía pagar.
+    """
+    entry = get_cart_cache(conversation_id)
+    if not entry:
+        return None
+
+    items = entry.get("items") or []
+    if remove_all:
+        entry["items"] = []
+    elif product_ids:
+        ids = {str(pid) for pid in product_ids}
+        entry["items"] = [
+            it for it in items if str(it.get("product_id")) not in ids
+        ]
+    else:
+        return entry
+
+    entry["ts"] = _now_ts()
+    _purge_expired()
+    return get_cart_cache(conversation_id)
+
+
 def clear_cart_cache(conversation_id: str | None) -> None:
     if conversation_id:
         _CART_CACHE.pop(conversation_id, None)
@@ -2071,13 +2105,7 @@ async def _checkout_order(
             "total": data.get("total", payload.get("total")),
         }
 
-    return {
-        "done": False,
-        "error": {
-            "code": "order_error",
-            "detail": _safe_json(resp).get("detail") or f"Error {resp.status_code} creando la orden.",
-        },
-    }
+    return _order_problem_response(resp, "order_error")
 
 
 # ---------------------------------------------------------------------------
