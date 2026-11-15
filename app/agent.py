@@ -4849,15 +4849,18 @@ _NON_PRODUCT_INFO_INTENT_RE = re.compile(
 # "¿qué servicios tienen?", "servicios y precios", "cuáles son sus servicios",
 # "qué ofrecen" (en contexto de services/hybrid). Se usa en _try_services_info
 # para responder con datos REALES de Laravel (GET /tenants/{id}/services).
+# Tolerante a errores de tipeo frecuentes en WhatsApp ("sevicios", "servcios",
+# "cuales" sin tilde): el matcheo determinista no puede depender de la ortografía
+# porque, si falla, la FAQ genérica del seed se queda con la pregunta.
 _SERVICES_INFO_QUERY_RE = re.compile(
     r"\b(?:"
-    r"(?:¿|¡)?\s*(?:qué|que)\s+(?:servicios?|ofrecen|tienen|manejan|hay)\b|"
-    r"cuáles\s+son\s+(?:sus\s+)?servicios\b|"
-    r"listado\s+de\s+servicios\b|"
-    r"servicios?\s+(?:y\s+precios|disponibles|que\s+(?:ofrecen|tienen))\b|"
+    r"(?:¿|¡)?\s*(?:qué|que)\s+(?:(?:serv|sev)ici\w{0,2}|ofrecen|tienen|manejan|hay)\b|"
+    r"cu[aá]les\s+son\s+(?:sus\s+)?(?:serv|sev)ici\w{0,2}\b|"
+    r"listado\s+de\s+(?:serv|sev)ici\w{0,2}\b|"
+    r"(?:serv|sev)ici\w{0,2}\s+(?:y\s+precios|disponibles|que\s+(?:ofrecen|tienen))\b|"
     r"(?:¿|¡)?\s*(?:qué|que)\s+ofrecen\b|"
-    r"servicios?\s+de\s+(?:el|la)\s+(?:cl[aá]nica|negocio|taller|empresa)\b|"
-    r"servicios\s+y\s+precios\b"
+    r"(?:serv|sev)ici\w{0,2}\s+de\s+(?:el|la)\s+(?:cl[aá]nica|negocio|taller|empresa)\b|"
+    r"(?:serv|sev)ici\w{0,2}\s+y\s+precios\b"
     r")",
     re.IGNORECASE,
 )
@@ -5333,6 +5336,15 @@ async def _try_faq_rag(
     """
     text = (message or "").strip()
     if not text:
+        return None
+
+    # Las preguntas de CATÁLOGO DE SERVICIOS que el sistema responde con datos
+    # reales no deben caer en la KB: la FAQ del seed es genérica ("Puedes ver
+    # nuestros servicios y precios en el catálogo…") y con sim 0.92
+    # cortocircuitaba al atajo determinista, dejando la respuesta sin datos.
+    # Bug en vivo 15-nov: "que sevicios tienes" (con error de tipeo) → FAQ 92
+    # sim=0.925 → respuesta genérica en vez de la lista real de servicios.
+    if _SERVICES_INFO_QUERY_RE.search(text):
         return None
 
     try:
