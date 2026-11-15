@@ -3716,6 +3716,27 @@ def _known_tool_names() -> list[str]:
     return names
 
 
+# Leak de INSTRUCCIONES INTERNAS en el texto final. No es una tool_call (el
+# modelo no la ejecuta): el modelo PARAFRASEA la regla del system prompt y se la
+# manda al cliente. Bug real 15-nov: tras un guard correctivo el cliente recibió
+# "Solo confirmaré o daremos por procesado/creado un pedido una vez que
+# checkout_order se ejecute con éxito (done:true)". Son detalles de
+# implementación (nombres de tools, flags) que jamás deben ver la luz.
+_INTERNAL_LEAK_RE = re.compile(
+    r"\b(?:done\s*:\s*true|tool_calls?\b|function\s+call\b|"
+    r"system\s+prompt\b|prompt\s+base\b|tools?\s+schema\b|"
+    r"check_availability|checkout_order|create_appointment|add_to_cart|"
+    r"search_catalog|modify_order|cancel_order|reschedule_or_cancel_appointment|"
+    r"get_customer_appointments|get_services_and_staff)\b",
+    re.IGNORECASE,
+)
+
+
+def _leaks_internal_instructions(text: str) -> bool:
+    """True si el reply del cliente menciona herramientas/flags internos."""
+    return bool(_INTERNAL_LEAK_RE.search(text or ""))
+
+
 # ---------------------------------------------------------------------------
 # Hard Guard anti-LEAK de identificadores internos (UUIDs)
 # ---------------------------------------------------------------------------
@@ -4148,9 +4169,13 @@ _CLAIMS_CONFIRMATION = (
     "lista tu cita",
 )
 _CLAIMS_ORDER = (
-    "pedido confirmad", "pedido cread", "pedido procesad", "orden cread",
-    "orden confirmad", "orden procesad", "pedido aprobad", "carrito confirmado",
-    "tu pedido", "listo, tu pedido",
+    "pedido confirmad", "pedido fue confirmad", "pedido está confirmad",
+    "pedido cread", "pedido fue cread", "pedido está cread", "pedido ya está cread",
+    "pedido procesad", "pedido fue procesad", "pedido está procesad",
+    "orden cread", "orden confirmad", "orden procesad",
+    "pedido aprobad", "carrito confirmado",
+    "pedido listo", "pedido está listo", "pedido ya está listo",
+    "orden lista", "orden está lista",
 )
 
 
@@ -6082,6 +6107,7 @@ async def _process_impl(
     booking_success = False
     confirmation_guard_retries = 0
     uuid_leak_retries = 0
+    internal_leak_retries = 0
     for _ in range(MAX_TOOL_ITERATIONS):
         try:
             response = await provider.generate(
@@ -6486,6 +6512,30 @@ async def _process_impl(
             if empty_reply_count >= 2:
                 logger.warning("Model returned empty text twice. Giving up.")
                 break
+
+        # Leak de INSTRUCCIONES INTERNAS: el modelo parafrasea la regla del
+        # system prompt (nombres de tools, 'done:true') y se la manda al cliente.
+        # No es una tool_call, así que los guards anteriores no lo ven.
+        if (
+            internal_leak_retries < 2
+            and final_text
+            and not _looks_like_tool_call_text(final_text)
+            and _leaks_internal_instructions(final_text)
+        ):
+            internal_leak_retries += 1
+            logger.warning(
+                "INTERNAL-LEAK-GUARD: el modelo filtró detalles internos al cliente. text=%r",
+                final_text[:160],
+            )
+            history.append({"role": "user", "content": (
+                "Error: tu mensaje anterior mencionó detalles internos del sistema "
+                "(nombres de herramientas, 'done:true', 'tool_calls', el prompt). "
+                "El cliente NO debe ver eso. Reescríbelo como una persona: frases "
+                "naturales en español, sin nombres técnicos ni flags, sin explicar "
+                "cómo funciona el sistema por dentro."
+            )})
+            final_text = ""
+            continue
             logger.warning("Empty model response, retrying with explicit instruction.")
             history.append({"role": "user", "content": (
                 "Por favor responde al cliente con un mensaje de texto breve y directo "
