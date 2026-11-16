@@ -802,7 +802,12 @@ _PAYMENT_INFO_QUERY_RE = re.compile(
     r"a\s+qu[eé]\s+(?:cuenta|banco|n[uú]mero|zelle)|"
     r"(?:qué|que)\s+banco\s+(?:son|tienen|usan|usáis)|"
     r"(?:d[oó]nde|c[oó]mo)\s+(?:les|os|le)\s+pago|"
-    r"puedo\s+pagar|quiero\s+pagar(?:te|les|$))\b",
+    r"puedo\s+pagar|quiero\s+pagar(?:te|les|$)|"
+    # "como la pago", "como pago mi orden", "como hago para pagar"
+    r"c[oó]mo\s+(?:les|los|las|os|la|el|le|debo|hago|puedo)\s+pag(?:o|ar)\b|"
+    # enlace/link de pago (pasarela online: SyPago, Stripe...)
+    r"(?:el\s+)?link\s+de\s+pago|enlace\s+de\s+pago|p[aá]game\s+online|"
+    r"link\s+para\s+pagar)\b",
     re.IGNORECASE,
 )
 
@@ -5332,6 +5337,120 @@ def _faq_context_section(entry: dict) -> str:
     )
 
 
+async def _latest_pending_order_code(
+    tenant_id: str,
+    http_client: httpx.AsyncClient,
+    customer_phone: str | None,
+    customer_id: str | None,
+    conversation_id: str | None,
+) -> str | None:
+    """Codigo del pedido PENDING mas reciente del cliente (o None)."""
+    try:
+        res = await execute_tool(
+            "get_customer_orders",
+            {"limit": 5},
+            tenant_id,
+            http_client,
+            customer_phone,
+            customer_id,
+            conversation_id,
+        )
+    except Exception:
+        logger.warning("latest pending order lookup failed", exc_info=True)
+        return None
+
+    data = res.get("result") or {}
+    orders = data.get("orders") if isinstance(data, dict) else None
+    if not isinstance(orders, list):
+        return None
+
+    for order in orders:
+        if str(order.get("status") or "").upper() == "PENDING":
+            return str(order.get("order_number") or "") or None
+    return None
+
+
+async def _try_payment_link_for_order(
+    message: str,
+    tenant_id: str,
+    customer_phone: str | None,
+    conversation_id: str | None,
+    http_client: httpx.AsyncClient,
+    tenant_tz: str | None = None,
+    customer_id: str | None = None,
+) -> dict | None:
+    """Entrega el ENLACE DE PAGO de un pedido PENDING (pasarela online).
+
+    Bug real (16-nov): el cliente pregunto "la orden 0009 como la pago" y
+    "dame el link de pago o el metodo de pago" con un pedido PENDING que TENIA
+    el link de SyPago en `payments.metadata.instructions`. El LLM respondio con
+    Pago Movil generico porque nada lo obligaba a usar el link que devolvia el
+    tool get_order.
+
+    Este atajo resuelve el pedido (codigo en el mensaje o el ultimo ORD de la
+    conversacion), lo consulta y, si trae `payment_instructions` con enlace,
+    responde con el sin pasar por el LLM. Si el pedido no tiene link (motor
+    local), devuelve None y el flujo normal responde con las cuentas.
+    """
+    text = (message or "").strip()
+    if not text or not _PAYMENT_INFO_QUERY_RE.search(text):
+        return None
+    if not conversation_id:
+        return None
+
+    code_match = _ORDER_CODE_RE.search(text)
+    code = _normalize_order_code(code_match.group(0)) if code_match else get_last_order_code(conversation_id)
+
+    if not code:
+        # Sin codigo explicito ni cacheado: se usa el pedido PENDING mas
+        # reciente del cliente (es el que tiene un cobro vivo).
+        code = await _latest_pending_order_code(
+            tenant_id, http_client, customer_phone, customer_id, conversation_id
+        )
+    if not code:
+        return None
+
+    try:
+        result = await execute_tool(
+            "get_order",
+            {"order_number": code},
+            tenant_id,
+            http_client,
+            customer_phone,
+            None,
+            conversation_id,
+            tenant_tz=tenant_tz,
+        )
+    except Exception:
+        logger.warning("payment link lookup failed", exc_info=True)
+        return None
+
+    data = result.get("result") or {}
+    if not isinstance(data, dict) or not data.get("done"):
+        return None
+
+    # get_order devuelve {"done":true,"order":{...}}: las instrucciones viven
+    # dentro de `order`, no en la raiz.
+    order = data.get("order") if isinstance(data.get("order"), dict) else {}
+    instructions = order.get("payment_instructions") or data.get("payment_instructions") or []
+    if not isinstance(instructions, list):
+        return None
+
+    link_line = next((str(l) for l in instructions if "http" in str(l).lower()), None)
+    if not link_line:
+        return None
+
+    lines = [f"💳 Para pagar tu pedido {code}:", link_line]
+    extra = [str(l) for l in instructions if "http" not in str(l).lower()]
+    if extra:
+        lines.append("")
+        lines.extend(extra)
+    lines.append("")
+    lines.append("Cuando pagues, envíame la referencia o el comprobante por este chat.")
+
+    return _shortcut_response("\n".join(lines), conversation_id)
+
+
 async def _try_payment_methods_info(
     message: str,
     tenant_id: str,
@@ -5825,6 +5944,34 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return pending_flow
+
+    # Link de pago de un pedido PENDING (pasarela online). Va ANTES del checkout
+    # para que "dame el link de pago" responda con el enlace del pedido y no
+    # con el carrito o con instrucciones genericas de Pago Movil.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and business_model in ("retail", "hybrid")
+    ):
+        try:
+            pay_link = await _try_payment_link_for_order(
+                message=message,
+                tenant_id=tenant_id,
+                customer_phone=customer_phone,
+                conversation_id=conversation_id,
+                http_client=http_client,
+                tenant_tz=config.get("tenant_timezone") or "UTC",
+                customer_id=customer_id,
+            )
+        except Exception:
+            logger.warning("payment link failed", exc_info=True)
+            pay_link = None
+        if pay_link is not None:
+            logger.info(
+                "AHORRO_TOKEN route=payment_link tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return pay_link
 
     # Quitar un producto del carrito: el cliente pide sacarlo ("quita el x922").
     # Sin esta salida, un carrito con un producto sin stock quedaba atascado.

@@ -2242,6 +2242,11 @@ def _order_summary(data: dict[str, Any]) -> dict[str, Any]:
         "total": _as_float(data.get("total"), 0.0),
         "expires_at": data.get("expires_at"),
         "payment_window": _payment_window_label(data.get("expires_at"), data.get("status")),
+        # Instrucciones de pago REALES (las congela el proveedor al crear el
+        # cobro). Para SyPago/Stripe traen el enlace; para `local`, las cuentas.
+        # Sin esto el modelo no tenia el link a mano y respondia con datos
+        # genericos o inventados.
+        "payment_instructions": data.get("payment_instructions") or [],
         "items_count": data.get("items_count"),
         "items": [
             {
