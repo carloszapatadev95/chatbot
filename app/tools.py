@@ -2247,6 +2247,8 @@ def _order_summary(data: dict[str, Any]) -> dict[str, Any]:
         # Sin esto el modelo no tenia el link a mano y respondia con datos
         # genericos o inventados.
         "payment_instructions": data.get("payment_instructions") or [],
+        # Id del pago PENDING del pedido (lo necesita el refresh de link).
+        "payment_id": data.get("payment_id"),
         "items_count": data.get("items_count"),
         "items": [
             {

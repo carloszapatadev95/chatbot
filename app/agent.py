@@ -41,6 +41,7 @@ from .tools import (
     _extract_list,
     _normalize_phone_digits,
     _datetime_start_matches_stored_slots,
+    _safe_json,
     clear_pending_product,
     get_pending_product,
     store_pending_product,
@@ -782,6 +783,13 @@ _CART_REFERENCE_RE = re.compile(
 # El cliente quiere SACAR un producto del carrito (no del pedido).
 _REMOVE_FROM_CART_RE = re.compile(
     r"\b(?:quita|quita(?:r|lo|los)?|elimina(?:r)?|saca(?:r)?|borra(?:r)?|retira(?:r)?)\b",
+    re.IGNORECASE,
+)
+
+# El cliente avisa que el enlace de pago caducó/expiró.
+_LINK_EXPIRED_RE = re.compile(
+    r"\b(?:link|enlace)\s+de\s+pago\s+(?:ha\s+)?(?:caduc|expir|venci|no\s+funcion)|"
+    r"\b(?:el|mi)\s+(?:link|enlace)\s+(?:ya\s+)?(?:caduc|expir|venci)\b",
     re.IGNORECASE,
 )
 
@@ -5370,6 +5378,46 @@ async def _latest_pending_order_code(
     return None
 
 
+async def _refresh_payment_link(
+    tenant_id: str,
+    http_client: httpx.AsyncClient,
+    code: str,
+    payment_id: str | None,
+) -> str | None:
+    """Regenera el enlace de SyPago del pago PENDING del pedido y devuelve el
+    mensaje con el link nuevo (o None si no se pudo).
+
+    Recibe el `code` y el `payment_id` que YA resolvio el llamador (el pedido
+    consultado), para no volver a mirar el cache: sin codigo en el mensaje el
+    sticky no existe y el refresh no habria disparado nunca."""
+    if not code or not payment_id:
+        return None
+
+    try:
+        resp = await http_client.post(
+            f"/tenants/{tenant_id}/payments/{payment_id}/refresh-link",
+            timeout=30.0,
+        )
+    except Exception as exc:
+        logger.warning("refresh link: fallo la llamada (%s)", exc)
+        return None
+
+    if resp.status_code != 200:
+        logger.warning("refresh link: HTTP %s", resp.status_code)
+        return None
+
+    data = _safe_json(resp) or {}
+    link = str(data.get("payment_link") or "")
+    if not link:
+        return None
+
+    lines = [f"💳 Te generé un enlace de pago NUEVO para tu pedido {code}:", link]
+    if data.get("expires_at"):
+        lines.append("")
+        lines.append("Es válido por 24 horas. Cuando pagues, envíame la referencia por este chat.")
+    return "\n".join(lines)
+
+
 async def _try_payment_link_for_order(
     message: str,
     tenant_id: str,
@@ -5438,6 +5486,16 @@ async def _try_payment_link_for_order(
 
     link_line = next((str(l) for l in instructions if "http" in str(l).lower()), None)
     if not link_line:
+        return None
+
+    # El cliente avisa que el enlace caducó: se regenera sobre el MISMO pago
+    # (SyPago emite un transaction_id nuevo) y se responde con el fresco.
+    if _LINK_EXPIRED_RE.search(text):
+        refreshed = await _refresh_payment_link(
+            tenant_id, http_client, code, order.get("payment_id")
+        )
+        if refreshed:
+            return _shortcut_response(refreshed, conversation_id)
         return None
 
     lines = [f"💳 Para pagar tu pedido {code}:", link_line]
