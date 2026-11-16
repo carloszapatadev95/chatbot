@@ -947,6 +947,22 @@ def clear_cart_cache(conversation_id: str | None) -> None:
         _CART_CACHE.pop(conversation_id, None)
 
 
+def empty_cart_cache(conversation_id: str | None) -> bool:
+    """Vacía los ÍTEMS del carrito conservando el catálogo cacheado (la mera
+    navegación del catálogo no debe perderse). Devuelve True si había ítems.
+
+    Se usa cuando el cliente pide "vacía el carrito": sin esto el trigger de
+    checkout interpretaba la frase como un nombre y abría el pedido.
+    """
+    entry = _CART_CACHE.get(conversation_id or "")
+    if not entry:
+        return False
+    had_items = bool(entry.get("items"))
+    entry["items"] = []
+    entry["ts"] = _now_ts()
+    return had_items
+
+
 def store_catalog_products(
     conversation_id: str | None,
     tenant_id: str,
@@ -2517,11 +2533,18 @@ async def persist_conversation_state(
         return
 
     valid = str((tenant_cart or {}).get("tenant_id") or "") == str(tenant_id)
+
+    # Se mandan SIEMPRE los tres campos (null = limpiar). Si se omite un campo,
+    # Laravel conserva el valor anterior y no se puede borrar nunca:
+    # "vacia el carrito" dejaba {"name":"Vacia Carrito"} en checkout_state y
+    # ese nombre reaparecia en el siguiente checkout.
+    checkout = get_checkout_state(conversation_id)
     payload: dict[str, Any] = {
-        "items": tenant_cart.get("items") or [] if tenant_cart and valid else [],
+        "items": (tenant_cart.get("items") or []) if tenant_cart and valid else [],
+        "checkout_state": None,
+        "pending_product": None,
     }
 
-    checkout = get_checkout_state(conversation_id)
     if checkout and str((checkout.get("tenant_id") or "")) == str(tenant_id):
         payload["checkout_state"] = {
             key: checkout.get(key)

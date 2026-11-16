@@ -19,6 +19,7 @@ from .tools import (
     cart_total,
     clear_agent_caches,
     clear_checkout_state,
+    empty_cart_cache,
     execute_tool,
     get_cached_services,
     get_cart_cache,
@@ -604,6 +605,9 @@ _CHECKOUT_STOP_WORDS = {
     "completa", "realizar", "realiza", "pedido", "pedir", "pedi", "compra",
     "comprar", "comprando", "quiero", "quiere", "necesito", "hace", "falta",
     "crear", "crea", "orden",
+    # limpiar el carrito (no son nombre)
+    "vacia", "vaciar", "vaciarlo", "vaciamos", "limpia", "limpiar", "limpiarlo",
+    "borra", "borrar", "borralo", "reinicia", "reiniciar", "carrito",
     # negaciones (no son nombre)
     "no", "nada", "nunca", "tampoco", "mas", "más",
     # verbos/comandos que pueden abrir la frase
@@ -778,6 +782,13 @@ _CART_REFERENCE_RE = re.compile(
 # El cliente quiere SACAR un producto del carrito (no del pedido).
 _REMOVE_FROM_CART_RE = re.compile(
     r"\b(?:quita|quita(?:r|lo|los)?|elimina(?:r)?|saca(?:r)?|borra(?:r)?|retira(?:r)?)\b",
+    re.IGNORECASE,
+)
+
+# El cliente quiere VACIAR el carrito entero ("vacia el carrito", "limpia todo").
+_CLEAR_CART_RE = re.compile(
+    r"\b(?:vac[ií]a(?:r|lo|los)?|limpi[ae]?(?:r|lo)?|borra(?:r|lo)?|reinicia(?:r)?)\b"
+    r"(?:\s+\w+){0,3}\s*(?:carrito|todo|todo\s+el\s+carrito)\b",
     re.IGNORECASE,
 )
 
@@ -3123,6 +3134,40 @@ def _last_assistant_asks_manage(context: list[dict] | None) -> bool:
             continue
         return bool(_MANAGE_QUESTION_RE.search(str(msg.get("content") or "")))
     return False
+
+
+def _try_clear_cart(message: str, conversation_id: str | None) -> dict | None:
+    """Vacía el carrito cuando el cliente lo pide explícitamente.
+
+    Bug real (16-nov): "vacia el carrito" no tenía caso, y el trigger de
+    checkout lo interpretaba como un NOMBRE ("Vacia Carrito") y arrancaba el
+    pedido. Sin esta salida el cliente no podía deshacer un carrito con
+    artículos de más.
+
+    Solo dispara con verbo de vaciado/limpieza + la palabra "carrito" (o
+    "todo"/"todo el carrito"). No aplica si el mensaje es una pregunta.
+    """
+    text = (message or "").strip()
+    if not conversation_id or not text:
+        return None
+    if "?" in text or "¿" in text:
+        return None
+    if not _CLEAR_CART_RE.search(text):
+        return None
+
+    had_items = empty_cart_cache(conversation_id)
+    clear_checkout_state(conversation_id)
+
+    if had_items:
+        return _shortcut_response(
+            "🗑️ Listo, vacié tu carrito. ¿Qué te gustaría agregar ahora?",
+            conversation_id,
+        )
+
+    return _shortcut_response(
+        "🛒 Tu carrito ya estaba vacío. ¿Qué te gustaría agregar?",
+        conversation_id,
+    )
 
 
 async def _try_remove_from_cart(
@@ -5804,6 +5849,25 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return removed
+
+    # Vaciar el carrito: el cliente lo pide explícitamente ("vacia el carrito").
+    # Va ANTES del checkout para que la frase no se lea como un nombre.
+    if (
+        not slot_pending
+        and not reminder_pending
+        and business_model in ("retail", "hybrid")
+    ):
+        try:
+            cleared = _try_clear_cart(message, conversation_id)
+        except Exception:
+            logger.warning("clear cart failed", exc_info=True)
+            cleared = None
+        if cleared is not None:
+            logger.info(
+                "AHORRO_TOKEN route=clear_cart tenant=%s conv=%s sin_LLM=True",
+                tenant_id, conversation_id,
+            )
+            return cleared
 
     # Checkout Trigger (persistencia del carrito): si el cliente tiene ítems en
     # el carrito y confirma el cierre ("confirmar", "proceder", "finalizar",
