@@ -1087,6 +1087,7 @@ def store_checkout_state(
     name: str | None = None,
     payment: str | None = None,
     delivery: str | None = None,
+    address: str | None = None,
 ) -> None:
     """Acumula (merge) los datos logísticos confirmados del checkout en memoria.
     Solo escribe sobre campos con valor: un dato ya guardado nunca se pisa con
@@ -1101,6 +1102,7 @@ def store_checkout_state(
             "name": None,
             "payment": None,
             "delivery": None,
+            "address": None,
             "ts": now,
         }
         _CHECKOUT_STATE_CACHE[conversation_id] = entry
@@ -1110,6 +1112,8 @@ def store_checkout_state(
         entry["payment"] = payment
     if delivery:
         entry["delivery"] = delivery
+    if address:
+        entry["address"] = address
     entry["ts"] = now
 
 

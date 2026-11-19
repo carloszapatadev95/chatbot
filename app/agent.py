@@ -714,6 +714,63 @@ def _extract_delivery_mentioned(message: str | None) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Direccion de entrega (texto libre). Antes el checkout guardaba el CODIGO
+# ('HOME') en orders.delivery_address y el negocio no sabia a donde enviar.
+# ---------------------------------------------------------------------------
+_ADDRESS_HINT_RE = re.compile(
+    r"\b(?:calle|avenida|av|via|km|kil[oó]metros?|casa|sector|urbanizacion|"
+    r"res|residencias|piso|apto|apartamento|local|galpon|esquina|autopista|"
+    r"carretera|margen|altura|numero|s/n|bloque)\b",
+    re.IGNORECASE,
+)
+_ADDRESS_MIN_WORDS = 2
+
+
+def _looks_like_question(text: str | None) -> bool:
+    t = (text or "").strip().lower()
+    if "?" in t or "¿" in t:
+        return True
+    return bool(re.match(
+        r"^(cu[aá]nto|cu[aá]l|como|c[oó]mo|donde|d[oó]nde|cu[aá]ndo|por que|por qu[eé]|"
+        r"se puede|hay|disponible)\b", t))
+
+
+def _normalize_address_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).strip(" .,;:¡!¿?")[:180]
+
+
+def _extract_address(message: str | None) -> str | None:
+    """Direccion de entrega en texto libre ('km 8 via quibor villa nazareno
+    calle 6 casa 232'). None si el mensaje no parece una direccion."""
+    text = (message or "").strip()
+    if not text or len(text) > 200 or _looks_like_question(text) or _NEGATION_RE.match(text):
+        return None
+    if not _ADDRESS_HINT_RE.search(_strip_accent(text)):
+        return None
+    clean = _normalize_address_text(text)
+    if len(clean.split()) < _ADDRESS_MIN_WORDS:
+        return None
+    return clean
+
+
+def _address_from_reply(message: str | None) -> str | None:
+    """Cuando el checkout ya pidio la direccion, el turno siguiente ES la
+    direccion (aunque no tenga palabras clave tipo 'calle'). Se descartan
+    preguntas, negaciones y asentimientos cortos."""
+    text = (message or "").strip()
+    if not text or len(text) > 200 or _looks_like_question(text):
+        return None
+    if _NEGATION_RE.match(text):
+        return None
+    if re.match(r"^\s*(?:si|sí|ok|dale|listo|gracias|de nada|para|otra|cosa)\b", text.lower()):
+        return None
+    clean = _normalize_address_text(text)
+    if len(clean.split()) < 2 and not re.search(r"\d", clean):
+        return None
+    return clean
+
+
 def _cart_lines(cart: dict | None) -> str:
     items = (cart or {}).get("items") or []
     if not items:
@@ -2009,13 +2066,19 @@ async def _try_checkout_confirmation(
     # "confirmar" crea la entrada y los turnos siguientes acumulan sobre ella.
     has_prior = get_checkout_state(conversation_id) is not None
     if not _detect_checkout_confirm(text, business_model, reminder_pending):
+        if _looks_like_question(text):
+            return None
+        # Sin estado previo, el metodo de pago o la forma de entrega abren el
+        # flujo aunque el mensaje no diga "procede" ("carlos zapata pago movil
+        # envio a domicilio"). El nombre solo es demasiado debil ("soy carlos"
+        # no es un checkout).
         provided_data = bool(
             _extract_payment_method(text)
             or _extract_delivery_mentioned(text)
-            or _extract_customer_name_checkout(text)
+            or (has_prior and _extract_customer_name_checkout(text))
         )
         ack = bool(_CHECKOUT_ACK_RE.search(text)) if has_prior else False
-        if not (has_prior and (provided_data or ack)):
+        if not (provided_data or ack):
             return None
 
     # --- Acumular datos: primero lo ya guardado, luego lo del mensaje actual
@@ -2023,7 +2086,26 @@ async def _try_checkout_confirmation(
     payment = prior.get("payment") or ""
     delivery = prior.get("delivery") or ""
 
-    extracted_name = _extract_customer_name_checkout(text)
+    # --- Direccion de entrega (texto libre). Se resuelve ANTES del nombre:
+    # si el turno es la direccion pedida, no debe interpretarse como nombre
+    # ("av principal 123" -> antes el nombre quedaba en "Principal").
+    st = get_checkout_state(conversation_id)
+    address = (prior.get("address") or "") if prior else ""
+    text_is_address = False
+    if st is not None:
+        if st.get("address_pending"):
+            found = _address_from_reply(text)
+            if found:
+                address = found
+                st["address_pending"] = False
+                text_is_address = True
+        if not address and not text_is_address:
+            found = _extract_address(text)
+            if found:
+                address = found
+                text_is_address = True
+
+    extracted_name = "" if text_is_address else _extract_customer_name_checkout(text)
     if extracted_name:
         name = extracted_name
     if not name:
@@ -2044,6 +2126,7 @@ async def _try_checkout_confirmation(
         name=name or None,
         payment=payment or None,
         delivery=delivery or None,
+        address=address or None,
     )
 
     total = cart_total(cart)
@@ -2071,6 +2154,13 @@ async def _try_checkout_confirmation(
     # PICKUP en silencio y el cliente nunca podia elegir envio.
     if not delivery:
         missing.append("la forma de entrega (retiro en tienda o envío a domicilio)")
+    # Envío a domicilio SIN dirección: no se crea la orden (antes se guardaba
+    # el código 'HOME' y el negocio no sabía a dónde llevar el pedido).
+    if delivery == "HOME" and not address:
+        missing.append("la dirección de entrega")
+        st = get_checkout_state(conversation_id)
+        if st is not None:
+            st["address_pending"] = True
     if missing:
         reply = (
             f"Para finalizar tu pedido actual:\n{_cart_lines(cart)}\n\n"
@@ -2088,7 +2178,7 @@ async def _try_checkout_confirmation(
         "checkout_order",
         {
             "customer_name": name,
-            "delivery_address": delivery,
+            "delivery_address": (address if delivery == "HOME" else "PICKUP"),
             "payment_method": payment,
         },
         tenant_id,

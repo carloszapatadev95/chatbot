@@ -305,11 +305,30 @@ def test_checkout_trigger_passes_all_data_from_message():
             http_client=client,
         )
     )
+    # Envio a domicilio SIN direccion: no se crea la orden, se pide la direccion.
+    assert result is not None
+    assert result["order_completed"] is False
+    assert "direcci" in (result.get("reply") or "").lower()
+
+    # El turno siguiente con la direccion completa el checkout con el texto real.
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="av principal 123, sector centro",
+            tenant_id="t-1",
+            customer_phone=None,
+            customer_id="c-1",
+            context=[{"role": "user", "content": "mi nombre es Carlos Zapata"}],
+            conversation_id=conv,
+            business_model="hybrid",
+            tenant_tz="UTC",
+            http_client=client,
+        )
+    )
     assert result is not None
     assert result["order_completed"] is True
     submitted = _checkout_payload(client)
     assert submitted["payment_method"] == "ZELLE"
-    assert submitted["delivery_address"] == "HOME"
+    assert submitted["delivery_address"] == "av principal 123, sector centro"
     assert submitted["customer_name"] == "Carlos Zapata"
 
 
@@ -496,7 +515,10 @@ def test_checkout_auto_fires_when_all_three_fields_known():
     dispara checkout_order automáticamente, sin preguntas redundantes."""
     conv = "conv-auto"
     _with_cart(conv)
-    store_checkout_state(conv, "t-1", name="Pedro López", payment="PAGO_MOVIL", delivery="HOME")
+    store_checkout_state(
+        conv, "t-1", name="Pedro López", payment="PAGO_MOVIL", delivery="HOME",
+        address="Calle 5, Casa 12",
+    )
     client = _client()
     r = asyncio.run(
         _try_checkout_confirmation(
@@ -516,7 +538,7 @@ def test_checkout_auto_fires_when_all_three_fields_known():
     submitted = _checkout_payload(client)
     assert submitted["customer_name"] == "Pedro López"
     assert submitted["payment_method"] == "PAGO_MOVIL"
-    assert submitted["delivery_address"] == "HOME"
+    assert submitted["delivery_address"] == "Calle 5, Casa 12"
     clear_checkout_state(conv)
 
 
