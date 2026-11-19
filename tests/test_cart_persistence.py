@@ -213,16 +213,16 @@ async def test_persist_without_phone_is_fail_closed():
 
 
 @pytest.mark.asyncio
-async def test_clean_greeting_persists_clear_to_backend():
-    """El saludo limpio (clear_agent_caches) vacía el carrito RAM; esa limpieza
-    DEBE llegar a Laravel para que el carrito no resucite tras el restart."""
+async def test_clean_greeting_with_cart_asks_and_keeps_items():
+    """El 'hola' con carrito NO borra: pregunta y conserva los items (opcion 3).
+    El carrito remoto no debe tocarse todavia."""
     client = _CartClient(state={
         "items": [{"product_id": "p-1", "name": "Ventilador", "quantity": 1, "price": 60.0, "notes": ""}],
     })
 
     with patch("app.agent.provider_factory", return_value=_FakeProvider()), \
          patch("app.agent.generate_embedding", new_callable=AsyncMock):
-        await process(
+        out = await process(
             message="Hola",
             tenant_id="t-1",
             customer_id="me",
@@ -235,6 +235,84 @@ async def test_clean_greeting_persists_clear_to_backend():
             http_client=client,
         )
 
-    # El greeting limpió el carrito en RAM y el persist lo sincronizó (DELETE
-    # o PUT con items=[]): el estado remoto queda sin carrito.
+    assert "seguir con este carrito" in (out.get("reply") or ""), out
+    # Puede haber un PUT de refresco del estado, pero NUNCA con items vacios:
+    # el carrito del cliente sigue intacto.
+    assert client.deletes == 0, client.deletes
+    assert all(p2.get("items") for p2 in client.puts), client.puts
+
+
+@pytest.mark.asyncio
+async def test_clean_greeting_declined_clears_remote_cart():
+    """Si el cliente responde 'no' a la pregunta, SI se vacia el carrito remoto."""
+    client = _CartClient(state={
+        "items": [{"product_id": "p-1", "name": "Ventilador", "quantity": 1, "price": 60.0, "notes": ""}],
+    })
+
+    with patch("app.agent.provider_factory", return_value=_FakeProvider()), \
+         patch("app.agent.generate_embedding", new_callable=AsyncMock):
+        await process(
+            message="Hola",
+            tenant_id="t-1",
+            customer_id="me",
+            customer_phone="+584241234567",
+            context=None,
+            conversation_id="conv-greet-2",
+            reminder_pending=False,
+            config=_config(),
+            settings=_settings(),
+            http_client=client,
+        )
+        out = await process(
+            message="no",
+            tenant_id="t-1",
+            customer_id="me",
+            customer_phone="+584241234567",
+            context=None,
+            conversation_id="conv-greet-2",
+            reminder_pending=False,
+            config=_config(),
+            settings=_settings(),
+            http_client=client,
+        )
+
+    assert "vaci" in (out.get("reply") or "").lower(), out
     assert client.deletes >= 1 or any(p.get("items") == [] for p in client.puts)
+
+
+@pytest.mark.asyncio
+async def test_clean_greeting_accepted_keeps_cart_and_shows_summary():
+    """Si el cliente responde 'si', se conserva el carrito y se muestra el resumen."""
+    client = _CartClient(state={
+        "items": [{"product_id": "p-1", "name": "Ventilador", "quantity": 1, "price": 60.0, "notes": ""}],
+    })
+
+    with patch("app.agent.provider_factory", return_value=_FakeProvider()), \
+         patch("app.agent.generate_embedding", new_callable=AsyncMock):
+        await process(
+            message="Hola",
+            tenant_id="t-1",
+            customer_id="me",
+            customer_phone="+584241234567",
+            context=None,
+            conversation_id="conv-greet-3",
+            reminder_pending=False,
+            config=_config(),
+            settings=_settings(),
+            http_client=client,
+        )
+        out = await process(
+            message="si",
+            tenant_id="t-1",
+            customer_id="me",
+            customer_phone="+584241234567",
+            context=None,
+            conversation_id="conv-greet-3",
+            reminder_pending=False,
+            config=_config(),
+            settings=_settings(),
+            http_client=client,
+        )
+
+    assert "Ventilador" in (out.get("reply") or ""), out
+    assert client.deletes == 0

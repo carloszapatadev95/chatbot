@@ -3215,6 +3215,45 @@ def _last_assistant_asks_manage(context: list[dict] | None) -> bool:
     return False
 
 
+# Estado "saludo con carrito": al recibir un 'hola' con items, se pregunta al
+# cliente si quiere seguir antes de limpiar. Se guarda en la entrada del carrito
+# para que el turno siguiente sepa que hay una pregunta pendiente.
+_CART_GREETING_FLAG = "greeted_with_cart"
+
+
+def _cart_items(conversation_id: str | None) -> list:
+    entry = get_cart_cache(conversation_id)
+    return list((entry or {}).get("items") or [])
+
+
+def _pending_greeting_cart(conversation_id: str | None) -> bool:
+    entry = get_cart_cache(conversation_id)
+    return bool(entry and entry.get(_CART_GREETING_FLAG))
+
+
+def _mark_greeting_cart(conversation_id: str | None) -> None:
+    entry = get_cart_cache(conversation_id)
+    if entry:
+        entry[_CART_GREETING_FLAG] = True
+
+
+def _clear_greeting_cart(conversation_id: str | None) -> None:
+    entry = get_cart_cache(conversation_id)
+    if entry:
+        entry.pop(_CART_GREETING_FLAG, None)
+
+
+def _cart_summary_text(conversation_id: str | None) -> str:
+    cart = get_cart_cache(conversation_id)
+    lines = ["🛒 *Tu carrito actual:*"]
+    for item in (cart or {}).get("items") or []:
+        qty = _as_int(item.get("quantity"), 1)
+        price = _as_float(item.get("price"), 0.0)
+        lines.append(f"• {qty}× {item.get('name')} — ${qty * price:.2f}")
+    lines.append(f"*Total:* ${cart_total(cart):.2f}")
+    return "\n".join(lines)
+
+
 def _try_clear_cart(message: str, conversation_id: str | None) -> dict | None:
     """Vacía el carrito cuando el cliente lo pide explícitamente.
 
@@ -5990,7 +6029,42 @@ async def _process_impl(
     # de la noche previa). Se responden saludo neutro y se limpian los caches de
     # slots/carrito para que el siguiente mensaje arranque de cero. No aplica en
     # flujo de recordatorio (a la espera de CONFIRM/RESCHEDULE/CANCEL).
+    # Si el cliente respondio a "¿seguimos con tu carrito?": 'sí' conserva los
+    # ítems y 'no' los vacía. Cualquier otra cosa se procesa normal.
+    if not reminder_pending and _pending_greeting_cart(conversation_id):
+        _clear_greeting_cart(conversation_id)
+        if _NEGATION_RE.match((message or "").strip()):
+            empty_cart_cache(conversation_id)
+            clear_checkout_state(conversation_id)
+            logger.info("Clean greeting: cliente declino seguir con el carrito -> vaciado")
+            return _shortcut_response(
+                "Listo, vacié tu carrito. ¿Qué te gustaría agregar ahora?",
+                conversation_id,
+            )
+        if re.match(r"^\s*(?:s[ií]|s[eé]|dale|ok|okay|claro|listo|si\s*por\s*favor|contin[uú]a|seguir)\b",
+                     (message or "").strip(), re.IGNORECASE):
+            logger.info("Clean greeting: cliente confirmo seguir con el carrito")
+            return _shortcut_response(
+                _cart_summary_text(conversation_id)
+                + "\n\n¿Deseas agregar algo más o procedemos a procesar el pedido?",
+                conversation_id,
+            )
+
     if not reminder_pending and _is_clean_greeting(message):
+        # ¿Hay carrito con ítems? Se pregunta antes de limpiar (opcion 3): un
+        # 'hola' no debe borrar una compra en curso.
+        if _cart_items(conversation_id):
+            _mark_greeting_cart(conversation_id)
+            logger.info(
+                "AHORRO_TOKEN route=clean_greeting_cart conv=%s tenant=%s sin_LLM=True",
+                conversation_id, tenant_id,
+            )
+            return _shortcut_response(
+                "¡Hola! 👋 " + _cart_summary_text(conversation_id)
+                + "\n\n¿Quieres seguir con este carrito o empezamos de nuevo?",
+                conversation_id,
+            )
+
         logger.info("AHORRO_TOKEN route=clean_greeting conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
         logger.info(
             "Clean greeting '%s' from %s: clearing booking/retail sticky for conv %s",
