@@ -2413,7 +2413,9 @@ def _qty_from_tokens(tokens: list[str], pos: int) -> int:
     return 1
 
 
-def _match_catalog_by_names(message: str, catalog: list[dict]) -> list[tuple[int, dict]]:
+def _match_catalog_by_names(
+    message: str, catalog: list[dict], drop_ambiguous: bool = False
+) -> list[tuple[int, dict]]:
     """Coteja nombres/productos PARCIALES del mensaje contra los productos
     REALES del catálogo cacheado. Devuelve pares (cantidad, producto) de los
     productos encontrados, con cantidades explícitas ("2 ventiladores y 1
@@ -2442,8 +2444,25 @@ def _match_catalog_by_names(message: str, catalog: list[dict]) -> list[tuple[int
         if sig:
             sig_by_product.append((product, sig))
 
+    # Palabras AMBIGUAS: "aceite" aparece en 4 productos distintos, asi que no
+    # puede decidir por si sola. Caso real: "4 unidades de la opcion 3 y un
+    # filtro de aceite" agregaba los 4 aceites + el filtro porque "aceite"
+    # matcheaba todos. Con el descarte, "filtro" (1 producto) gana y "aceite"
+    # se ignora.
+    hits_by_word: dict[str, set[str]] = {}
+    for _w in {w for _, w in words}:
+        _pids = set()
+        for _p, _sig in sig_by_product:
+            if any(_s in _w or _w in _s for _s in _sig):
+                _pids.add(str(_p.get("id") or _p.get("product_id") or ""))
+        if _pids:
+            hits_by_word[_w] = _pids
+    ambiguous = {w for w, pids in hits_by_word.items() if len(pids) > 1}
+
     matched: dict[str, list] = {}
     for pos, w in words:
+        if drop_ambiguous and w in ambiguous:
+            continue
         for product, sig in sig_by_product:
             for s in sig:
                 if s in w or w in s:
@@ -2503,7 +2522,9 @@ def _resolve_cart_selection(
         # Combo numérico + nombre ("sí, 3 de la opción 1 y el filtro"): los
         # nombres de producto que acompañen a los números también entran.
         if _AFFIRMATIVE_SELECT_RE.search(text) and not _NEGATION_RE.match(text):
-            resolved += _match_catalog_by_names(text, catalog)
+            # drop_ambiguous: "4 de la opcion 3 y un filtro de aceite" no debe
+            # arrastrar los 4 aceites (la palabra "aceite" es ambigua).
+            resolved += _match_catalog_by_names(text, catalog, drop_ambiguous=True)
         return _merge_cart_resolved(resolved)
 
     if _BOTH_ALL_RE.search(text) and not _NEGATION_RE.match(text):
