@@ -121,6 +121,9 @@ class TenantContext(BaseModel):
     slug: str | None = Field(default=None, max_length=100)
     catalog_landing_url: str | None = None
     active_products_count: int | None = Field(default=None, ge=0)
+    # Costo de envío (informativo; el anfitrión lo recalcula al crear la orden).
+    delivery_fee: float | None = Field(default=None, ge=0)
+    free_delivery_from: float | None = Field(default=None, ge=0)
 
 
 class ChatRequest(BaseModel):
@@ -385,6 +388,12 @@ async def post_chat(
                 )
             config["catalog_large_threshold"] = settings.catalog_large_threshold
             config["active_products_count"] = int(ctx.active_products_count or 0)
+            # Costo de envío (informativo; el anfitrión lo recalcula al crear la
+            # orden). Solo se pasa si el host lo reporta.
+            if ctx.delivery_fee is not None:
+                config["delivery_fee"] = float(ctx.delivery_fee)
+            if ctx.free_delivery_from is not None:
+                config["free_delivery_from"] = float(ctx.free_delivery_from)
 
             # Multi-Provider LLM (ADR-09): provider y modelo salen del registro
             # PROPIO del Agent Kit; la API key se descifra desde SU propia BD

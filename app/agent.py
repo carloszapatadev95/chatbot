@@ -765,10 +765,31 @@ def _address_from_reply(message: str | None) -> str | None:
         return None
     if re.match(r"^\s*(?:si|sí|ok|dale|listo|gracias|de nada|para|otra|cosa)\b", text.lower()):
         return None
+    # Nunca es direccion un mensaje que trae datos del checkout: "carlos zapata
+    # pago movil envio a domicilio" no es una calle.
+    if _extract_payment_method(text) or _extract_delivery_mentioned(text):
+        return None
+    if _CHECKOUT_STOP_WORDS.intersection(re.findall(r"[a-zá-úñ]+", _strip_accent(text))):
+        return None
     clean = _normalize_address_text(text)
     if len(clean.split()) < 2 and not re.search(r"\d", clean):
         return None
     return clean
+
+
+def _delivery_fee_for(tenant_config: dict | None, delivery: str, subtotal: float) -> float:
+    """Costo de envio informativo (USD). Solo DELIVERY; retiro en tienda = 0.
+    El backend lo recalcula siempre: esto es solo para avisar al cliente."""
+    if (delivery or "").upper() != "HOME":
+        return 0.0
+    cfg = tenant_config or {}
+    fee = float(cfg.get("delivery_fee") or 0)
+    if fee <= 0:
+        return 0.0
+    free_from = cfg.get("free_delivery_from")
+    if free_from is not None and subtotal >= float(free_from):
+        return 0.0
+    return round(fee, 2)
 
 
 def _cart_lines(cart: dict | None) -> str:
@@ -2021,6 +2042,7 @@ async def _try_checkout_confirmation(
     http_client: httpx.AsyncClient,
     reminder_pending: bool = False,
     slot_pending: bool = False,
+    tenant_config: dict | None = None,
 ) -> dict | None:
     """Shortcut determinista de CHECKOUT (sin LLM) con PERSISTENCIA de datos.
 
@@ -2130,6 +2152,21 @@ async def _try_checkout_confirmation(
     )
 
     total = cart_total(cart)
+    # Envio informativo (el backend manda). Solo se muestra si el cliente pidió
+    # domicilio y el negocio tiene tarifa configurada.
+    fee = _delivery_fee_for(tenant_config, delivery, total)
+    logger.info(
+        "Checkout fee: delivery=%s fee=%s cfg_fee=%s",
+        delivery, fee, (tenant_config or {}).get("delivery_fee"),
+    )
+    grand_total = round(total + fee, 2)
+
+    def _summary() -> str:
+        base = _cart_lines(cart)
+        if fee > 0:
+            base = base.rsplit("\n\n", 1)[0]
+            base += f"\n\n🚚 Envío a domicilio: ${fee:.2f}\n💰 Total: ${grand_total:.2f}"
+        return base
 
     def _response(reply: str, order_done: bool = False) -> dict:
         return {
@@ -2163,7 +2200,7 @@ async def _try_checkout_confirmation(
             st["address_pending"] = True
     if missing:
         reply = (
-            f"Para finalizar tu pedido actual:\n{_cart_lines(cart)}\n\n"
+            f"Para finalizar tu pedido actual:\n{_summary()}\n\n"
             f"Me hace falta: {' y '.join(missing)}. "
             f"¿Me los confirmas para crear la orden?"
         )
@@ -2282,8 +2319,16 @@ async def _try_checkout_confirmation(
         )
     except Exception:
         pass
+    # El total mostrado es el de la ORDEN (incluye el envío que cobra el
+    # backend), no el subtotal del carrito.
+    paid_total = _as_float(order_total, total)
+    summary = _cart_lines(cart)
+    if round(paid_total, 2) != round(total, 2):
+        summary = summary.rsplit("\n\n", 1)[0]
+        summary += f"\n\n🚚 Envío: ${paid_total - total:.2f}\n💰 Total: ${paid_total:.2f}"
+
     return _response(
-        f"¡Listo! ¡Pedido confirmado! ✅\n{_cart_lines(cart)}\n"
+        f"¡Listo! ¡Pedido confirmado! ✅\n{summary}\n"
         f"{code_line}"
         f"Pago: {_payment_label(payment)}. {entrega}\n"
         + (f"{payment_block}\n" if payment_block else "")
@@ -6380,6 +6425,7 @@ async def _process_impl(
                 http_client=http_client,
                 reminder_pending=reminder_pending,
                 slot_pending=slot_pending,
+                tenant_config=config,
             )
         except Exception:
             logger.warning("Checkout confirmation failed", exc_info=True)
