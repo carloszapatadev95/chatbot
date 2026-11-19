@@ -557,6 +557,46 @@ _PAYMENT_METHOD_RE = re.compile(
     r"tarjeta|punto\s*de\s*venta|divisas)\b",
     re.IGNORECASE,
 )
+# Etiquetas AMIGABLES para el cliente. Laravel guarda los ENUMs
+# (PAGO_MOVIL, ZELLE, PICKUP...) y antes se mostraban crudos en WhatsApp:
+# "Pago: PAGO_MOVIL. Retiro en el local (PICKUP)". Para una interfaz
+# conversacional se ve mucho mas profesional "Pago Móvil · Retiro en tienda".
+_PAYMENT_LABELS = {
+    "PAGO_MOVIL": "Pago Móvil",
+    "ZELLE": "Zelle",
+    "TRANSFERENCIA": "Transferencia",
+    "EFECTIVO": "Efectivo",
+    "USDT": "USDT",
+    "TARJETA": "Tarjeta",
+    "DEPOSITO": "Depósito",
+}
+
+_DELIVERY_LABELS = {
+    "PICKUP": "Retiro en tienda",
+    "HOME": "Envío a domicilio",
+    "DELIVERY": "Envío a domicilio",
+}
+
+
+def _payment_label(code: Any) -> str:
+    """Enum de Laravel → etiqueta legible ("PAGO_MOVIL" → "Pago Móvil")."""
+    key = str(code or "").strip().upper()
+    if key in _PAYMENT_LABELS:
+        return _PAYMENT_LABELS[key]
+    return key.replace("_", " ").capitalize() or "—"
+
+
+def _delivery_label(code: Any) -> str:
+    """Enum de entrega → etiqueta legible ("PICKUP" → "Retiro en tienda")."""
+    key = str(code or "").strip().upper()
+    return _DELIVERY_LABELS.get(key, key.replace("_", " ").capitalize() or "Retiro en tienda")
+
+
+def _fulfillment_text(order: dict) -> str:
+    """'Retiro en tienda' o 'Envío a domicilio' a partir de la orden."""
+    return _delivery_label((order or {}).get("fulfillment_type"))
+
+
 _PAYMENT_METHOD_MAP = {
     "zelle": "ZELLE",
     "efectivo": "EFECTIVO",
@@ -606,6 +646,11 @@ _CHECKOUT_STOP_WORDS = {
     "completa", "realizar", "realiza", "pedido", "pedir", "pedi", "compra",
     "comprar", "comprando", "quiero", "quiere", "necesito", "hace", "falta",
     "crear", "crea", "orden",
+    # conectores / articulos sueltos (nunca son un nombre por si solos)
+    "en", "el", "la", "los", "las", "del", "y", "o", "por", "para", "con",
+    # gestion de citas (no son nombre)
+    "agendar", "agenda", "agendo", "reservar", "reserva", "cita", "citas",
+    "turno", "turnos", "horario", "reagendar", "cancelar",
     # limpiar el carrito (no son nombre)
     "vacia", "vaciar", "vaciarlo", "vaciamos", "limpia", "limpiar", "limpiarlo",
     "borra", "borrar", "borralo", "reinicia", "reiniciar", "carrito",
@@ -1010,8 +1055,8 @@ async def _orders_by_phone_reply(
         line = (
             f"📦 {o.get('order_number')} — {_badge_of(o)}\n"
             f"{_order_items_lines(o)}\n"
-            f"Total: ${_as_float(o.get('total'), 0.0):.2f} — Pago: {o.get('payment_method')}. "
-            f"{'Retiro en el local' if o.get('fulfillment_type') == 'PICKUP' else 'Envío a domicilio'}."
+            f"Total: ${_as_float(o.get('total'), 0.0):.2f} — Pago: {_payment_label(o.get('payment_method'))}. "
+            f"{_fulfillment_text(o)}."
             f"{_expiry_of(o)}"
         )
         return _resp(f"📦 *Tienes 1 pedido:*\n\n{line}\n\n¿Deseas consultarlo, modificarlo o cancelarlo?")
@@ -1189,7 +1234,7 @@ async def _try_direct_order_manage(
     total = _as_float(order.get("total"), 0.0)
     currency = order.get("currency") or "USD"
     payment = order.get("payment_method") or ""
-    fulfillment = "Retiro en el local" if order.get("fulfillment_type") == "PICKUP" else "Envío a domicilio"
+    fulfillment = _fulfillment_text(order)
     expiry = _order_expiry_label(order.get("expires_at"), tenant_tz)
 
     # El estado REAL manda sobre el sticky: un pedido cerrado o vencido no puede
@@ -1215,7 +1260,7 @@ async def _try_direct_order_manage(
         ]
         lines.append(_order_items_lines(order))
         lines.append(
-            f"Total: ${total:.2f} {currency} — Pago: {payment}. {fulfillment}."
+            f"Total: ${total:.2f} {currency} — Pago: {_payment_label(payment)}. {fulfillment}."
         )
         return "\n".join(lines)
 
@@ -1876,11 +1921,7 @@ async def _resolve_order_modification(
     total = _as_float(order.get("total"), 0.0)
     currency = order.get("currency") or "USD"
     payment = order.get("payment_method") or ""
-    fulfillment = (
-        "Retiro en el local"
-        if order.get("fulfillment_type") == "PICKUP"
-        else "Envío a domicilio"
-    )
+    fulfillment = _fulfillment_text(order)
     verb_past = "agregué" if verb == "add" else "retiré"
     lines = [
         f"✅ Listo, {verb_past} de tu pedido {code}.",
@@ -1889,7 +1930,7 @@ async def _resolve_order_modification(
         f"Estado: {_status_badge(status)}" + (f" — {expiry}" if expiry else ""),
     ]
     lines.append(_order_items_lines(order))
-    lines.append(f"Total: ${total:.2f} {currency} — Pago: {payment}. {fulfillment}.")
+    lines.append(f"Total: ${total:.2f} {currency} — Pago: {_payment_label(payment)}. {fulfillment}.")
     lines.append("")
     lines.append("¿Deseas agregar o retirar algo más? Escribe el cambio o 'no, así está'.")
 
@@ -1961,7 +2002,9 @@ async def _try_checkout_confirmation(
 
     # --- Trigger: confirmación explícita o continuación de un checkout activo
     prior = get_checkout_state(conversation_id) or {}
-    has_prior = bool(prior.get("name") or prior.get("payment") or prior.get("delivery"))
+    # Hay checkout en curso si existe estado (aunque este vacio): el turno
+    # "confirmar" crea la entrada y los turnos siguientes acumulan sobre ella.
+    has_prior = get_checkout_state(conversation_id) is not None
     if not _detect_checkout_confirm(text, business_model, reminder_pending):
         provided_data = bool(
             _extract_payment_method(text)
@@ -1990,7 +2033,7 @@ async def _try_checkout_confirmation(
     if deliv_msg:
         delivery = deliv_msg
     if delivery not in ("PICKUP", "HOME"):
-        delivery = "PICKUP"
+        delivery = ""
 
     store_checkout_state(
         conversation_id,
@@ -2020,7 +2063,11 @@ async def _try_checkout_confirmation(
     if not name:
         missing.append("tu nombre")
     if not payment:
-        missing.append("el método de pago (PAGO_MOVIL, ZELLE o EFECTIVO)")
+        missing.append("el método de pago (Pago Móvil, Zelle o Efectivo)")
+    # La ENTREGA se pregunta siempre que no la haya dicho: antes se asumia
+    # PICKUP en silencio y el cliente nunca podia elegir envio.
+    if not delivery:
+        missing.append("la forma de entrega (retiro en tienda o envío a domicilio)")
     if missing:
         reply = (
             f"Para finalizar tu pedido actual:\n{_cart_lines(cart)}\n\n"
@@ -2097,7 +2144,7 @@ async def _try_checkout_confirmation(
     order_total = result.get("total") or total
     order_status = result.get("status") or "CONFIRMED"
     order_number = result.get("order_number") or ""
-    entrega = "Retiro en el local (PICKUP)." if delivery == "PICKUP" else "Envío a domicilio."
+    entrega = _delivery_label(delivery) + '.'
     clear_checkout_state(conversation_id)
     code_line = f"Código de pedido: {order_number}\n" if order_number else ""
 
@@ -2145,7 +2192,7 @@ async def _try_checkout_confirmation(
     return _response(
         f"¡Listo! ¡Pedido confirmado! ✅\n{_cart_lines(cart)}\n"
         f"{code_line}"
-        f"Pago: {payment}. {entrega}\n"
+        f"Pago: {_payment_label(payment)}. {entrega}\n"
         + (f"{payment_block}\n" if payment_block else "")
         + (f"{expiry_note}\n" if expiry_note else "")
         + f"¿En qué más puedo ayudarte?",
@@ -4798,6 +4845,12 @@ def _PROMPT_RETAIL(name: str, tone: str) -> str:
         "REGLAS GENERALES:\n"
         "- NUNCA inventes servicios, precios, horarios, productos, ids ni confirmaciones: TODO "
         "sale de las tools.\n"
+        "- ENTREGA: si el cliente NO dijo como quiere recibir el pedido, PREGUNTASELO "
+        "('retiro en tienda' o 'envio a domicilio'); NUNCA asumas retiro. Si elige envio, "
+        "pidelo la direccion exacta y la zona.\n"
+        "- ETIQUETAS: al cliente muestrale SIEMPRE texto natural ('Pago Movil', 'Zelle', "
+        "'Retiro en tienda', 'Envio a domicilio'); NUNCA los ENUMs crudos "
+        "('PAGO_MOVIL', 'PICKUP', 'HOME').\n"
         "- Antes de add_to_cart, verifica que el producto exista en el catálogo real y usa su "
         "product_id y price EXACTOS.\n"
         "- checkout_order solo con carrito no vacío. NO uses inventario inexistente.\n"
@@ -4835,6 +4888,10 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "REGLAS GENERALES:\n"
         "- NUNCA inventes servicios, precios, horarios, productos, ids ni confirmaciones: "
         "todo sale de las tools.\n"
+        "- ENTREGA: si el cliente NO dijo como quiere recibir el pedido, PREGUNTASELO; "
+        "NUNCA asumas retiro. Si elige envio, pide direccion y zona.\n"
+        "- ETIQUETAS: al cliente muestrale texto natural ('Pago Movil', 'Retiro en tienda'); "
+        "NUNCA los ENUMs crudos ('PAGO_MOVIL', 'PICKUP', 'HOME').\n"
         "- CONTINUIDAD DE FLUJO: en cuanto una VENTA esté en curso (producto confirmado, "
         "cantidades/unidades o ítems en el carrito), PROHIBIDO cambiar al taller: ni "
         "check_availability ni create_appointment ni horarios; sigue con search_catalog → "

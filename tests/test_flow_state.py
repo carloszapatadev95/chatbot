@@ -166,7 +166,7 @@ def _client(order_status=201):
     return client
 
 
-def _with_cart(conv: str):
+def _with_cart(conv: str, delivery: str | None = "PICKUP"):
     add_to_cart_cache(
         conv,
         "t-1",
@@ -177,6 +177,11 @@ def _with_cart(conv: str):
             "price": 22.0,
         },
     )
+    # La entrega ahora es un dato obligatorio del checkout: sin ella el bot
+    # pregunta (antes asumia PICKUP en silencio). Los tests de flujo la fijan
+    # al inicio para no depender de que el mensaje la traiga.
+    if delivery:
+        store_checkout_state(conv, "t-1", delivery=delivery)
 
 
 def _with_cart2(conv: str):
@@ -412,10 +417,10 @@ def test_checkout_gathers_name_then_payment_across_turns():
     client.post.assert_not_awaited()
     assert get_checkout_state(conv)["name"] == "María González"
 
-    # Turno 3: solo da el pago → se acumula y DISPARA checkout automático
+    # Turno 3: da el pago y la entrega → se acumula y DISPARA checkout automático
     r3 = asyncio.run(
         _try_checkout_confirmation(
-            message="zelle",
+            message="zelle, retiro en tienda",
             tenant_id="t-1",
             customer_phone=None,
             customer_id=None,
@@ -447,7 +452,7 @@ def test_checkout_does_not_clear_cart_when_answering_logistics():
     # Turno 1: confirmar sin nombre ni pago → pide ambos, carrito intacto
     r1 = asyncio.run(
         _try_checkout_confirmation(
-            message="finalizar pedido",
+            message="finalizar pedido, retiro en tienda",
             tenant_id="t-1",
             customer_phone=None,
             customer_id=None,
@@ -466,7 +471,7 @@ def test_checkout_does_not_clear_cart_when_answering_logistics():
     # NO se dispara checkout (falta dato), y el carrito sigue intacto
     r2 = asyncio.run(
         _try_checkout_confirmation(
-            message="efectivo",
+            message="efectivo, retiro en tienda",
             tenant_id="t-1",
             customer_phone=None,
             customer_id=None,
@@ -620,7 +625,7 @@ def test_checkout_bare_name_after_confirm_flow():
 
     r1 = asyncio.run(
         _try_checkout_confirmation(
-            message="confirma el pedido",
+            message="confirma el pedido, retiro en tienda",
             tenant_id="t-1",
             customer_phone=None,
             customer_id=None,
@@ -638,7 +643,7 @@ def test_checkout_bare_name_after_confirm_flow():
 
     r2 = asyncio.run(
         _try_checkout_confirmation(
-            message="carlos zapata efectivo",
+            message="carlos zapata efectivo, retiro en tienda",
             tenant_id="t-1",
             customer_phone=None,
             customer_id=None,
