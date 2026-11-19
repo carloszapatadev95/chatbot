@@ -638,6 +638,9 @@ _CHECKOUT_STOP_WORDS = {
     "punto", "puntos", "costo", "costos", "monto",
     # entrega
     "retiro", "retirar", "retira", "pickup", "local", "tienda", "envio", "envío",
+    # "retiro en sucursal" metia "Sucursal" dentro del nombre del cliente.
+    "sucursal", "sucursales", "oficina", "almacen", "almacén", "esquina",
+    "av", "avenida", "calle",
     "enviar", "envia", "envía", "domicilio", "entrega", "entregar", "delivery",
     # asentimientos / cierre
     "si", "sí", "ok", "okay", "dale", "claro", "listo", "adelante", "confirmo",
@@ -3049,21 +3052,37 @@ def _extract_customer_name_checkout(text: str) -> str:
         return ""
     m = _CUSTOMER_NAME_RE.search(text)
     if m:
-        return m.group(1).title()
+        return _clean_name_words(m.group(1))
+    return _clean_name_words(text)
+
+
+def _clean_name_words(text: str) -> str:
+    """El nombre va al PRINCIPIO del mensaje: se saltan los terminos del pedido
+    iniciales y se corta en el primero que aparezca. Asi "jose araujo pago
+    movil retiro en sucursal" -> "Jose Araujo" (antes: "Jose Araujo Sucursal"),
+    y "soy jose araujo envio a domicilio" -> "Jose Araujo"."""
+    tokens = [t.strip(".,;:!?¡¿()[]-—_/\\\"'“”«»") for t in re.split(r"\s+", text or "")]
+    tokens = [t for t in tokens if t]
+    start = 0
+    while start < len(tokens) and _is_name_junk(tokens[start]):
+        start += 1
     words: list[str] = []
-    for token in re.split(r"\s+", text):
-        w = token.strip(".,;:!?¡¿()[]-—_/\\\"'“”«»")
-        if not w or not w.isalpha() or len(w) < 2:
-            continue
-        low = w.lower()
-        if low in _CHECKOUT_STOP_WORDS or low in _NAME_ARTICLES or low in _NAME_JUNK_TOKENS:
-            continue
+    for w in tokens[start:]:
+        if _is_name_junk(w):
+            break
         words.append(w)
         if len(words) == 3:
             break
     if not words:
         return ""
     return " ".join(words).title()
+
+
+def _is_name_junk(word: str) -> bool:
+    if not word.isalpha() or len(word) < 2:
+        return True
+    low = word.lower()
+    return low in _CHECKOUT_STOP_WORDS or low in _NAME_ARTICLES or low in _NAME_JUNK_TOKENS
 
 
 def _extract_name_from_tail(tail: str) -> str:
