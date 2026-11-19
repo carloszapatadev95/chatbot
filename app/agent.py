@@ -2222,7 +2222,9 @@ _WORD_NUMBERS = {
 _OPTION_SELECT_RE = re.compile(
     r"(?:"
     # forma A: cantidad + ("opción N" | "de la N"/"de la opción N")
-    r"(?:\b(?P<qty>\d{1,2})\s*(?:unidades?\s+)?(?:de\s+|del\s+|de la\s+|de las\s+)?)"
+    # `un\w{0,6}` (no `unidades?`): los clientes escriben con errores de tipeo
+# ("4 unadades de la opcion 1") y la cantidad se perdia (tomaba 1).
+    r"(?:\b(?P<qty>\d{1,2})\s*(?:un\w{0,6}\s+)?(?:de\s+|del\s+|de la\s+|de las\s+)?)"
     r"(?:\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<op_opt>\d{1,2})|\b(?:la|el)\s*(?P<la_opt>\d{1,2}))"
     r"|"
     # forma C: CANTIDAD DESPUÉS de la opción — "opción 1 dos unidades",
@@ -2231,7 +2233,7 @@ _OPTION_SELECT_RE = re.compile(
     # y la cantidad quedaba fuera (bug: "opcion 1 dos unidades" → 1 unidad).
     r"\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<opt_post>\d{1,2})\s*(?:,|y|e)?\s*"
     r"(?P<qty_post>\d{1,2}|un(?:o|a)?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|"
-    r"once|doce|trece|catorce|quince|veinte|treinta)\s*(?:unidades?|unid\.?)?\b"
+    r"once|doce|trece|catorce|quince|veinte|treinta)\s*(?:un\w{0,6})?\b"
     r"|"
     # forma B: "opción N" sin cantidad (se interpreta como 1)
     r"\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<opt_only>\d{1,2})"
