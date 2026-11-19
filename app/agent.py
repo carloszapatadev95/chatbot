@@ -2513,6 +2513,23 @@ def _resolve_cart_selection(
     hits = _match_catalog_by_names(text, catalog)
     if not hits:
         return None
+
+    # Nombre GENERICO que coincide con VARIOS productos ("1 aceite" cuando hay 4
+    # aceites): es ambiguo. Antes se agregaban todos (1 de cada uno); ahora se
+    # delega al LLM para que pregunte cual y sugiera la cantidad habitual.
+    # Si el mensaje enumera varios con 'y'/',', si son una seleccion explicita.
+    _explicit_multi = re.search(
+        r"\b(?:y|e|,|;|ademas|ambos|ambas|todos|todas|los\s+dos|las\s+dos)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if len(hits) > 1 and not _explicit_multi:
+        logger.info(
+            "Cart selection: '%s' coincide con %d productos (ambiguo) -> LLM aclara",
+            text[:60], len(hits),
+        )
+        return None
+
     return hits
 
 
@@ -4851,6 +4868,9 @@ def _PROMPT_RETAIL(name: str, tone: str) -> str:
         "- ETIQUETAS: al cliente muestrale SIEMPRE texto natural ('Pago Movil', 'Zelle', "
         "'Retiro en tienda', 'Envio a domicilio'); NUNCA los ENUMs crudos "
         "('PAGO_MOVIL', 'PICKUP', 'HOME').\n"
+        "- CANTIDAD SUGERIDA: si pide 1 de un consumible (aceite, filtro), comenta la "
+        "cantidad habitual ('la mayoria usa ~4 litros') y ofrece el combo. Es sugerencia: "
+        "no bloquees ni cambies la cantidad sin que acepte; si no la sabes, no la inventes.\n"
         "- Antes de add_to_cart, verifica que el producto exista en el catálogo real y usa su "
         "product_id y price EXACTOS.\n"
         "- checkout_order solo con carrito no vacío. NO uses inventario inexistente.\n"
@@ -4927,12 +4947,11 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "REPUESTOS de la tienda (venta). NUNCA ignores una pregunta mecánica diciendo que "
         "solo vendes productos, ni al revés; aunque haya una compra activa, ante una "
         "consulta de servicio responde con get_services_and_staff y ofrece agendar.\n"
-        "- VENTA CRUZADA (CROSS-SELLING): si compra repuestos que requieren instalación "
-        "(ACEITE, FILTROS, PASTILLAS DE FRENO, BALATAS, BUJÍAS), ofrece el servicio "
-        "correspondiente del taller (Cambio de Aceite, Reparación de Frenos) al CERRAR la "
-        "venta. NO interrumpas la compra: primero checkout_order done:true y recién ahí "
-        "ofrece la cita. Un 'sí' al cross-selling = flujo de AGENDA (los números vuelven "
-        "a ser selección de horario).\n"
+        "- VENTA CRUZADA: si compra repuestos que requieren instalación (ACEITE, FILTROS, "
+        "PASTILLAS, BUJÍAS), ofrece el servicio del taller al CERRAR la venta (primero "
+        "checkout_order done:true). Si pide 1 de un consumible, sugiere la cantidad habitual "
+        "('la mayoria usa ~4 litros') y ofrece el combo: es sugerencia, no bloquees ni "
+        "cambies cantidades sin que acepte.\n"
         "- LISTADO COMBINADO: ante '¿qué ofrecen?', '¿qué venden?', '¿qué servicios "
         "tienen?', lista AMBOS UNIVERSOS (get_services_and_staff + search_catalog SIN "
         "query_text) como dos opciones ('Taller: agendar cita...' / 'Tienda: repuestos...') "
