@@ -896,12 +896,32 @@ def add_to_cart_cache(
         quantity = 1
     notes = str(item.get("notes") or "").strip()
 
+    # Combo: NO se fusiona (cada línea conserva su snapshot de componentes;
+    # fusionar obligaría a re-escalar cantidades y duplicaría el riesgo de
+    # error de stock).
+    if item.get("combo_id"):
+        entry["items"].append({
+            "kind": "combo",
+            "combo_id": item.get("combo_id"),
+            "selected_filter_product_id": item.get("selected_filter_product_id"),
+            "product_id": None,
+            "name": str(item.get("product_name") or "Combo"),
+            "quantity": quantity,
+            "price": _as_float(item.get("price"), 0.0),
+            "notes": "",
+            "components": item.get("components") or [],
+        })
+        entry["ts"] = now
+        _purge_expired()
+        return get_cart_cache(conversation_id)
+
     for existing in entry["items"]:
-        if existing.get("product_id") == product_id and existing.get("notes") == notes:
+        if not existing.get("combo_id") and existing.get("product_id") == product_id and existing.get("notes") == notes:
             existing["quantity"] += quantity
             break
     else:
         entry["items"].append({
+            "kind": "product",
             "product_id": product_id,
             "name": str(item.get("product_name") or item.get("name") or "Producto"),
             "quantity": quantity,
