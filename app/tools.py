@@ -254,17 +254,35 @@ TOOLS_SCHEMA: list[dict] = [
             {
                 "name": "add_to_cart",
                 "description": (
-                    "Agrega un producto al carrito de compras del cliente (en memoria). "
-                    "Usa esta tool SOLO con el product_id y el price EXACTOS que devolvió "
-                    "search_catalog. Nunca inventes ids ni precios. Devuelve el estado "
-                    "actual del carrito (items, total y monto)."
+                    "Agrega un producto O UN COMBO al carrito del cliente (en memoria). "
+                    "Usa esta tool SOLO con los ids y precios EXACTOS que devolvió "
+                    "search_catalog. Nunca inventes ids ni precios. Si el cliente pide un "
+                    "combo y no ha dicho el modelo de su vehículo, PREGUNTA PRIMERO el modelo "
+                    "y luego llama a esta tool con combo_id + selected_filter_product_id. "
+                    "NUNCA armes un combo sumando productos por separado: usa combo_id. "
+                    "Devuelve el estado actual del carrito (items, total y monto)."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "combo_id": {
+                            "type": "string",
+                            "description": (
+                                "ID del combo devuelto por search_catalog. Si viene, el "
+                                "producto se agrega como COMBO (precio fijo) y "
+                                "selected_filter_product_id es obligatorio."
+                            ),
+                        },
+                        "selected_filter_product_id": {
+                            "type": "string",
+                            "description": (
+                                "ID del filtro compatible elegido para el vehículo del "
+                                "cliente (debe estar en compatible_filters del combo)."
+                            ),
+                        },
                         "product_id": {
                             "type": "string",
-                            "description": "ID exacto del producto devuelto por search_catalog.",
+                            "description": "ID exacto del producto devuelto por search_catalog (solo si NO es combo).",
                         },
                         "product_name": {
                             "type": "string",
@@ -283,7 +301,7 @@ TOOLS_SCHEMA: list[dict] = [
                             "description": "Notas opcionales del producto (ej: sin cebolla, color, talla).",
                         },
                     },
-                    "required": ["product_id", "product_name", "quantity", "price"],
+                    "required": ["quantity"],
                 },
             },
             {
@@ -991,6 +1009,39 @@ def get_catalog_products(conversation_id: str | None) -> list[dict]:
     return entry.get("products") or []
 
 
+def store_catalog_combos(
+    conversation_id: str | None,
+    tenant_id: str,
+    combos: list[dict],
+) -> None:
+    """Guarda los combos activos del último search_catalog. El carrito los
+    necesita para resolver precio y componentes sin pedírselos al LLM."""
+    if not conversation_id:
+        return
+    now = _now_ts()
+    entry = _CART_CACHE.get(conversation_id)
+    if not entry or entry.get("tenant_id") != tenant_id:
+        entry = {"items": [], "tenant_id": tenant_id, "products": [], "combos": [], "ts": now}
+        _CART_CACHE[conversation_id] = entry
+    entry["combos"] = combos or []
+    entry["ts"] = now
+
+
+def get_catalog_combos(conversation_id: str | None) -> list[dict]:
+    """Combos conocidos del último search_catalog (vacío si no se buscó)."""
+    entry = get_cart_cache(conversation_id)
+    if not entry:
+        return []
+    return entry.get("combos") or []
+
+
+def find_catalog_combo(conversation_id: str | None, combo_id: str) -> dict | None:
+    for c in get_catalog_combos(conversation_id):
+        if str(c.get("combo_id")) == str(combo_id):
+            return c
+    return None
+
+
 def cart_total(cart: dict | None) -> float:
     """Suma del carrito (price * quantity)."""
     if not cart:
@@ -1357,7 +1408,7 @@ async def _dispatch(
             tenant_id, args, client, conversation_id, customer_phone, customer_id
         )
     elif tool_name == "search_catalog":
-        return await _search_catalog(tenant_id, args, client)
+        return await _search_catalog(tenant_id, args, client, conversation_id)
     elif tool_name == "add_to_cart":
         return _add_to_cart(args, tenant_id, conversation_id)
     elif tool_name == "checkout_order":
@@ -1956,6 +2007,7 @@ async def _search_catalog(
     tenant_id: str,
     args: dict[str, Any],
     client: httpx.AsyncClient,
+    conversation_id: str | None = None,
 ) -> dict:
     query = str(args.get("query_text") or "").strip()
     params: dict[str, str] = {}
@@ -1995,7 +2047,19 @@ async def _search_catalog(
         products = data.get("products") if isinstance(data, dict) else data
         if not isinstance(products, list):
             products = []
-        return {"products": products, "total": len(products), "query": query}
+        combos = data.get("combos") if isinstance(data, dict) else []
+        if not isinstance(combos, list):
+            combos = []
+        store_catalog_combos(conversation_id, tenant_id, combos)
+        # Los combos van PRIMERO: el resultado se compacta a 3000 chars antes
+        # de inyectarlo al historial y con 14+ productos los combos quedaban
+        # fuera (el LLM ofrecía "4 aceites + 1 filtro" en vez del combo).
+        return {
+            "combos": combos,
+            "products": products,
+            "total": len(products),
+            "query": query,
+        }
 
     if resp.status_code == 404:
         # Sin coincidencias: búsqueda semántica devuelve vacío/404.
@@ -2016,13 +2080,84 @@ def _add_to_cart(
     tenant_id: str,
     conversation_id: str | None,
 ) -> dict:
-    item = {
-        "product_id": args.get("product_id"),
-        "product_name": str(args.get("product_name") or "Producto"),
-        "quantity": args.get("quantity") or 1,
-        "price": args.get("price") or 0,
-        "notes": str(args.get("notes") or ""),
-    }
+    qty = max(1, _as_int(args.get("quantity"), 1))
+    combo_id = str(args.get("combo_id") or "").strip()
+
+    if combo_id:
+        combo = find_catalog_combo(conversation_id, combo_id)
+        if not combo:
+            return {
+                "done": False,
+                "error": {
+                    "code": "combo_not_found",
+                    "detail": "No tengo ese combo en el catálogo. Llama a search_catalog primero.",
+                },
+            }
+
+        filtros = combo.get("compatible_filters") or []
+        if not filtros:
+            return {
+                "done": False,
+                "error": {
+                    "code": "combo_unavailable",
+                    "detail": f"El {combo.get('name')} no tiene filtros con stock ahora mismo.",
+                },
+            }
+
+        fid = str(args.get("selected_filter_product_id") or "").strip()
+        flt = next((f for f in filtros if str(f.get("product_id")) == fid), None)
+
+        if not fid:
+            opciones = "; ".join(
+                f"{f.get('sku') or f.get('name')} ({f.get('vehicle_notes') or 'compatible'})"
+                for f in filtros
+            )
+            return {
+                "done": False,
+                "error": {
+                    "code": "combo_filter_required",
+                    "detail": (
+                        f"Para el {combo.get('name')} necesito el modelo de tu vehículo. "
+                        f"Filtros disponibles: {opciones}."
+                    ),
+                },
+            }
+
+        if not flt:
+            return {
+                "done": False,
+                "error": {
+                    "code": "combo_filter_not_compatible",
+                    "detail": "Ese filtro no es compatible con este combo.",
+                },
+            }
+
+        base_id = combo.get("base_product_id")
+        base_qty = _as_int(combo.get("base_quantity"), 1)
+        label = flt.get("sku") or flt.get("name")
+        item = {
+            "kind": "combo",
+            "combo_id": str(combo.get("combo_id")),
+            "selected_filter_product_id": str(flt.get("product_id")),
+            "product_id": None,
+            "product_name": f"{combo.get('name')} ({label})",
+            "quantity": qty,
+            "price": _as_float(combo.get("price"), 0.0),
+            "notes": "",
+            "components": [
+                {"product_id": base_id, "quantity": base_qty * qty},
+                {"product_id": flt.get("product_id"), "quantity": qty},
+            ],
+        }
+    else:
+        item = {
+            "kind": "product",
+            "product_id": args.get("product_id"),
+            "product_name": str(args.get("product_name") or "Producto"),
+            "quantity": qty,
+            "price": args.get("price") or 0,
+            "notes": str(args.get("notes") or ""),
+        }
     cart = add_to_cart_cache(conversation_id, tenant_id, item) or {
         "items": [],
         "ts": _now_ts(),
@@ -2076,7 +2211,22 @@ async def _checkout_order(
         "delivery_address": delivery_address,
         "fulfillment_type": fulfillment_type,
         "payment_method": payment_method,
-        "items": items,
+        "items": [
+            (
+                {
+                    "combo_id": it.get("combo_id"),
+                    "selected_filter_product_id": it.get("selected_filter_product_id"),
+                    "quantity": _as_int(it.get("quantity"), 1),
+                }
+                if it.get("combo_id")
+                else {
+                    "product_id": it.get("product_id"),
+                    "quantity": _as_int(it.get("quantity"), 1),
+                    "notes": it.get("notes") or None,
+                }
+            )
+            for it in items
+        ],
         "total": cart_total(cart),
     }
     if not payload["customer_name"]:

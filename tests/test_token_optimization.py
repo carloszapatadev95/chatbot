@@ -27,13 +27,14 @@ from app.agent import (
 _EXPECTED = {
     "services": 2481,
     "retail": 5010,
-    "hybrid": 5506,
+    # 20-nov-2026: +regla de COMBOS (el híbrido vende servicios + tienda).
+    "hybrid": 5750,
 }
 
 _LIMITS = {
     "services": 2977,
     "retail": 6012,
-    "hybrid": 6607,
+    "hybrid": 6700,
 }
 
 

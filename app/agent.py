@@ -24,6 +24,7 @@ from .tools import (
     get_cached_services,
     get_cart_cache,
     remove_from_cart_cache,
+    find_catalog_combo,
     get_catalog_products,
     get_checkout_state,
     get_stored_slots,
@@ -4266,6 +4267,27 @@ def _add_to_cart_args_valid(conversation_id: str | None, args: dict[str, Any]) -
     buscar primero con search_catalog."""
     if not conversation_id:
         return False
+
+    # Combo: se valida contra los combos conocidos (precio fijo + filtro
+    # compatible). No lleva product_id.
+    combo_id = str(args.get("combo_id") or "").strip()
+    if combo_id:
+        combo = find_catalog_combo(conversation_id, combo_id)
+        if not combo:
+            return False
+        try:
+            if abs(float(args.get("price")) - float(combo.get("price") or 0)) >= 0.005:
+                return False
+        except (TypeError, ValueError):
+            return False
+        filter_id = str(args.get("selected_filter_product_id") or "").strip()
+        if not filter_id:
+            return False
+        return any(
+            str(f.get("product_id")) == filter_id
+            for f in (combo.get("compatible_filters") or [])
+        )
+
     product_id = str(args.get("product_id") or "").strip()
     if not product_id:
         return False
@@ -5146,6 +5168,10 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "= TODOS los ítems listados ×1); mapea nombres parciales al producto listado "
         "('ventilador' → Ventilador de Pie). Termina con el resumen del carrito y la pregunta "
         "'¿Deseas agregar algo más o procedemos a procesar el pedido?'.\n"
+        "- COMBOS: si el cliente pide un combo, usa SIEMPRE su ítem con PRECIO FIJO "
+        "(combo_id + selected_filter_product_id); NUNCA lo armes sumando productos. Si falta "
+        "el filtro, PREGUNTA el modelo; cuando el cliente lo dice ('aveo', 'spark'), LLAMA "
+        "add_to_cart EN ESE TURNO con combo_id + el filtro compatible: no vuelvas a listar.\n"
         "- CONTINUIDAD DE SERVICIO (AGENDA): mantén el servicio si el cliente responde a "
         "una lista de horarios que ACABAS de mostrar. EJEMPLO OBLIGATORIO: si acabas de "
         "mostrar los horarios de 'Limpieza Dental' para el 18 y el cliente dice 'y el 19 a "
