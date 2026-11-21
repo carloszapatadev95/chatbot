@@ -7387,7 +7387,13 @@ async def _process_impl(
                         and isinstance(cr.get("products"), list)
                         and not cr.get("error")
                     ):
-                        store_catalog_products(conversation_id, tenant_id, cr["products"])
+                        # Solo el LISTADO COMPLETO (sin q) define la numeracion
+                        # que ve el cliente. Una busqueda filtrada no debe
+                        # reemplazar el catalogo conocido: si no, "opcion 1"
+                        # apuntaria a otra lista (indices desalineados).
+                        _q = str(cr.get("query") or "").strip()
+                        if not _q or not get_catalog_products(conversation_id):
+                            store_catalog_products(conversation_id, tenant_id, cr["products"])
 
                 # Alimentar el catálogo de SERVICIOS reales (ids + nombres) para el
                 # Guard de Continuidad de Servicio: solo los resultados reales de
