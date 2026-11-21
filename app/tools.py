@@ -2092,12 +2092,49 @@ async def _search_catalog(
         if not isinstance(combos, list):
             combos = []
         store_catalog_combos(conversation_id, tenant_id, combos)
-        # Los combos van PRIMERO: el resultado se compacta a 3000 chars antes
-        # de inyectarlo al historial y con 14+ productos los combos quedaban
-        # fuera (el LLM ofrecía "4 aceites + 1 filtro" en vez del combo).
+
+        # El resultado se compacta a 3000 chars antes de inyectarlo al historial.
+        # Con los filtros compatibles completos (7 objetos por combo) el recorte
+        # dejaba ver SOLO 2 combos y el modelo juraba que no habia motos ni
+        # aceites. Se manda una version resumida (los combos completos quedan
+        # cacheados para add_to_cart).
+        _compact_combos = []
+        for _c in combos:
+            _labels = []
+            for _f in (_c.get("compatible_filters") or []):
+                _label = _f.get("sku") or _f.get("name") or "?"
+                if _f.get("vehicle_notes"):
+                    _label = f"{_label} ({_f['vehicle_notes']})"
+                _labels.append(_label)
+            _compact_combos.append({
+                "combo_id": _c.get("combo_id"),
+                "name": _c.get("name"),
+                "price": _c.get("price"),
+                "wholesale_price": _c.get("wholesale_price"),
+                "wholesale_min_qty": _c.get("wholesale_min_qty"),
+                "includes": _c.get("includes"),
+                "available": _c.get("available"),
+                "filters": _labels,
+            })
+
+        _compact_products = []
+        for _p in products:
+            _desc = (_p.get("description") or "").strip()
+            _compact_products.append({
+                "id": _p.get("id"),
+                "sku": _p.get("sku"),
+                "name": _p.get("name"),
+                "category": _p.get("category"),
+                "description": (_desc[:120] + "…") if len(_desc) > 120 else _desc,
+                "price": _p.get("price"),
+                "stock": _p.get("stock"),
+                "in_stock": _p.get("in_stock"),
+            })
+
+        # Los combos van PRIMERO (son el plato fuerte del catalogo).
         return {
-            "combos": combos,
-            "products": products,
+            "combos": _compact_combos,
+            "products": _compact_products,
             "total": len(products),
             "query": query,
         }
