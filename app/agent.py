@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from difflib import SequenceMatcher
 from typing import Any, Optional
 
@@ -729,6 +730,110 @@ _ADDRESS_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _ADDRESS_MIN_WORDS = 2
+
+
+# ---------------------------------------------------------------------------
+# Asesoría de ACEITE: si el cliente pide "aceite" sin viscosidad, se pregunta
+# antes de listar o agregar (evita vender 20W-50 mineral a quien necesita
+# 15W-40 semisintético).
+# ---------------------------------------------------------------------------
+_OIL_REQUEST_RE = re.compile(r"\baceites?\b", re.IGNORECASE)
+_VISCOSITY_RE = re.compile(r"\b\d{1,2}\s*w\s*-?\s*\d{2}\b", re.IGNORECASE)
+_OIL_ADVICE_CACHE: dict[str, float] = {}
+_OIL_ADVICE_TTL = 1800  # 30 min
+
+
+def _catalog_viscosities(conversation_id: str | None) -> list[str]:
+    """Viscosidades reales del catalogo cacheado (p.ej. 15W-40, 20W-50)."""
+    found = []
+    for _p in get_catalog_products(conversation_id):
+        _name = str(_p.get("name") or "")
+        for _m in _VISCOSITY_RE.finditer(_name):
+            _v = re.sub(r"\s+", "", _m.group(0)).upper()
+            if _v not in found:
+                found.append(_v)
+    return found
+
+
+def _oil_advice_shortcut(message: str | None, conversation_id: str | None) -> dict | None:
+    """Pregunta la viscosidad cuando el cliente pide aceite sin especificarla.
+    Devuelve None si no aplica (ya la dio, ya se preguntó, o no es aceite)."""
+    text = (message or "").strip()
+    if not text or _VISCOSITY_RE.search(text):
+        return None
+    if not _OIL_REQUEST_RE.search(_strip_accent(text)):
+        return None
+    # "filtro de aceite" / "cambio de aceite" no son una compra de aceite.
+    if re.search(r"(filtro|cambio)\s+de\s+aceite", _strip_accent(text).lower()):
+        return None
+
+    _last = _OIL_ADVICE_CACHE.get(conversation_id or "")
+    if _last and (time.time() - _last) < _OIL_ADVICE_TTL:
+        return None  # ya se preguntó: no se repite
+
+    _vis = _catalog_viscosities(conversation_id)
+    _options = " / ".join(_vis) if _vis else "15W-40 (semisintético) / 20W-50 (mineral)"
+    _OIL_ADVICE_CACHE[conversation_id or ""] = time.time()
+
+    return _shortcut_response(
+        "¿Qué viscosidad necesita tu motor? Tenemos " + _options + ". "
+        "Dime cuál usas (y, si quieres, el modelo de tu vehículo) y te digo el precio exacto.",
+        conversation_id,
+    )
+
+
+_FILTER_REQUEST_RE = re.compile(r"\bfiltros?\b", re.IGNORECASE)
+
+
+async def _filter_shortcut(
+    message: str | None,
+    conversation_id: str | None,
+    tenant_id: str | None = None,
+    http_client: Any = None,
+) -> dict | None:
+    """Si el cliente pide un FILTRO (y no aceite), muestra los filtros reales del
+    catalogo. Evita que el LLM, con el contexto de una asesoria de aceite
+    reciente, responda con aceites."""
+    text = (message or "").strip()
+    if not text:
+        return None
+    if not _FILTER_REQUEST_RE.search(text):
+        return None
+    # "filtro de aceite" es un pedido de FILTRO; solo se descarta si habla de
+    # aceite SIN mencionar filtro ("quiero aceite").
+    if re.search(r"\baceites?\b", _strip_accent(text)) and not _FILTER_REQUEST_RE.search(text):
+        return None
+
+    filters = [
+        p for p in get_catalog_products(conversation_id)
+        if "filtro" in _strip_accent(str(p.get("name") or "")).lower()
+    ]
+    if not filters and tenant_id and http_client is not None:
+        # Sin catalogo cacheado (el cliente no llego por el listado): se busca.
+        try:
+            _res = await _search_catalog(tenant_id, {"query_text": "filtro"}, http_client, conversation_id)
+            _prods = (_res or {}).get("products") or []
+            store_catalog_products(conversation_id, tenant_id, _prods)
+            store_catalog_combos(conversation_id, tenant_id, (_res or {}).get("combos") or [])
+        except Exception:
+            return None
+        filters = [
+            p for p in get_catalog_products(conversation_id)
+            if "filtro" in _strip_accent(str(p.get("name") or "")).lower()
+        ]
+    if not filters:
+        return None
+
+    lines = ["🛍️ *Filtros disponibles:*"]
+    for i, _p in enumerate(filters[:10], 1):
+        _stock = int(_p.get("stock") or 0)
+        lines.append(
+            f"{i}️⃣ {_p.get('name')} — ${_as_float(_p.get('price'), 0):.2f}"
+            + ("" if _stock > 0 else " (agotado)")
+        )
+    lines.append("\nDime el número y para qué vehículo es, y lo agrego al carrito.")
+
+    return _shortcut_response("\n".join(lines), conversation_id)
 
 
 def _looks_like_question(text: str | None) -> bool:
@@ -4353,6 +4458,30 @@ def _dedupe_duplicate_add_to_cart(valid_calls: list[dict]) -> list[dict]:
     return deduped
 
 
+def _product_kind_mismatch(args: dict[str, Any], message: str | None) -> bool:
+    """Evita agregar ACEITE cuando el cliente pidio FILTRO (y viceversa).
+    Caso real: tras asesorar por viscosidad, un 'filtro de aceite' del cliente
+    terminaba agregando 4 litros de aceite."""
+    text = _strip_accent(message or "").lower()
+    if not text:
+        return False
+
+    _wants_filter = bool(re.search(r"\bfiltros?\b", text)) and not re.search(r"\baceites?\b", text)
+    _wants_oil = bool(re.search(r"\baceites?\b", text)) and not re.search(r"\bfiltros?\b", text)
+    if not (_wants_filter or _wants_oil):
+        return False
+
+    name = _strip_accent(str(args.get("product_name") or "")).lower()
+    is_oil = "aceite" in name
+    is_filter = "filtro" in name
+
+    if _wants_filter and is_oil and not is_filter:
+        return True
+    if _wants_oil and is_filter and not is_oil:
+        return True
+    return False
+
+
 def _add_to_cart_args_valid(conversation_id: str | None, args: dict[str, Any]) -> bool:
     """True si un add_to_cart usa un product_id y un price que provienen de los
     resultados REALES de search_catalog en esta conversación.
@@ -5265,10 +5394,11 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "= TODOS los ítems listados ×1); mapea nombres parciales al producto listado "
         "('ventilador' → Ventilador de Pie). Termina con el resumen del carrito y la pregunta "
         "'¿Deseas agregar algo más o procedemos a procesar el pedido?'.\n"
-        "- COMBOS: si el cliente pide un combo, usa SIEMPRE su ítem con PRECIO FIJO "
-        "(combo_id + selected_filter_product_id); NUNCA lo armes sumando productos. Si falta "
-        "el filtro, PREGUNTA el modelo; cuando el cliente lo dice ('aveo', 'spark'), LLAMA "
-        "add_to_cart EN ESE TURNO con combo_id + el filtro compatible: no vuelvas a listar.\n"
+        "- ACEITE: si pide 'aceite' sin viscosidad (15W-40, 20W-50...), PREGUNTA cuál antes de "
+        "listar; nunca asumas.\n"
+        "- COMBOS: usa SIEMPRE el ítem combo con PRECIO FIJO (combo_id + selected_filter_product_id); "
+        "nunca lo armes sumando. Si falta el filtro, pregunta el modelo y agrega en ese turno; "
+        "no vuelvas a listar.\n"
         "- CONTINUIDAD DE SERVICIO (AGENDA): mantén el servicio si el cliente responde a "
         "una lista de horarios que ACABAS de mostrar. EJEMPLO OBLIGATORIO: si acabas de "
         "mostrar los horarios de 'Limpieza Dental' para el 18 y el cliente dice 'y el 19 a "
@@ -6524,6 +6654,24 @@ async def _process_impl(
             )
             return cleared
 
+    # FILTROS vs ACEITE: un pedido de filtro no debe caer en la asesoria de aceite.
+    if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):
+        _flt = await _filter_shortcut(message, conversation_id, tenant_id, http_client)
+        if _flt is not None:
+            logger.info("AHORRO_TOKEN route=filter_list conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
+            return _flt
+
+    # ASESORÍA DE ACEITE: si pide "aceite" sin viscosidad, se pregunta antes de
+    # listar (evita vender el aceite equivocado). Solo retail/hybrid.
+    if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):
+        _oil = _oil_advice_shortcut(message, conversation_id)
+        if _oil is not None:
+            logger.info(
+                "AHORRO_TOKEN route=oil_advice conv=%s tenant=%s sin_LLM=True",
+                conversation_id, tenant_id,
+            )
+            return _oil
+
     # Checkout Trigger (persistencia del carrito): si el cliente tiene ítems en
     # el carrito y confirma el cierre ("confirmar", "proceder", "finalizar",
     # "listo"), checkout_order se ejecuta DIRECTO sin LLM — nunca se relista el
@@ -7034,6 +7182,13 @@ async def _process_impl(
                 logger.warning(
                     "BOOKING-GUARD: tool de venta '%s' con reserva pendiente. Rechazada. args=%r",
                     name, args,
+                )
+                flow_guard_rejected = True
+                continue
+            if name == "add_to_cart" and _product_kind_mismatch(args, message):
+                logger.warning(
+                    "PRODUCT-GUARD: add_to_cart de %r con mensaje de %s. Rechazado.",
+                    args.get("product_name"), "filtro" if re.search(r"\bfiltros?\b", (message or "").lower()) else "aceite",
                 )
                 flow_guard_rejected = True
                 continue
