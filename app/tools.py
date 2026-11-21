@@ -2100,21 +2100,20 @@ async def _search_catalog(
         # cacheados para add_to_cart).
         _compact_combos = []
         for _c in combos:
-            _labels = []
-            for _f in (_c.get("compatible_filters") or []):
-                _label = _f.get("sku") or _f.get("name") or "?"
-                if _f.get("vehicle_notes"):
-                    _label = f"{_label} ({_f['vehicle_notes']})"
-                _labels.append(_label)
+            # Solo los SKU (sin las notas de vehiculos): el detalle completo
+            # queda en el cache y el LLM lo pide si hace falta.
+            _skus = [
+                (_f.get("sku") or _f.get("name") or "?")
+                for _f in (_c.get("compatible_filters") or [])
+            ]
             _compact_combos.append({
                 "combo_id": _c.get("combo_id"),
                 "name": _c.get("name"),
                 "price": _c.get("price"),
                 "wholesale_price": _c.get("wholesale_price"),
                 "wholesale_min_qty": _c.get("wholesale_min_qty"),
-                "includes": _c.get("includes"),
                 "available": _c.get("available"),
-                "filters": _labels,
+                "filters": _skus,
             })
 
         _compact_products = []
@@ -2124,8 +2123,7 @@ async def _search_catalog(
                 "id": _p.get("id"),
                 "sku": _p.get("sku"),
                 "name": _p.get("name"),
-                "category": _p.get("category"),
-                "description": (_desc[:120] + "…") if len(_desc) > 120 else _desc,
+                "description": (_desc[:60] + "…") if len(_desc) > 60 else _desc,
                 "price": _p.get("price"),
                 "stock": _p.get("stock"),
                 "in_stock": _p.get("in_stock"),

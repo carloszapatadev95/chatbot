@@ -2368,7 +2368,8 @@ _OPTION_SELECT_RE = re.compile(
     # forma A: cantidad + ("opción N" | "de la N"/"de la opción N")
     # `un\w{0,6}` (no `unidades?`): los clientes escriben con errores de tipeo
 # ("4 unadades de la opcion 1") y la cantidad se perdia (tomaba 1).
-    r"(?:\b(?P<qty>\d{1,2})\s*(?:un\w{0,6}\s+)?(?:de\s+|del\s+|de la\s+|de las\s+)?)"
+    # ...(unidad|producto|palabra suelta)?  "2 aceites de la opcion 2" -> qty 2
+    r"(?:\b(?P<qty>\d{1,2})\s*(?:(?:un\w{0,6}|[a-zá-úñ]{3,12})\s+)?(?:de\s+|del\s+|de la\s+|de las\s+)?)"
     r"(?:\bopci[oó]n(?:es)?\s*[:#.\-]?\s*(?P<op_opt>\d{1,2})|\b(?:la|el)\s*(?P<la_opt>\d{1,2}))"
     r"|"
     # forma C: CANTIDAD DESPUÉS de la opción — "opción 1 dos unidades",
