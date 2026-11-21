@@ -886,17 +886,42 @@ def _address_from_reply(message: str | None) -> str | None:
     return clean
 
 
-def _delivery_fee_for(tenant_config: dict | None, delivery: str, subtotal: float) -> float:
+def _norm_text(text: str | None) -> str:
+    t = (text or "").lower().strip()
+    for _a, _b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u")):
+        t = t.replace(_a, _b)
+    return t
+
+
+def _delivery_fee_for(
+    tenant_config: dict | None,
+    delivery: str,
+    subtotal: float,
+    address: str | None = None,
+) -> float:
     """Costo de envio informativo (USD). Solo DELIVERY; retiro en tienda = 0.
     El backend lo recalcula siempre: esto es solo para avisar al cliente."""
     if (delivery or "").upper() != "HOME":
         return 0.0
     cfg = tenant_config or {}
+
+    free_from = cfg.get("free_delivery_from")
+    if free_from is not None and free_from > 0 and subtotal >= float(free_from):
+        return 0.0
+
+    # Zona por palabras clave de la direccion (igual que el backend).
+    zones = cfg.get("delivery_zones") or []
+    if address and zones:
+        _addr = _norm_text(address)
+        for _z in zones:
+            _kws = str(_z.get("keywords") or "")
+            for _kw in _kws.replace(";", ",").split(","):
+                _kw = _norm_text(_kw)
+                if _kw and _kw in _addr:
+                    return round(float(_z.get("fee") or 0), 2)
+
     fee = float(cfg.get("delivery_fee") or 0)
     if fee <= 0:
-        return 0.0
-    free_from = cfg.get("free_delivery_from")
-    if free_from is not None and subtotal >= float(free_from):
         return 0.0
     return round(fee, 2)
 
@@ -2263,7 +2288,7 @@ async def _try_checkout_confirmation(
     total = cart_total(cart)
     # Envio informativo (el backend manda). Solo se muestra si el cliente pidió
     # domicilio y el negocio tiene tarifa configurada.
-    fee = _delivery_fee_for(tenant_config, delivery, total)
+    fee = _delivery_fee_for(tenant_config, delivery, total, address)
     logger.info(
         "Checkout fee: delivery=%s fee=%s cfg_fee=%s",
         delivery, fee, (tenant_config or {}).get("delivery_fee"),
