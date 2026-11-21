@@ -923,7 +923,13 @@ def add_to_cart_cache(
         return get_cart_cache(conversation_id)
 
     for existing in entry["items"]:
-        if not existing.get("combo_id") and existing.get("product_id") == product_id and existing.get("notes") == notes:
+        # `notes` se compara normalizado: los items hidratados del backend no
+        # traen la clave (None) y un "" no igualaba -> se duplicaban en 2 lineas.
+        if (
+            not existing.get("combo_id")
+            and existing.get("product_id") == product_id
+            and (existing.get("notes") or "") == notes
+        ):
             existing["quantity"] += quantity
             break
     else:

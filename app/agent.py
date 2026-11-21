@@ -5419,6 +5419,7 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "= TODOS los ítems listados ×1); mapea nombres parciales al producto listado "
         "('ventilador' → Ventilador de Pie). Termina con el resumen del carrito y la pregunta "
         "'¿Deseas agregar algo más o procedemos a procesar el pedido?'.\n"
+        "- CATALOGO: si pide 'que venden', LLAMA search_catalog; nunca reutilices el listado anterior.\n"
         "- ACEITE: si pide 'aceite' sin viscosidad (15W-40, 20W-50...), PREGUNTA cuál antes de "
         "listar; nunca asumas.\n"
         "- COMBOS: usa SIEMPRE el ítem combo con PRECIO FIJO (combo_id + selected_filter_product_id); "
