@@ -25,6 +25,7 @@ from .tools import (
     get_cart_cache,
     remove_from_cart_cache,
     add_to_cart_cache,
+    combo_unit_price,
     find_catalog_combo,
     get_catalog_combos,
     get_catalog_products,
@@ -2220,6 +2221,8 @@ async def _try_checkout_confirmation(
             "customer_name": name,
             "delivery_address": (address if delivery == "HOME" else "PICKUP"),
             "payment_method": payment,
+            # Factura: el cliente la pidió explícitamente -> IVA (16%).
+            "with_invoice": bool(re.search(r"\bfactura\b", message or "", re.IGNORECASE)),
         },
         tenant_id,
         http_client,
@@ -3937,6 +3940,18 @@ def _line_total(price: Any, quantity: Any) -> float:
         return 0.0
 
 
+def _stem_word(w: str) -> str:
+    """Normaliza plural simple para comparar nombres ('combos' -> 'combo')."""
+    return w[:-1] if len(w) > 3 and w.endswith("s") else w
+
+
+def _has_token_sequence(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+
+    return any(haystack[i:i + len(needle)] == needle for i in range(len(haystack) - len(needle) + 1))
+
+
 def _direct_cart_reply(cart: dict | None, conversation_id: str | None = None) -> dict:
     """Respuesta canonica del atajo de carrito (resumen + pregunta de cierre)."""
     items = (cart or {}).get("items") or []
@@ -3997,35 +4012,55 @@ async def _try_direct_cart_selection(
 
     # COMBOS: el nombre de un combo NO debe mapear al producto base
     # ("combo motos 4t" -> el aceite suelto de $10 en vez del combo de $17).
-    # Si el combo no necesita filtro, se agrega directo; si lo necesita, que el
-    # LLM pregunte el modelo y llame add_to_cart con combo_id.
+    # Si el mensaje ya identifica el filtro (por SKU o nombre), se agrega
+    # directo; si no, que el LLM pregunte el modelo y llame add_to_cart.
     _norm_msg = _strip_accent(message).lower()
+    _msg_stems = [_stem_word(t) for t in re.findall(r"[a-zá-úñ0-9]+", _norm_msg)]
     for _combo in get_catalog_combos(conversation_id):
         _name = _strip_accent(str(_combo.get("name") or "")).lower().strip()
-        if _name and _name in _norm_msg:
-            if not (_combo.get("compatible_filters") or []):
-                _qty = _qty_from_tokens(re.findall(r"[a-z0-9]+", _norm_msg), 0) or 1
-                _cart = add_to_cart_cache(conversation_id, tenant_id, {
-                    "kind": "combo",
-                    "combo_id": _combo.get("combo_id"),
-                    "selected_filter_product_id": None,
-                    "product_id": None,
-                    "product_name": _combo.get("name"),
-                    "quantity": _qty,
-                    "price": _combo.get("price"),
-                    "notes": "",
-                    "components": [{
-                        "product_id": _combo.get("base_product_id"),
-                        "quantity": _as_int(_combo.get("base_quantity"), 1) * _qty,
-                    }],
-                }) or {"items": []}
-                logger.info(
-                    "Direct cart selection: combo sin filtros '%s' x%s",
-                    _combo.get("name"), _qty,
-                )
-                return _direct_cart_reply(_cart, conversation_id)
+        _name_stems = [_stem_word(t) for t in re.findall(r"[a-zá-úñ0-9]+", _name)]
+        if not (_name_stems and _has_token_sequence(_msg_stems, _name_stems)):
+            continue
+
+        _filtros = _combo.get("compatible_filters") or []
+        _chosen = None
+        for _f in _filtros:
+            _sku = _strip_accent(str(_f.get("sku") or "")).lower()
+            _fnorm = _strip_accent(str(_f.get("name") or "")).lower()
+            if (_sku and len(_sku) >= 4 and _sku in _norm_msg) or (_fnorm and _fnorm in _norm_msg):
+                _chosen = _f
+                break
+
+        if _filtros and not _chosen:
             logger.info("Direct cart selection: combo con filtros '%s' -> LLM", _combo.get("name"))
             return None
+
+        _m = re.search(r"(\d{1,2})\s*combos?", _norm_msg)
+        _qty = int(_m.group(1)) if _m else 1
+        _base_qty = _as_int(_combo.get("base_quantity"), 1)
+
+        _components = [{"product_id": _combo.get("base_product_id"), "quantity": _base_qty * _qty}]
+        if _chosen:
+            _components.append({"product_id": _chosen.get("product_id"), "quantity": _qty})
+
+        _cart = add_to_cart_cache(conversation_id, tenant_id, {
+            "kind": "combo",
+            "combo_id": _combo.get("combo_id"),
+            "selected_filter_product_id": _chosen.get("product_id") if _chosen else None,
+            "product_id": None,
+            "product_name": _combo.get("name") + (
+                " (" + (_chosen.get("sku") or _chosen.get("name")) + ")" if _chosen else ""
+            ),
+            "quantity": _qty,
+            "price": combo_unit_price(_combo, _qty),
+            "notes": "",
+            "components": _components,
+        }) or {"items": []}
+        logger.info(
+            "Direct cart selection: combo '%s' x%s filtro=%s",
+            _combo.get("name"), _qty, _chosen.get("sku") if _chosen else None,
+        )
+        return _direct_cart_reply(_cart, conversation_id)
 
     resolved = _resolve_cart_selection(message, catalog)
     if not resolved:

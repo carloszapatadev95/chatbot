@@ -328,6 +328,13 @@ TOOLS_SCHEMA: list[dict] = [
                             "enum": ["PAGO_MOVIL", "ZELLE", "EFECTIVO"],
                             "description": "Método de pago: PAGO_MOVIL, ZELLE o EFECTIVO.",
                         },
+                        "with_invoice": {
+                            "type": "boolean",
+                            "description": (
+                                "true SOLO si el cliente pide FACTURA: agrega el IVA (16%) al "
+                                "total. Por defecto false (sin factura)."
+                            ),
+                        },
                     },
                     "required": ["customer_name", "delivery_address", "payment_method"],
                 },
@@ -1053,6 +1060,20 @@ def get_catalog_combos(conversation_id: str | None) -> list[dict]:
     if not entry:
         return []
     return entry.get("combos") or []
+
+
+def combo_unit_price(combo: dict, qty: int) -> float:
+    """Precio unitario del combo según cantidad (tarifa mayor si aplica).
+    El backend lo recalcula igual: esto es solo para que el carrito lo muestre."""
+    ws = combo.get("wholesale_price")
+    if ws is not None:
+        try:
+            if qty >= _as_int(combo.get("wholesale_min_qty"), 6):
+                return _as_float(ws, 0.0)
+        except (TypeError, ValueError):
+            pass
+
+    return _as_float(combo.get("price"), 0.0)
 
 
 def find_catalog_combo(conversation_id: str | None, combo_id: str) -> dict | None:
@@ -2125,7 +2146,7 @@ def _add_to_cart(
                 "product_id": None,
                 "product_name": str(combo.get("name") or "Combo"),
                 "quantity": qty,
-                "price": _as_float(combo.get("price"), 0.0),
+                "price": combo_unit_price(combo, qty),
                 "notes": "",
                 "components": [{
                     "product_id": combo.get("base_product_id"),
@@ -2178,7 +2199,7 @@ def _add_to_cart(
             "product_id": None,
             "product_name": f"{combo.get('name')} ({label})",
             "quantity": qty,
-            "price": _as_float(combo.get("price"), 0.0),
+            "price": combo_unit_price(combo, qty),
             "notes": "",
             "components": [
                 {"product_id": base_id, "quantity": base_qty * qty},
@@ -2244,6 +2265,8 @@ async def _checkout_order(
         "customer_name": str(args.get("customer_name") or "").strip(),
         "customer_phone": customer_phone or None,
         "customer_id": customer_id or None,
+        # Factura: agrega IVA (16%) al total. Lo calcula el backend.
+        "with_invoice": bool(args.get("with_invoice")),
         "delivery_address": delivery_address,
         "fulfillment_type": fulfillment_type,
         "payment_method": payment_method,
