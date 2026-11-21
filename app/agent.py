@@ -837,6 +837,42 @@ async def _filter_shortcut(
     return _shortcut_response("\n".join(lines), conversation_id)
 
 
+_COMBO_REQUEST_RE = re.compile(r"\bcombos?\b", re.IGNORECASE)
+
+
+def _combo_list_shortcut(message: str | None, conversation_id: str | None) -> dict | None:
+    """Lista los combos disponibles cuando el cliente pregunta por ellos.
+    Sin numeros: los indices del carrito son SOLO de productos, y numerar los
+    combos aca los mezclaria con la lista de productos del turno siguiente."""
+    text = (message or "").strip()
+    if not text or not _COMBO_REQUEST_RE.search(_strip_accent(text)):
+        return None
+    # Si el cliente pide/agrega un combo, que lo ejecute el matcher por nombre
+    # (esta lista es solo para "¿tienen combos?").
+    if re.match(r"^\s*(?:quiero|agrega|agregar|dame|llévate|lleva|anota|pon)\b", _strip_accent(text)):
+        return None
+
+    combos = get_catalog_combos(conversation_id)
+    if not combos:
+        return None
+
+    lines = ["🛍️ *Combos disponibles:*"]
+    any_ok = False
+    for _c in combos:
+        if not _c.get("available"):
+            continue
+        any_ok = True
+        lines.append(f"• {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+    if not any_ok:
+        return _shortcut_response(
+            "Ahora mismo no tenemos combos disponibles. Puedo armarte el pedido con productos individuales.",
+            conversation_id,
+        )
+
+    lines.append("\nDime el nombre del combo y lo agregamos a tu carrito.")
+    return _shortcut_response("\n".join(lines), conversation_id)
+
+
 def _looks_like_question(text: str | None) -> bool:
     t = (text or "").strip().lower()
     if "?" in t or "¿" in t:
@@ -4148,12 +4184,37 @@ async def _try_direct_cart_selection(
     # directo; si no, que el LLM pregunte el modelo y llame add_to_cart.
     _norm_msg = _strip_accent(message).lower()
     _msg_stems = [_stem_word(t) for t in re.findall(r"[a-zá-úñ0-9]+", _norm_msg)]
+    _best_combo = None
+    _best_match_len = 0
+    _ambiguous = False
     for _combo in get_catalog_combos(conversation_id):
         _name = _strip_accent(str(_combo.get("name") or "")).lower().strip()
         _name_stems = [_stem_word(t) for t in re.findall(r"[a-zá-úñ0-9]+", _name)]
-        if not (_name_stems and _has_token_sequence(_msg_stems, _name_stems)):
+        # Coincidencia PARCIAL: el cliente dice 'el combo motos', no el nombre
+        # completo. Se busca el prefijo mas largo del nombre (2-3 tokens).
+        _matched = 0
+        for _k in (3, 2):
+            if _k <= len(_name_stems) and _has_token_sequence(_msg_stems, _name_stems[:_k]):
+                _matched = _k
+                break
+        if not _matched:
             continue
+        if _matched < _best_match_len:
+            continue
+        if _matched == _best_match_len and _best_combo is not None:
+            _ambiguous = True
+            continue
+        _best_match_len = _matched
+        _best_combo = _combo
+        _ambiguous = False
+        continue
 
+    # Si hubo empate (dos combos con el mismo prefijo), que el LLM aclare.
+    if _ambiguous:
+        return None
+
+    _combo = _best_combo
+    for _combo in ([_combo] if _combo else []):
         _filtros = _combo.get("compatible_filters") or []
         _chosen = None
         for _f in _filtros:
@@ -6709,6 +6770,14 @@ async def _process_impl(
                 tenant_id, conversation_id,
             )
             return cleared
+
+    # COMBOS: el cliente pregunta por ellos -> se listan sin numerar (los
+    # indices del carrito son solo de productos).
+    if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):
+        _cb = _combo_list_shortcut(message, conversation_id)
+        if _cb is not None:
+            logger.info("AHORRO_TOKEN route=combo_list conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
+            return _cb
 
     # FILTROS vs ACEITE: un pedido de filtro no debe caer en la asesoria de aceite.
     if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):

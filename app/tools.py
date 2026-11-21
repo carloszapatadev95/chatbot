@@ -2209,8 +2209,11 @@ async def _search_catalog(
 
         store_catalog_display(conversation_id, tenant_id, _full_items)
 
+        # Los combos NO se mandan al LLM en el listado general: si los ve, los
+        # mezcla con los productos y la numeracion se rompe. Se consultan por
+        # el atajo determinista (_combo_list_shortcut) cuando el cliente los pide.
         return {
-            "combos": _compact_combos,
+            "combos": [],
             "products": _compact_products,
             "items": _items_compact,
             "total": len(products),
