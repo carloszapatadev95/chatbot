@@ -2115,13 +2115,29 @@ def _add_to_cart(
             }
 
         filtros = combo.get("compatible_filters") or []
+        # Un combo SIN filtros (pack de aceite) no los pide.
         if not filtros:
+            base_qty = _as_int(combo.get("base_quantity"), 1)
+            item = {
+                "kind": "combo",
+                "combo_id": str(combo.get("combo_id")),
+                "selected_filter_product_id": None,
+                "product_id": None,
+                "product_name": str(combo.get("name") or "Combo"),
+                "quantity": qty,
+                "price": _as_float(combo.get("price"), 0.0),
+                "notes": "",
+                "components": [{
+                    "product_id": combo.get("base_product_id"),
+                    "quantity": base_qty * qty,
+                }],
+            }
+            cart = add_to_cart_cache(conversation_id, tenant_id, item) or {"items": [], "ts": _now_ts()}
             return {
-                "done": False,
-                "error": {
-                    "code": "combo_unavailable",
-                    "detail": f"El {combo.get('name')} no tiene filtros con stock ahora mismo.",
-                },
+                "added": item,
+                "cart": cart or {"items": []},
+                "total": cart_total(cart or {}),
+                "items_count": len((cart or {}).get("items") or []),
             }
 
         fid = str(args.get("selected_filter_product_id") or "").strip()

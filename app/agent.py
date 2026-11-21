@@ -24,7 +24,9 @@ from .tools import (
     get_cached_services,
     get_cart_cache,
     remove_from_cart_cache,
+    add_to_cart_cache,
     find_catalog_combo,
+    get_catalog_combos,
     get_catalog_products,
     get_checkout_state,
     get_stored_slots,
@@ -3935,6 +3937,32 @@ def _line_total(price: Any, quantity: Any) -> float:
         return 0.0
 
 
+def _direct_cart_reply(cart: dict | None, conversation_id: str | None = None) -> dict:
+    """Respuesta canonica del atajo de carrito (resumen + pregunta de cierre)."""
+    items = (cart or {}).get("items") or []
+    lines = "\n".join(
+        f"• {it.get('name')} × {it.get('quantity')} — $"
+        f"{_line_total(it.get('price'), it.get('quantity')):.2f}"
+        for it in items
+    )
+    total = cart_total(cart)
+    return {
+        "reply": (
+            f"¡Listo! Agregué a tu carrito:\n{lines}\n\n"
+            f"Total: ${total:.2f}.\n"
+            f"¿Deseas agregar algo más o procedemos a procesar el pedido?"
+        ),
+        "tool_calls": [],
+        "assistant_embedding": None,
+        "conversation_id": conversation_id,
+        "urgency_level": "NORMAL",
+        "empty_response": False,
+        "order_completed": False,
+        "booking_success": False,
+        "reminder_action": None,
+    }
+
+
 async def _try_direct_cart_selection(
     message: str,
     tenant_id: str,
@@ -3966,6 +3994,38 @@ async def _try_direct_cart_selection(
             conversation_id,
         )
         return None
+
+    # COMBOS: el nombre de un combo NO debe mapear al producto base
+    # ("combo motos 4t" -> el aceite suelto de $10 en vez del combo de $17).
+    # Si el combo no necesita filtro, se agrega directo; si lo necesita, que el
+    # LLM pregunte el modelo y llame add_to_cart con combo_id.
+    _norm_msg = _strip_accent(message).lower()
+    for _combo in get_catalog_combos(conversation_id):
+        _name = _strip_accent(str(_combo.get("name") or "")).lower().strip()
+        if _name and _name in _norm_msg:
+            if not (_combo.get("compatible_filters") or []):
+                _qty = _qty_from_tokens(re.findall(r"[a-z0-9]+", _norm_msg), 0) or 1
+                _cart = add_to_cart_cache(conversation_id, tenant_id, {
+                    "kind": "combo",
+                    "combo_id": _combo.get("combo_id"),
+                    "selected_filter_product_id": None,
+                    "product_id": None,
+                    "product_name": _combo.get("name"),
+                    "quantity": _qty,
+                    "price": _combo.get("price"),
+                    "notes": "",
+                    "components": [{
+                        "product_id": _combo.get("base_product_id"),
+                        "quantity": _as_int(_combo.get("base_quantity"), 1) * _qty,
+                    }],
+                }) or {"items": []}
+                logger.info(
+                    "Direct cart selection: combo sin filtros '%s' x%s",
+                    _combo.get("name"), _qty,
+                )
+                return _direct_cart_reply(_cart, conversation_id)
+            logger.info("Direct cart selection: combo con filtros '%s' -> LLM", _combo.get("name"))
+            return None
 
     resolved = _resolve_cart_selection(message, catalog)
     if not resolved:
@@ -4280,13 +4340,14 @@ def _add_to_cart_args_valid(conversation_id: str | None, args: dict[str, Any]) -
                 return False
         except (TypeError, ValueError):
             return False
+        filtros = combo.get("compatible_filters") or []
+        # Combo sin filtros (pack de aceite): no requiere filtro.
+        if not filtros:
+            return True
         filter_id = str(args.get("selected_filter_product_id") or "").strip()
         if not filter_id:
             return False
-        return any(
-            str(f.get("product_id")) == filter_id
-            for f in (combo.get("compatible_filters") or [])
-        )
+        return any(str(f.get("product_id")) == filter_id for f in filtros)
 
     product_id = str(args.get("product_id") or "").strip()
     if not product_id:
