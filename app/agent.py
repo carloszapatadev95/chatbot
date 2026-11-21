@@ -29,6 +29,7 @@ from .tools import (
     combo_unit_price,
     find_catalog_combo,
     get_catalog_combos,
+    get_catalog_display,
     get_catalog_products,
     get_checkout_state,
     get_stored_slots,
@@ -2836,7 +2837,7 @@ def _looks_like_cart_selection(message: str | None, conversation_id: str | None)
     cacheado (número de opción, ambos/todos o afirmación + nombre). Se usa para
     que el flujo de CHECKOUT (que pide nombre/pago) no secuestre un mensaje de
     selección cuando ya hay estado de checkout acumulado."""
-    catalog = get_catalog_products(conversation_id)
+    catalog = get_catalog_display(conversation_id) or get_catalog_products(conversation_id)
     if not catalog:
         return False
     return _resolve_cart_selection(message, catalog) is not None
@@ -4133,7 +4134,7 @@ async def _try_direct_cart_selection(
     Devuelve None si no aplica (no hay selección clara, no hay catálogo
     cacheado o algún índice está fuera de rango: el LLM procesa); en otro caso
     devuelve la respuesta final completa (igual que process())."""
-    catalog = get_catalog_products(conversation_id)
+    catalog = get_catalog_display(conversation_id) or get_catalog_products(conversation_id)
     if not catalog:
         logger.info(
             "Direct cart selection: no catalog cached for conv=%s -> LLM",
@@ -4214,6 +4215,34 @@ async def _try_direct_cart_selection(
 
     trace: list[dict] = []
     for qty, product in resolved:
+        # COMBO: si tiene un solo filtro compatible se agrega directo; si tiene
+        # varios, que el LLM pregunte el modelo (no se adivina).
+        if product.get("kind") == "combo" or product.get("combo_id"):
+            _filters = product.get("filters") or []
+            if len(_filters) > 1:
+                logger.info("Direct cart selection: combo '%s' con %d filtros -> LLM", product.get("name"), len(_filters))
+                return None
+            _fid = _filters[0].get("product_id") if _filters else None
+            logger.info(
+                "Direct cart selection: add_to_cart combo_id=%s filtro=%s qty=%d",
+                product.get("combo_id"), _fid, qty,
+            )
+            tool_result = await execute_tool(
+                "add_to_cart",
+                {
+                    "combo_id": product.get("combo_id"),
+                    "selected_filter_product_id": _fid,
+                    "quantity": qty,
+                },
+                tenant_id,
+                http_client,
+                conversation_id=conversation_id,
+            )
+            if tool_result.get("error") or not (isinstance(tool_result.get("result") or {}, dict) and (tool_result.get("result") or {}).get("cart")):
+                logger.warning("Direct cart selection: add_to_cart combo fallo -> LLM")
+                return None
+            continue
+
         product_id = str(product.get("id") or product.get("product_id") or "").strip()
         product_name = str(product.get("name") or product.get("product_name") or "Producto")
         try:
@@ -5419,7 +5448,8 @@ def _PROMPT_HYBRID(name: str, tone: str, catalog_landing_url: str | None = None)
         "= TODOS los ítems listados ×1); mapea nombres parciales al producto listado "
         "('ventilador' → Ventilador de Pie). Termina con el resumen del carrito y la pregunta "
         "'¿Deseas agregar algo más o procedemos a procesar el pedido?'.\n"
-        "- CATALOGO: si pide 'que venden', LLAMA search_catalog; nunca reutilices el listado anterior.\n"
+        "- CATALOGO: si pide 'que venden', LLAMA search_catalog; nunca reutilices el anterior. "
+        "Combos solo si el cliente los pide.\n"
         "- ACEITE: si pide 'aceite' sin viscosidad (15W-40, 20W-50...), PREGUNTA cuál antes de "
         "listar; nunca asumas.\n"
         "- COMBOS: usa SIEMPRE el ítem combo con PRECIO FIJO (combo_id + selected_filter_product_id); "

@@ -28,7 +28,7 @@ _EXPECTED = {
     "services": 2481,
     "retail": 5010,
     # 20-nov-2026: +regla de COMBOS (el híbrido vende servicios + tienda).
-    "hybrid": 5820,
+    "hybrid": 5850,
 }
 
 _LIMITS = {

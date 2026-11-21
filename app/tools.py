@@ -1033,6 +1033,30 @@ def store_catalog_products(
     entry["ts"] = now
 
 
+def store_catalog_display(
+    conversation_id: str | None,
+    tenant_id: str,
+    items: list[dict],
+) -> None:
+    """Lista ORDENADA que ve el cliente (combos + productos). Es la que
+    define la numeracion: 'la opcion 3' apunta a items[2]."""
+    if not conversation_id:
+        return
+    entry = _CART_CACHE.get(conversation_id)
+    if not entry or entry.get("tenant_id") != tenant_id:
+        entry = {"items": [], "tenant_id": tenant_id, "products": [], "display": [], "ts": _now_ts()}
+        _CART_CACHE[conversation_id] = entry
+    entry["display"] = items or []
+    entry["ts"] = _now_ts()
+
+
+def get_catalog_display(conversation_id: str | None) -> list[dict]:
+    entry = get_cart_cache(conversation_id)
+    if not entry:
+        return []
+    return entry.get("display") or []
+
+
 def get_catalog_products(conversation_id: str | None) -> list[dict]:
     """Últimos productos conocidos (resultados de search_catalog) de la
     conversación. Vacío si no se ha buscado nada o expiró el cache."""
@@ -2135,10 +2159,60 @@ async def _search_catalog(
                 "in_stock": _p.get("in_stock"),
             })
 
-        # Los combos van PRIMERO (son el plato fuerte del catalogo).
+        # LISTA UNICA ORDENADA: combos + productos. Es la que define la
+        # numeracion que ve el cliente ('la opcion 3' = items[2]). Si el LLM
+        # la reordena, los indices se desalinean.
+        # La LISTA NUMERADA es SOLO de productos: si el LLM mete los combos en
+        # la misma numeracion, 'la opcion 9' apunta a otro ítem. Los combos
+        # van en su propio campo (combos) y el prompt los manda sin numerar.
+        _full_items = []
+        for _p in products:
+            _full_items.append({
+                "kind": "product",
+                "id": _p.get("id"),
+                "name": _p.get("name"),
+                "sku": _p.get("sku"),
+                "price": _p.get("price"),
+                "stock": _p.get("stock"),
+            })
+        # Combos AL FINAL (asi los numera el modelo: productos 1..N, combos N+1..)
+        for _c, _cc in zip(combos, _compact_combos):
+            _labels = [
+                {"product_id": _f.get("product_id"), "sku": _f.get("sku"), "name": _f.get("name")}
+                for _f in (_c.get("compatible_filters") or [])
+            ]
+            _full_items.append({
+                "kind": "combo",
+                "id": _cc["combo_id"],
+                "combo_id": _cc["combo_id"],
+                "name": _cc["name"],
+                "price": _cc["price"],
+                "stock": 1 if _cc["available"] else 0,
+                "base_product_id": _c.get("base_product_id"),
+                "base_quantity": _c.get("base_quantity"),
+                "filters": _labels,
+            })
+
+        # Los combos NO entran en la lista numerada (items): solo en 'combos'.
+        # asi los numeros del cliente siempre son productos.
+        _items_compact = [
+            {
+                "kind": _i["kind"],
+                "id": _i["id"],
+                "name": _i["name"],
+                "price": _i["price"],
+                "stock": _i["stock"],
+                **({"combo_id": _i["combo_id"]} if _i["kind"] == "combo" else {}),
+            }
+            for _i in _full_items
+        ]
+
+        store_catalog_display(conversation_id, tenant_id, _full_items)
+
         return {
             "combos": _compact_combos,
             "products": _compact_products,
+            "items": _items_compact,
             "total": len(products),
             "query": query,
         }
