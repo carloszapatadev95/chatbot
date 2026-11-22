@@ -837,6 +837,75 @@ async def _filter_shortcut(
     return _shortcut_response("\n".join(lines), conversation_id)
 
 
+def _combos_block(conversation_id: str | None) -> str:
+    """Bloque de combos disponibles (sin numeros) para agregar al listado."""
+    combos = [c for c in get_catalog_combos(conversation_id) if c.get("available")]
+    if not combos:
+        return ""
+    lines = ["🛢️ *Combos:*"]
+    for _c in combos:
+        lines.append(f"• {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+    return "\n".join(lines)
+
+
+_CATALOG_QUERY_RE = re.compile(
+    r"(?:que\s+(?:venden|ofrecen|tienen)|que\s+productos|productos\s+que\s+venden|"
+    r"mu[eé]strame\s+(?:el\s+|los\s+)?(?:catalogo|productos)|lista\s+de\s+productos)",
+    re.IGNORECASE,
+)
+
+
+async def _catalog_shortcut(
+    message: str | None,
+    conversation_id: str | None,
+    tenant_id: str | None,
+    http_client: Any = None,
+) -> dict | None:
+    """Listado del catalogo SIN pasar por el LLM: productos numerados desde 1
+    (los indices del carrito son solo de productos) + los combos aparte, sin
+    numeros. Asi el cliente ve los combos y 'la 3' sigue siendo el producto 3."""
+    text = (message or "").strip()
+    if not text or not _CATALOG_QUERY_RE.search(_strip_accent(text)):
+        return None
+
+    products = get_catalog_products(conversation_id)
+    combos = get_catalog_combos(conversation_id)
+
+    if not products and tenant_id and http_client is not None:
+        try:
+            _res = await _search_catalog(tenant_id, {}, http_client, conversation_id)
+            # _search_catalog no cachea productos (lo hace execute_tool): se
+            # hace aca para que el listado y 'la N' compartan la misma lista.
+            store_catalog_products(conversation_id, tenant_id, (_res or {}).get("products") or [])
+        except Exception as e:
+            logger.warning("catalog shortcut: fallo al buscar (%s)", e)
+            return None
+        products = get_catalog_products(conversation_id)
+        combos = get_catalog_combos(conversation_id)
+
+    if not products and not combos:
+        return None
+
+    lines = ["🛍️ *Productos disponibles:*"]
+    for i, _p in enumerate(products[:20], 1):
+        _stock = int(_p.get("stock") or 0)
+        _line = f"{i}️⃣ {_p.get('name')} — ${_as_float(_p.get('price'), 0):.2f}"
+        if _stock <= 0:
+            _line += " (agotado)"
+        lines.append(_line)
+
+    _ok_combos = [c for c in combos if c.get("available")]
+    if _ok_combos:
+        lines.append("")
+        lines.append("🛢️ *Combos:*")
+        for _c in _ok_combos:
+            lines.append(f"• {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+
+    lines.append("")
+    lines.append("Indícame el número o nombre del producto (o del combo) y la cantidad.")
+    return _shortcut_response("\n".join(lines), conversation_id)
+
+
 _COMBO_REQUEST_RE = re.compile(r"\bcombos?\b", re.IGNORECASE)
 
 
@@ -6771,6 +6840,13 @@ async def _process_impl(
             )
             return cleared
 
+    # CATALOGO: listado determinista (productos numerados + combos aparte).
+    if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):
+        _cat = await _catalog_shortcut(message, conversation_id, tenant_id, http_client)
+        if _cat is not None:
+            logger.info("AHORRO_TOKEN route=catalog_list conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
+            return _cat
+
     # COMBOS: el cliente pregunta por ellos -> se listan sin numerar (los
     # indices del carrito son solo de productos).
     if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):
@@ -7763,7 +7839,7 @@ async def process(
         )
 
     try:
-        return await _process_impl(
+        result = await _process_impl(
             message=message,
             tenant_id=tenant_id,
             customer_id=customer_id,
@@ -7776,6 +7852,20 @@ async def process(
             http_client=http_client,
             reminder_appointment_id=reminder_appointment_id,
         )
+
+        # Si el turno fue un listado de catalogo y el modelo no menciono los
+        # combos, se agregan al final (sin numeros: no rompen los indices).
+        if (
+            result
+            and _CATALOG_QUERY_RE.search(_strip_accent(message or ""))
+            and _business_model(config) in ("retail", "hybrid")
+        ):
+            _reply = str(result.get("reply") or "")
+            if "combo" not in _strip_accent(_reply).lower():
+                _block = _combos_block(conversation_id)
+                if _block:
+                    result["reply"] = _reply.rstrip() + "\n\n" + _block
+        return result
     finally:
         if should_persist:
             await persist_conversation_state(
