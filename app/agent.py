@@ -2673,9 +2673,7 @@ def _parse_option_selections(message: str | None) -> list[tuple[int, int]]:
     # "el 1 y el 2", "quiero el 1 y el 2", "la primera y la segunda": el mensaje
     # completo debe ser SOLO números/ordinales (con artículos/verbo inicial).
     m = _NUMERIC_ONLY_SELECT_RE.match(text)
-    if not m:
-        return []
-    for item in _NUMERIC_ITEM_RE.finditer(m.group("items")):
+    for item in (_NUMERIC_ITEM_RE.finditer(m.group("items")) if m else []):
         num = item.group("num")
         if num is not None and num.isdigit():
             try:
@@ -2688,6 +2686,20 @@ def _parse_option_selections(message: str | None) -> list[tuple[int, int]]:
                 continue
         if 1 <= opt <= 99:
             selections.append((1, opt))
+    if selections:
+        return selections
+
+    # "10 carlos" / "10 la azul": numero suelto + nombre (del cliente).
+    # Se descartan las unidades ("4 unidades") para no confundir cantidad con indice.
+    _m = re.match(r"^\s*(\d{1,2})\s+([a-zá-úñ]+)", _strip_accent(text))
+    if _m and _m.group(2) not in {
+        "unidades", "unidad", "litros", "litro", "piezas", "pieza", "packs",
+        "pack", "cajas", "caja", "juegos", "guantes", "aceites", "filtros",
+        "del", "de", "la", "el", "los", "las", "un", "una",
+    }:
+        _n = int(_m.group(1))
+        if 1 <= _n <= 99:
+            return [(1, _n)]
     return selections
 
 
