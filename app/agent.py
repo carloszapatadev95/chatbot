@@ -36,6 +36,7 @@ from .tools import (
     geolub_enabled_for_tenant,
     reset_checkout_field,
     schemas_for_business_model,
+    _search_catalog,
     store_catalog_products,
     store_checkout_state,
     store_last_order_code,
@@ -837,14 +838,18 @@ async def _filter_shortcut(
     return _shortcut_response("\n".join(lines), conversation_id)
 
 
-def _combos_block(conversation_id: str | None) -> str:
-    """Bloque de combos disponibles (sin numeros) para agregar al listado."""
+def _combos_block(conversation_id: str | None, start_index: int = 1) -> str:
+    """Bloque de combos disponibles, numerados desde `start_index`
+    (los productos van 1..N, los combos N+1..). Asi el cliente puede elegir
+    cualquiera de la lista y el atajo determinista lo resuelve igual."""
     combos = [c for c in get_catalog_combos(conversation_id) if c.get("available")]
     if not combos:
         return ""
     lines = ["🛢️ *Combos:*"]
+    _i = start_index
     for _c in combos:
-        lines.append(f"• {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+        lines.append(f"{_i}️⃣ {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+        _i += 1
     return "\n".join(lines)
 
 
@@ -882,27 +887,34 @@ async def _catalog_shortcut(
             return None
         products = get_catalog_products(conversation_id)
         combos = get_catalog_combos(conversation_id)
+        logger.info("catalog shortcut: %d productos, %d combos", len(products), len(combos))
 
     if not products and not combos:
         return None
 
-    lines = ["🛍️ *Productos disponibles:*"]
-    for i, _p in enumerate(products[:20], 1):
+    _ok_combos = [c for c in combos if c.get("available")]
+    lines = []
+    _n = 0
+
+    # COMBOS PRIMERO (campana de Facebook), numerados: 1..N
+    if _ok_combos:
+        lines.append("🛢️ *Combos:*")
+        for _c in _ok_combos:
+            _n += 1
+            lines.append(f"{_n}️⃣ {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+        lines.append("")
+
+    lines.append("🛍️ *Productos:*")
+    for _p in products[:20]:
+        _n += 1
         _stock = int(_p.get("stock") or 0)
-        _line = f"{i}️⃣ {_p.get('name')} — ${_as_float(_p.get('price'), 0):.2f}"
+        _line = f"{_n}️⃣ {_p.get('name')} — ${_as_float(_p.get('price'), 0):.2f}"
         if _stock <= 0:
             _line += " (agotado)"
         lines.append(_line)
 
-    _ok_combos = [c for c in combos if c.get("available")]
-    if _ok_combos:
-        lines.append("")
-        lines.append("🛢️ *Combos:*")
-        for _c in _ok_combos:
-            lines.append(f"• {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
-
     lines.append("")
-    lines.append("Indícame el número o nombre del producto (o del combo) y la cantidad.")
+    lines.append("Indícame el número o nombre (producto o combo) y la cantidad.")
     return _shortcut_response("\n".join(lines), conversation_id)
 
 
@@ -7862,7 +7874,7 @@ async def process(
         ):
             _reply = str(result.get("reply") or "")
             if "combo" not in _strip_accent(_reply).lower():
-                _block = _combos_block(conversation_id)
+                _block = _combos_block(conversation_id, len(get_catalog_products(conversation_id)) + 1)
                 if _block:
                     result["reply"] = _reply.rstrip() + "\n\n" + _block
         return result

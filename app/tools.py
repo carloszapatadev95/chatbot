@@ -2166,16 +2166,7 @@ async def _search_catalog(
         # la misma numeracion, 'la opcion 9' apunta a otro ítem. Los combos
         # van en su propio campo (combos) y el prompt los manda sin numerar.
         _full_items = []
-        for _p in products:
-            _full_items.append({
-                "kind": "product",
-                "id": _p.get("id"),
-                "name": _p.get("name"),
-                "sku": _p.get("sku"),
-                "price": _p.get("price"),
-                "stock": _p.get("stock"),
-            })
-        # Combos AL FINAL (asi los numera el modelo: productos 1..N, combos N+1..)
+        # COMBOS PRIMERO (como en la campana de Facebook) y despues productos.
         for _c, _cc in zip(combos, _compact_combos):
             _labels = [
                 {"product_id": _f.get("product_id"), "sku": _f.get("sku"), "name": _f.get("name")}
@@ -2191,6 +2182,15 @@ async def _search_catalog(
                 "base_product_id": _c.get("base_product_id"),
                 "base_quantity": _c.get("base_quantity"),
                 "filters": _labels,
+            })
+        for _p in products:
+            _full_items.append({
+                "kind": "product",
+                "id": _p.get("id"),
+                "name": _p.get("name"),
+                "sku": _p.get("sku"),
+                "price": _p.get("price"),
+                "stock": _p.get("stock"),
             })
 
         # Los combos NO entran en la lista numerada (items): solo en 'combos'.
