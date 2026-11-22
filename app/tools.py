@@ -2082,6 +2082,9 @@ async def _search_catalog(
 ) -> dict:
     query = str(args.get("query_text") or "").strip()
     params: dict[str, str] = {}
+    # Traer TODO el catalogo (el limite por defecto de 10 dejaba fuera
+    # productos y la lista no coincidia con la base de datos).
+    params["limit"] = "50"
     if query:
         params["q"] = query
     category = args.get("category")
