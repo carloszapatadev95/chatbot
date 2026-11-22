@@ -855,7 +855,8 @@ def _combos_block(conversation_id: str | None, start_index: int = 1) -> str:
 
 _CATALOG_QUERY_RE = re.compile(
     r"(?:que\s+(?:venden|ofrecen|tienen)|que\s+productos|productos\s+que\s+venden|"
-    r"mu[eé]strame\s+(?:el\s+|los\s+)?(?:catalogo|productos)|lista\s+de\s+productos)",
+    r"mu[eé]strame\s+(?:el\s+|los\s+)?(?:catalogo|productos)|lista\s+de\s+productos|"
+    r"(?:m[aá]s\s+)?informaci[oó]n\b|info\b)",
     re.IGNORECASE,
 )
 
@@ -876,7 +877,9 @@ async def _catalog_shortcut(
     products = get_catalog_products(conversation_id)
     combos = get_catalog_combos(conversation_id)
 
-    if not products and tenant_id and http_client is not None:
+    # Siempre se refresca desde la BD: la cache puede tener una lista parcial
+    # (una busqueda filtrada) y el catalogo debe coincidir con la base.
+    if tenant_id and http_client is not None:
         try:
             _res = await _search_catalog(tenant_id, {}, http_client, conversation_id)
             # _search_catalog no cachea productos (lo hace execute_tool): se
