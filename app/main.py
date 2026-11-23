@@ -361,6 +361,41 @@ async def post_chat(
                 (request.tenant_id,),
             )
             config_row = await cur.fetchone()
+
+            # Tenant NUEVO sin configuracion: el panel crea la fila en la BD del
+    # host, pero el agente lee la SUYA. Sin esto, todo tenant recien creado
+    # queda mudo. Se inserta una config por defecto (idempotente) y se lee.
+            if config_row is None:
+                _default_name = "Asistente"
+                try:
+                    _bp = (request.tenant.business_profile or {}) if request.tenant else {}
+                    _default_name = str(_bp.get("business_name") or _default_name)
+                except Exception:
+                    pass
+
+                await cur.execute(
+                    """
+                    INSERT INTO ai_agent_configs
+                        (tenant_id, agent_name, tone, model_name, embedding_model,
+                         temperature, max_output_tokens, top_p, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+                    ON CONFLICT (tenant_id) DO NOTHING
+                    """,
+                    (
+                        request.tenant_id,
+                        _default_name,
+                        "Profesional",
+                        settings.gemini_model,
+                        settings.gemini_embedding_model,
+                        0.7,
+                        1024,
+                        0.95,
+                    ),
+                )
+                config_row = await cur.fetchone()
+                if config_row is None:
+                    logger.warning("No se pudo crear la config por defecto de %s", request.tenant_id)
+
             config = dict(config_row) if config_row else {}
 
             # Contexto del tenant: lo envía el anfitrión (fuente de verdad de su
