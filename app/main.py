@@ -331,6 +331,82 @@ async def health(settings: Settings = Depends(get_settings)):
     return await check_health(settings)
 
 
+class AgentConfigPayload(BaseModel):
+    """Config del agente que el panel del host empuja (solo lo que el admin edita)."""
+
+    agent_name: str | None = Field(default=None, max_length=50)
+    tone: str | None = Field(default=None, max_length=100)
+    model_name: str | None = Field(default=None, max_length=100)
+    embedding_model: str | None = Field(default=None, max_length=100)
+    system_prompt_override: str | None = None
+
+
+@app.put("/internal/agent-config/{tenant_id}", tags=["Internal"])
+async def upsert_agent_config(
+    tenant_id: str,
+    payload: AgentConfigPayload,
+    _token: str = Depends(verify_agent_token),
+    settings: Settings = Depends(get_settings),
+):
+    """Sincroniza la config del agente desde el panel del host (Bearer token).
+
+    Solo ESCRIBE los campos que lleguen no nulos; el resto se conserva.
+    Idempotente: si no existe la fila, la crea con los defaults del entorno.
+    """
+    async with await psycopg.AsyncConnection.connect(settings.db_dsn, autocommit=True) as conn:
+        cur = await conn.execute(
+            "SELECT tenant_id FROM ai_agent_configs WHERE tenant_id = %s", (tenant_id,)
+        )
+        exists = await cur.fetchone()
+
+        if exists:
+            await conn.execute(
+                """
+                UPDATE ai_agent_configs
+                   SET agent_name = COALESCE(%s, agent_name),
+                       tone = COALESCE(%s, tone),
+                       model_name = COALESCE(%s, model_name),
+                       embedding_model = COALESCE(%s, embedding_model),
+                       system_prompt_override = COALESCE(%s, system_prompt_override),
+                       updated_at = now()
+                 WHERE tenant_id = %s
+                """,
+                (
+                    payload.agent_name,
+                    payload.tone,
+                    payload.model_name,
+                    payload.embedding_model,
+                    payload.system_prompt_override,
+                    tenant_id,
+                ),
+            )
+        else:
+            await conn.execute(
+                """
+                INSERT INTO ai_agent_configs
+                    (tenant_id, agent_name, tone, model_name, embedding_model,
+                     system_prompt_override, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, now())
+                """,
+                (
+                    tenant_id,
+                    payload.agent_name or "Asistente",
+                    payload.tone or "Profesional",
+                    payload.model_name or settings.gemini_model,
+                    payload.embedding_model or settings.gemini_embedding_model,
+                    payload.system_prompt_override,
+                ),
+            )
+
+        cur = await conn.execute(
+            "SELECT tenant_id, agent_name, tone, model_name FROM ai_agent_configs WHERE tenant_id = %s",
+            (tenant_id,),
+        )
+        row = await cur.fetchone()
+
+    return {"status": "ok", "config": row}
+
+
 @app.post("/chat", response_model=ChatResponse, tags=["Chat"])
 async def post_chat(
     request: ChatRequest,
