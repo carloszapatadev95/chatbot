@@ -243,6 +243,10 @@ TOOLS_SCHEMA: list[dict] = [
                                 "(request de catálogo completo)."
                             ),
                         },
+                        "brand": {
+                            "type": "string",
+                            "description": "Filtra por marca (ej. Zenith, LMV, WIX). Opcional.",
+                        },
                         "category": {
                             "type": "string",
                             "description": "Categoría opcional para filtrar el catálogo.",
@@ -2093,6 +2097,9 @@ async def _search_catalog(
     category = args.get("category")
     if category:
         params["category"] = str(category)
+    brand = args.get("brand")
+    if brand:
+        params["brand"] = str(brand)
 
     try:
         resp = await client.get(

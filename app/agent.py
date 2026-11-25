@@ -911,7 +911,10 @@ async def _catalog_shortcut(
     for _p in products[:20]:
         _n += 1
         _stock = int(_p.get("stock") or 0)
+        _brand = str(_p.get("brand") or "").strip()
         _line = f"{_n}️⃣ {_p.get('name')} — ${_as_float(_p.get('price'), 0):.2f}"
+        if _brand:
+            _line = f"{_n}️⃣ [{_brand}] {_p.get('name')} — ${_as_float(_p.get('price'), 0):.2f}"
         if _stock <= 0:
             _line += " (agotado)"
         lines.append(_line)
