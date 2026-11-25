@@ -931,14 +931,26 @@ def _combo_list_shortcut(message: str | None, conversation_id: str | None) -> di
     text = (message or "").strip()
     if not text or not _COMBO_REQUEST_RE.search(_strip_accent(text)):
         return None
+
+    combos = get_catalog_combos(conversation_id)
+    if not combos:
+        return None
+
     # Si el cliente pide/agrega un combo, que lo ejecute el matcher por nombre
     # (esta lista es solo para "¿tienen combos?").
     if re.match(r"^\s*(?:quiero|agrega|agregar|dame|llévate|lleva|anota|pon)\b", _strip_accent(text)):
         return None
 
-    combos = get_catalog_combos(conversation_id)
-    if not combos:
-        return None
+    # Si el mensaje ya nombra un combo del catalogo (prefijo de 2-3 tokens),
+    # no listar todo: que el matcher por nombre lo resuelva o lo agregue.
+    _norm = _strip_accent(text).lower()
+    _msg_stems = [_stem_word(t) for t in re.findall(r"[a-zá-úñ0-9]+", _norm)]
+    for _c in combos:
+        _name = _strip_accent(str(_c.get("name") or "")).lower().strip()
+        _name_stems = [_stem_word(t) for t in re.findall(r"[a-zá-úñ0-9]+", _name)]
+        for _k in (3, 2):
+            if _k <= len(_name_stems) and _has_token_sequence(_msg_stems, _name_stems[:_k]):
+                return None
 
     lines = ["🛍️ *Combos disponibles:*"]
     any_ok = False
