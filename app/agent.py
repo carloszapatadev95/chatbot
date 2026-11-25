@@ -916,6 +916,14 @@ async def _catalog_shortcut(
             _line += " (agotado)"
         lines.append(_line)
 
+    # Guardar la lista EXACTA mostrada (numeracion 1..N) para que "la 2"
+    # apunte a lo que el cliente vio, no al catalogo completo.
+    _shown = [dict(c, kind="combo") for c in _ok_combos] + [
+        dict(p, kind="product") for p in products[:20]
+    ]
+    if tenant_id:
+        store_catalog_display(conversation_id, tenant_id, _shown)
+
     lines.append("")
     lines.append("Indícame el número o nombre (producto o combo) y la cantidad.")
     return _shortcut_response("\n".join(lines), conversation_id)
@@ -2981,8 +2989,8 @@ def _looks_like_cart_selection(message: str | None, conversation_id: str | None)
     cacheado (número de opción, ambos/todos o afirmación + nombre). Se usa para
     que el flujo de CHECKOUT (que pide nombre/pago) no secuestre un mensaje de
     selección cuando ya hay estado de checkout acumulado."""
-    # Solo PRODUCTOS: los combos se agregan por nombre (matcher aparte), no por numero.
-    catalog = get_catalog_products(conversation_id)
+    # Última lista mostrada (combos+productos en el orden que vio el cliente).
+    catalog = get_catalog_display(conversation_id) or get_catalog_products(conversation_id)
     if not catalog:
         return False
     return _resolve_cart_selection(message, catalog) is not None
@@ -4292,8 +4300,8 @@ async def _try_direct_cart_selection(
     Devuelve None si no aplica (no hay selección clara, no hay catálogo
     cacheado o algún índice está fuera de rango: el LLM procesa); en otro caso
     devuelve la respuesta final completa (igual que process())."""
-    # Solo PRODUCTOS: los combos se agregan por nombre (matcher aparte), no por numero.
-    catalog = get_catalog_products(conversation_id)
+    # Última lista mostrada (combos+productos en el orden que vio el cliente).
+    catalog = get_catalog_display(conversation_id) or get_catalog_products(conversation_id)
     if not catalog:
         logger.info(
             "Direct cart selection: no catalog cached for conv=%s -> LLM",
