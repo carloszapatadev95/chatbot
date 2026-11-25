@@ -2981,7 +2981,8 @@ def _looks_like_cart_selection(message: str | None, conversation_id: str | None)
     cacheado (número de opción, ambos/todos o afirmación + nombre). Se usa para
     que el flujo de CHECKOUT (que pide nombre/pago) no secuestre un mensaje de
     selección cuando ya hay estado de checkout acumulado."""
-    catalog = get_catalog_display(conversation_id) or get_catalog_products(conversation_id)
+    # Solo PRODUCTOS: los combos se agregan por nombre (matcher aparte), no por numero.
+    catalog = get_catalog_products(conversation_id)
     if not catalog:
         return False
     return _resolve_cart_selection(message, catalog) is not None
@@ -4291,7 +4292,8 @@ async def _try_direct_cart_selection(
     Devuelve None si no aplica (no hay selección clara, no hay catálogo
     cacheado o algún índice está fuera de rango: el LLM procesa); en otro caso
     devuelve la respuesta final completa (igual que process())."""
-    catalog = get_catalog_display(conversation_id) or get_catalog_products(conversation_id)
+    # Solo PRODUCTOS: los combos se agregan por nombre (matcher aparte), no por numero.
+    catalog = get_catalog_products(conversation_id)
     if not catalog:
         logger.info(
             "Direct cart selection: no catalog cached for conv=%s -> LLM",
