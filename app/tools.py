@@ -2044,6 +2044,9 @@ async def _confirm_payment(
     if resp.status_code == 404:
         return {"error": {"code": "no_pending_payment", "detail": detail}}
     if resp.status_code == 422:
+        _body_type = body.get("type") if isinstance(body, dict) else None
+        if code == "duplicate-reference" or (isinstance(_body_type, str) and "duplicate-reference" in _body_type):
+            return {"error": {"code": "duplicate_reference", "detail": detail}}
         return {"error": {"code": "payment_not_pending", "detail": detail}}
     return {"error": {"code": code or "payment_confirm_error", "detail": detail}}
 

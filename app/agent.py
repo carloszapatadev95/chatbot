@@ -4158,6 +4158,19 @@ async def _try_payment_confirm(
             # Sin cita pendiente de pago real o el payment ya no está PENDING:
             # no inventar nada — el LLM consulta y responde con datos reales.
             return None
+        if code == "duplicate_reference":
+            return {
+                "reply": "Esa referencia ya fue registrada anteriormente en otro pago de este negocio. "
+                         "Revisa que sea la referencia correcta o contacta al negocio.",
+                "tool_calls": trace,
+                "assistant_embedding": None,
+                "conversation_id": conversation_id,
+                "urgency_level": "NORMAL",
+                "empty_response": False,
+                "order_completed": False,
+                "booking_success": False,
+                "reminder_action": None,
+            }
         logger.warning("Payment confirm interceptor error: %s", tool_error or result)
         return None
 
