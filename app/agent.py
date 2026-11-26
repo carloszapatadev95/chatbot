@@ -19,6 +19,7 @@ from .tools import (
     TOOLS_SCHEMA,
     cart_total,
     clear_agent_caches,
+    clear_cart_cache,
     clear_checkout_state,
     empty_cart_cache,
     execute_tool,
@@ -933,6 +934,14 @@ async def _catalog_shortcut(
 
 
 _COMBO_REQUEST_RE = re.compile(r"\bcombos?\b", re.IGNORECASE)
+
+
+def _cart_has_other_kind(conversation_id: str | None, kind: str) -> bool:
+    """True si el carrito tiene items de un tipo distinto (combo vs producto).
+    Se usa para EVITAR MEZCLAR: al cambiar de tipo se vacia el carrito."""
+    cart = get_cart_cache(conversation_id)
+    items = (cart or {}).get("items") or []
+    return any((it.get("kind") or "product") != kind for it in items)
 
 
 def _combo_list_shortcut(message: str | None, conversation_id: str | None) -> dict | None:
@@ -3217,6 +3226,11 @@ async def _confirm_pending_product(
         clear_pending_product(conversation_id)
         return None
 
+    # Evitar mezclar: si el carrito tiene combos (u otro tipo), vaciarlo.
+    if _cart_has_other_kind(conversation_id, "product"):
+        clear_cart_cache(conversation_id)
+        logger.info("Pending product: carrito con otro kind -> vaciado antes de agregar")
+
     logger.info(
         "Pending product: confirmación -> add_to_cart product_id=%s price=%s",
         product_id, price,
@@ -4370,6 +4384,9 @@ async def _try_direct_cart_selection(
         if _chosen:
             _components.append({"product_id": _chosen.get("product_id"), "quantity": _qty})
 
+        if _cart_has_other_kind(conversation_id, "combo"):
+            clear_cart_cache(conversation_id)
+            logger.info("Combo matcher: carrito con otro kind -> vaciado antes de agregar")
         _cart = add_to_cart_cache(conversation_id, tenant_id, {
             "kind": "combo",
             "combo_id": _combo.get("combo_id"),

@@ -616,7 +616,7 @@ def schemas_for_business_model(
 #   }
 
 _CART_CACHE: dict[str, dict] = {}
-_CART_CACHE_TTL = 1800  # 30 min
+_CART_CACHE_TTL = 900  # 15 min (menos residuos entre pruebas)
 
 _PAYMENT_METHODS = ("PAGO_MOVIL", "ZELLE", "EFECTIVO")
 
