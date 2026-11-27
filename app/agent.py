@@ -38,6 +38,7 @@ from .tools import (
     reset_checkout_field,
     schemas_for_business_model,
     _search_catalog,
+    store_catalog_display,
     store_catalog_products,
     store_checkout_state,
     store_last_order_code,
