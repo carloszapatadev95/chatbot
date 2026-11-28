@@ -456,6 +456,7 @@ async def post_chat(
                          temperature, max_output_tokens, top_p, updated_at)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
                     ON CONFLICT (tenant_id) DO NOTHING
+                    RETURNING tenant_id
                     """,
                     (
                         request.tenant_id,
