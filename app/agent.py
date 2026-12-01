@@ -6631,7 +6631,13 @@ async def _process_impl(
     # Particionador del prompt: el núcleo estable va primero (candidato a caché
     # de prefijo del proveedor) y la cola volátil (fecha, Nivel A/B, teléfono)
     # al final — el hash del core alimenta la key derivada, nunca IDs persistidos.
-    stable_prompt_core = _build_stable_prompt_core(config)
+    # Si el admin definió `system_prompt_override`, ESE es el núcleo (se respeta
+    # tal cual); la cola volátil (fecha/teléfono) se sigue anexando para no perder
+    # el ancla temporal ni el contexto del cliente.
+    if config.get("system_prompt_override"):
+        stable_prompt_core = config["system_prompt_override"]
+    else:
+        stable_prompt_core = _build_stable_prompt_core(config)
 
     # GeoLub (inteligencia de mercado): SOLO tenants del allowlist. El bloque
     # de prompt se antepone a la cola volátil sin tocar el núcleo estable:
