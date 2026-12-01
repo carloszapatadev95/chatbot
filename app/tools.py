@@ -2873,7 +2873,7 @@ async def persist_conversation_state(
     # fila en BD (si existía) para que no resucite tras la próxima hidratación.
     if not tenant_cart and not checkout and not pending:
         try:
-            resp = await client.delete(url, params=params, timeout=20.0)
+            resp = await client.delete(url, params=params, timeout=5.0)
             if resp.status_code not in (200, 204):
                 logger.debug(
                     "persist_conversation_state: DELETE %s -> %s",
@@ -2910,7 +2910,7 @@ async def persist_conversation_state(
             payload["pending_product"] = pending_product
 
     try:
-        resp = await client.put(url, params=params, json=payload, timeout=20.0)
+        resp = await client.put(url, params=params, json=payload, timeout=5.0)
         if resp.status_code not in (200, 204):
             logger.warning(
                 "persist_conversation_state: PUT %s -> %s", resp.status_code, resp.text[:200]
@@ -2940,7 +2940,7 @@ async def hydrate_conversation_state(
         resp = await client.get(
             f"/tenants/{tenant_id}/customers/{_safe_urlencode(customer_id or 'me')}/cart",
             params={"phone": _normalize_phone_digits(customer_phone)},
-            timeout=20.0,
+            timeout=5.0,
         )
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.warning("hydrate_conversation_state get error: %s", exc)
