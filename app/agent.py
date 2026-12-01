@@ -6753,7 +6753,7 @@ async def _process_impl(
                 conversation_id,
             )
 
-    if not reminder_pending and _is_clean_greeting(message):
+    if not reminder_pending and _is_clean_greeting(message) and not config.get("system_prompt_override"):
         # ¿Hay carrito con ítems? Se pregunta antes de limpiar (opcion 3): un
         # 'hola' no debe borrar una compra en curso.
         if _cart_items(conversation_id):
