@@ -3515,6 +3515,11 @@ def _extract_customer_name_checkout(text: str) -> str:
     text = (text or "").strip()
     if not text:
         return ""
+    # Si el mensaje es claramente una DIRECCION de envio ("domicilio: calle 5",
+    # "direccion: av principal"), NO extraer un nombre de ahi (bug: "Calle Av
+    # Principal" usado como nombre del cliente).
+    if re.search(r"(?:domicilio|direcci[o\u00f3]n|env[i\u00ed]o|calle|avenida|av\.)\s*[:\-]", text, re.IGNORECASE):
+        return ""
     m = _CUSTOMER_NAME_RE.search(text)
     if m:
         return _clean_name_words(m.group(1))
