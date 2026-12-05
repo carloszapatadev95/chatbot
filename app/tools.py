@@ -618,6 +618,13 @@ def schemas_for_business_model(
 _CART_CACHE: dict[str, dict] = {}
 _CART_CACHE_TTL = 900  # 15 min (menos residuos entre pruebas)
 
+# Anti-duplicado entre turnos: evita que un mismo producto se sume dos veces
+# por un doble "si" o por pending-flow + LLM en el mismo turno. Mapea
+# conversation_id -> (product_id, notes, timestamp). Si el mismo producto se
+# agrega dentro de la ventana, NO se acumula (se devuelve el carrito intacto).
+_LAST_ADD_CACHE: dict[str, tuple] = {}
+_LAST_ADD_WINDOW = 10.0  # segundos
+
 _PAYMENT_METHODS = ("PAGO_MOVIL", "ZELLE", "EFECTIVO")
 
 _URGENCY_LEVELS = ("NORMAL", "HIGH", "EMERGENCY")
@@ -906,6 +913,18 @@ def add_to_cart_cache(
     if quantity < 1:
         quantity = 1
     notes = str(item.get("notes") or "").strip()
+
+    # Anti-duplicado entre turnos: si el MISMO producto se agregó hace <10s
+    # (doble "si", pending-flow + LLM), no acumular. Se devuelve el carrito
+    # intacto. "agrega 2 más" (>10s o producto distinto) sigue funcionando.
+    last = _LAST_ADD_CACHE.get(conversation_id)
+    if last and last[0] == product_id and last[1] == notes and (now - last[2]) < _LAST_ADD_WINDOW:
+        logger.info(
+            "add_to_cart duplicado ignorado (producto ya agregado hace %.1fs): %s",
+            now - last[2], product_id,
+        )
+        return get_cart_cache(conversation_id)
+    _LAST_ADD_CACHE[conversation_id] = (product_id, notes, now)
 
     # Combo: NO se fusiona (cada línea conserva su snapshot de componentes;
     # fusionar obligaría a re-escalar cantidades y duplicaría el riesgo de
