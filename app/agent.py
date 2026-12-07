@@ -1233,6 +1233,18 @@ _PAYMENT_INFO_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Mensaje con estructura de CHECKOUT (no de pregunta informativa): lleva datos
+# de pedido (entrega, nombre, verbo de compra). Se usa para que el atajo de
+# "métodos de pago" no secuestre un checkout que menciona "pago móvil".
+_LOOKS_LIKE_CHECKOUT = re.compile(
+    r"\b(?:retiro\s+en\s+tienda|domicilio|env[ií]o\s+a\s+domicilio|pickup|"
+    r"a\s+domicilio|me\s+llamo|mi\s+nombre\s+es|soy\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+|"
+    r"quiero\s+(?:comprar|el|la|los|las|un|una)\b|"
+    r"dame\s+(?:el|la|los|las|un|una)\b|"
+    r"agrega\s+(?:el|la|los|las|un|una)\b)\b",
+    re.IGNORECASE,
+)
+
 # Pronombres/anáforas que referencian el último pedido mencionado en la
 # conversación: "cancélalo", "muéstramelo", "¿la puedo cancelar?", "¿cuánto era?".
 # Si el mensaje matchea y hay un código ORD cacheado para esta conversación,
@@ -6350,6 +6362,12 @@ async def _try_payment_methods_info(
         return None
     text = (message or "").strip()
     if not text or not _PAYMENT_INFO_QUERY_RE.search(text):
+        return None
+    # Si el mensaje es claramente una COMPRA (lleva datos de checkout: entrega,
+    # nombre del cliente, verbo de compra con producto), NO secuestrar con
+    # info de métodos de pago: el flujo de checkout determinista debe correr y
+    # es el que muestra el enlace de pago (Sypago) y las instrucciones reales.
+    if _LOOKS_LIKE_CHECKOUT.search(text):
         return None
     # El cliente con carrito listo está en flujo de compra: NO secuestrar con
     # una respuesta informativa (su flujo es el checkout determinista).
