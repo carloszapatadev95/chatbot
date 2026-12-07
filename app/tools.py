@@ -2314,6 +2314,13 @@ def _add_to_cart(
         fid = str(args.get("selected_filter_product_id") or "").strip()
         flt = next((f for f in filtros if str(f.get("product_id")) == fid), None)
 
+        if not fid and filtros:
+            # Auto-seleccionar el primer filtro compatible (evita el error
+            # combo_filter_required). Si el cliente no especifica vehículo, se
+            # toma el primer filtro del combo en vez de fallar el checkout.
+            fid = str(filtros[0].get("product_id"))
+            flt = filtros[0]
+
         if not fid:
             opciones = "; ".join(
                 f"{f.get('sku') or f.get('name')} ({f.get('vehicle_notes') or 'compatible'})"
