@@ -945,10 +945,17 @@ def _cart_has_other_kind(conversation_id: str | None, kind: str) -> bool:
     return any((it.get("kind") or "product") != kind for it in items)
 
 
-def _combo_list_shortcut(message: str | None, conversation_id: str | None) -> dict | None:
+def _combo_list_shortcut(
+    message: str | None,
+    conversation_id: str | None,
+    tenant_id: str | None = None,
+) -> dict | None:
     """Lista los combos disponibles cuando el cliente pregunta por ellos.
-    Sin numeros: los indices del carrito son SOLO de productos, y numerar los
-    combos aca los mezclaria con la lista de productos del turno siguiente."""
+    NUMERADOS 1..N y la lista exacta queda cacheada (store_catalog_display):
+    el cliente ve una lista numerada y responde '1' — si no se guarda, la
+    selección cae al LLM y saluda (bug en vivo 08-dic-2026: 'muéstrame los
+    combos' -> '1' -> saludo). En ESTA lista no hay productos, así que los
+    números de combos no se mezclan con nada."""
     text = (message or "").strip()
     if not text or not _COMBO_REQUEST_RE.search(_strip_accent(text)):
         return None
@@ -973,20 +980,27 @@ def _combo_list_shortcut(message: str | None, conversation_id: str | None) -> di
             if _k <= len(_name_stems) and _has_token_sequence(_msg_stems, _name_stems[:_k]):
                 return None
 
-    lines = ["🛍️ *Combos disponibles:*"]
-    any_ok = False
-    for _c in combos:
-        if not _c.get("available"):
-            continue
-        any_ok = True
-        lines.append(f"• {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
-    if not any_ok:
+    _ok_combos = [c for c in combos if c.get("available")]
+    if not _ok_combos:
         return _shortcut_response(
             "Ahora mismo no tenemos combos disponibles. Puedo armarte el pedido con productos individuales.",
             conversation_id,
         )
 
-    lines.append("\nDime el nombre del combo y lo agregamos a tu carrito.")
+    lines = ["🛍️ *Combos disponibles:*"]
+    for _i, _c in enumerate(_ok_combos, start=1):
+        lines.append(f"{_i}️⃣ {_c.get('name')} — ${_as_float(_c.get('price'), 0):.2f}")
+
+    # Guardar la lista EXACTA mostrada para que '1' apunte al primer combo
+    # (mismo invariante que _catalog_shortcut: lo mostrado = lo cacheado).
+    if tenant_id:
+        store_catalog_display(
+            conversation_id,
+            tenant_id,
+            [dict(c, kind="combo") for c in _ok_combos],
+        )
+
+    lines.append("\nDime el número o el nombre del combo y lo agregamos a tu carrito.")
     return _shortcut_response("\n".join(lines), conversation_id)
 
 
@@ -6959,10 +6973,10 @@ async def _process_impl(
             logger.info("AHORRO_TOKEN route=catalog_list conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
             return _cat
 
-    # COMBOS: el cliente pregunta por ellos -> se listan sin numerar (los
-    # indices del carrito son solo de productos).
+    # COMBOS: el cliente pregunta por ellos -> lista numerada 1..N cacheada
+    # para que '1' agregue el primer combo (sin caer al LLM).
     if not reminder_pending and not slot_pending and business_model in ("retail", "hybrid"):
-        _cb = _combo_list_shortcut(message, conversation_id)
+        _cb = _combo_list_shortcut(message, conversation_id, tenant_id)
         if _cb is not None:
             logger.info("AHORRO_TOKEN route=combo_list conv=%s tenant=%s sin_LLM=True", conversation_id, tenant_id)
             return _cb
