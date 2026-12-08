@@ -993,11 +993,30 @@ def _combo_list_shortcut(
 
     # Guardar la lista EXACTA mostrada para que '1' apunte al primer combo
     # (mismo invariante que _catalog_shortcut: lo mostrado = lo cacheado).
+    # MISMA forma que _search_catalog en tools.py: 'id' = combo_id y 'filters'
+    # normalizado — _merge_cart_resolved descarta entradas sin 'id' (bug en
+    # vivo 08-dic: '1' resolvía vacío -> LLM -> saludo).
     if tenant_id:
         store_catalog_display(
             conversation_id,
             tenant_id,
-            [dict(c, kind="combo") for c in _ok_combos],
+            [
+                {
+                    "kind": "combo",
+                    "id": c.get("combo_id"),
+                    "combo_id": c.get("combo_id"),
+                    "name": c.get("name"),
+                    "price": c.get("price"),
+                    "stock": 1,
+                    "base_product_id": c.get("base_product_id"),
+                    "base_quantity": c.get("base_quantity"),
+                    "filters": [
+                        {"product_id": f.get("product_id"), "sku": f.get("sku"), "name": f.get("name")}
+                        for f in (c.get("compatible_filters") or [])
+                    ],
+                }
+                for c in _ok_combos
+            ],
         )
 
     lines.append("\nDime el número o el nombre del combo y lo agregamos a tu carrito.")
@@ -4459,13 +4478,14 @@ async def _try_direct_cart_selection(
 
     trace: list[dict] = []
     for qty, product in resolved:
-        # COMBO: si tiene un solo filtro compatible se agrega directo; si tiene
-        # varios, que el LLM pregunte el modelo (no se adivina).
+        # COMBO: se agrega directo. Auto-selección del primer filtro compatible
+        # (misma política que add_to_cart en tools.py, fix 4a6d48c): sin filtro
+        # especificado la tool toma filtros[0]. El 'return None' anterior
+        # devolvía al LLM cuando el combo tenía varios filtros, y el modelo
+        # saludaba en vez de agregar (bug en vivo 08-dic: lista de combos ->
+        # '1' -> saludo del asesor).
         if product.get("kind") == "combo" or product.get("combo_id"):
             _filters = product.get("filters") or []
-            if len(_filters) > 1:
-                logger.info("Direct cart selection: combo '%s' con %d filtros -> LLM", product.get("name"), len(_filters))
-                return None
             _fid = _filters[0].get("product_id") if _filters else None
             logger.info(
                 "Direct cart selection: add_to_cart combo_id=%s filtro=%s qty=%d",
