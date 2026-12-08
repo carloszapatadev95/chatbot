@@ -2455,8 +2455,13 @@ async def _checkout_order(
         }
 
     try:
+        # 45s: en Render (0.5 vCPU) el checkout tarda ~19-27s (SyPago falla
+        # dentro de la transaccion + Conexion nueva a Neon por request). Con 20s
+        # el agente respondia 'No pude crear la orden' mientras Laravel SI creaba
+        # la orden (commit 25s) — el cliente reintentaba y se acumulaban
+        # ordenes duplicadas (bug en vivo 08-dic-2026, ORD-0054).
         resp = await client.post(
-            f"/tenants/{tenant_id}/orders", json=payload, timeout=20.0
+            f"/tenants/{tenant_id}/orders", json=payload, timeout=45.0
         )
     except httpx.TimeoutException:
         logger.warning("checkout_order timeout for tenant=%s", tenant_id)
@@ -2727,7 +2732,7 @@ async def _modify_order(
         resp = await client.patch(
             f"/tenants/{tenant_id}/orders/{order_number}",
             json=payload,
-            timeout=20.0,
+            timeout=45.0,
         )
     except httpx.TimeoutException:
         return {"done": False, "error": {"code": "order_timeout", "detail": "La modificación tardó demasiado."}}
@@ -2771,7 +2776,7 @@ async def _cancel_order(
         resp = await client.post(
             f"/tenants/{tenant_id}/orders/{order_number}/cancel",
             json=payload,
-            timeout=20.0,
+            timeout=45.0,
         )
     except httpx.TimeoutException:
         return {"done": False, "error": {"code": "order_timeout", "detail": "La cancelación tardó demasiado."}}
