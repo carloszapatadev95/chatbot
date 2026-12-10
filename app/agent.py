@@ -643,8 +643,14 @@ _CART_OPTION_QTY_RE = re.compile(
 _CHECKOUT_STOP_WORDS = {
     # métodos de pago
     "zelle", "efectivo", "cash", "divisas", "movil", "móvil", "pago", "pagos",
-    "pagar", "paga", "pagando", "transferencia", "transferir", "tarjeta",
+    "pagó", "pagar", "paga", "pagando", "transferencia", "transferir", "tarjeta",
     "punto", "puntos", "costo", "costos", "monto",
+    # verbos de trámite que el cliente escribe solos ("procesar", "cancela...")
+    # y NUNCA son un nombre (bug en vivo 09-dic: "Procesar" y "Cancela Ambas
+    # Órdenes" quedaron como customer_name).
+    "procesar", "procesa", "proceso", "procesando", "cancela", "cancelo",
+    "canceló", "anula", "anular", "anulo", "elimina", "eliminar", "ambas",
+    "ambos", "ordenes", "órdenes", "mis", "tus",
     # entrega
     "retiro", "retirar", "retira", "pickup", "local", "tienda", "envio", "envío",
     # "retiro en sucursal" metia "Sucursal" dentro del nombre del cliente.
@@ -1178,6 +1184,17 @@ _ORDER_CANCEL_RE = re.compile(
     r"\b(?:canc[eé]l\w*|anul\w*|elimin\w*|dejar\s+sin\s+efecto)\b",
     re.IGNORECASE,
 )
+# Cancelación dirigida a PEDIDOS/ÓRDENES (no a citas): verbo de cancelación +
+# sustantivo de pedido cerca. "cancela ambas órdenes", "anula mi pedido" ✓;
+# "cancelar la cita" ✗ (eso es agenda). Sin esto, "cancela ambas órdenes"
+# durante un checkout pendiente se capturaba como NOMBRE del cliente y el
+# auto-fire creaba una orden NUEVA en vez de cancelar (bug en vivo 09-dic,
+# ORD-0060 "Cancela Ambas Órdenes" PAID).
+_ORDER_CANCEL_ORDERS_RE = re.compile(
+    r"\b(?:canc[eé]l\w*|anul\w*|elimin\w*|dejar\s+sin\s+efecto)\b[^.!?]{0,30}?"
+    r"\b(?:pedidos?|ordenes|órdenes|orden|compras?|compra)\b",
+    re.IGNORECASE,
+)
 _ORDER_QUERY_RE = re.compile(
     r"\b(?:estado|consul\w*|averig\w*|qu[eé]\s+pas[oó]|qu[eé]\s+tiene|d[oó]nde\s+va|"
     r"mi\s+pedido|seguimiento|detall\w*|confirma\w*|pag\w*|entreg\w*|recib\w*|"
@@ -1572,11 +1589,14 @@ async def _try_direct_order_manage(
                 conversation_id, code, want_cancel_implicit, want_query_implicit,
                 bool(_ORDER_MODIFY_RE.search(text)), has_anaphora, text[:80],
             )
-        elif _ORDER_HISTORY_QUERY_RE.search(text):
-            # Consulta de historial SIN código → listar los pedidos del cliente
-            # por su propio número de WhatsApp (fail-closed: requiere phone).
+        elif _ORDER_HISTORY_QUERY_RE.search(text) or _ORDER_CANCEL_ORDERS_RE.search(text):
+            # Consulta de historial SIN código, o CANCELACIÓN sin código
+            # ("cancela ambas órdenes") → listar los pedidos del cliente por su
+            # propio número de WhatsApp para que elija cuál (fail-closed:
+            # requiere phone). Antes la cancelación sin código caía al checkout
+            # trigger, que creaba una orden NUEVA (bug en vivo 09-dic).
             logger.info(
-                "Order history query without code, listing by phone (conv=%s) msg=%r phone=%s",
+                "Order history/cancel query without code, listing by phone (conv=%s) msg=%r phone=%s",
                 conversation_id, text[:80], bool(_normalize_phone_digits(customer_phone)),
             )
             return await _orders_by_phone_reply(
@@ -2407,6 +2427,20 @@ async def _try_checkout_confirmation(
         return None
 
     text = (message or "").strip()
+
+    # CANCELACIÓN de pedidos ("cancela ambas órdenes", "anula mi pedido"):
+    # NUNCA es un dato de checkout (ni nombre ni cierre). Con el guard ausente
+    # el texto se capturaba como nombre del cliente y el auto-fire creaba una
+    # orden NUEVA en plena intención de cancelar (bug en vivo 09-dic, ORD-0060
+    # "Cancela Ambas Órdenes" PAID). El flujo de gestión de pedidos toma el
+    # control (direct_order_manage corre antes en process(); este guard es la
+    # defensa en profundidad).
+    if _ORDER_CANCEL_ORDERS_RE.search(text):
+        logger.info(
+            "Checkout skipped: order-cancellation intent (conv=%s) msg=%r",
+            conversation_id, text[:80],
+        )
+        return None
 
     # Selección de PRODUCTOS contra el catálogo cacheado ("sí, un ventilador",
     # "opción 1", "ambos") nunca es un dato de checkout (nombre/pago): pasa al
@@ -3564,6 +3598,11 @@ def _extract_customer_name_checkout(text: str) -> str:
     # "direccion: av principal"), NO extraer un nombre de ahi (bug: "Calle Av
     # Principal" usado como nombre del cliente).
     if re.search(r"(?:domicilio|direcci[o\u00f3]n|env[i\u00ed]o|calle|avenida|av\.)\s*[:\-]", text, re.IGNORECASE):
+        return ""
+    # Intención de CANCELAR pedidos ("cancela ambas órdenes", "anula mi
+    # pedido"): jamás es un nombre (bug en vivo 09-dic: "Cancela Ambas
+    # Órdenes" quedó como customer_name de una orden nueva).
+    if _ORDER_CANCEL_ORDERS_RE.search(_strip_accent(text)) or _ORDER_CANCEL_ORDERS_RE.search(text):
         return ""
     m = _CUSTOMER_NAME_RE.search(text)
     if m:
