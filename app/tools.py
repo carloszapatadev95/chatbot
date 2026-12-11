@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -1395,29 +1396,52 @@ def clear_agent_caches(conversation_id: str | None) -> None:
     clear_reschedule_target(conversation_id)
 
 
+# Tope de conversaciones rastreadas por cache (hallazgo 1.4 del plan
+# correctivo): _purge_expired solo borra por TTL; una ráfaga de
+# conversation_ids únicos crecía los dicts sin límite y presionaba la memoria
+# del contenedor free de Render. Al superar el tope se expulsa lo más viejo.
+_MAX_CONVERSATIONS_PER_CACHE = int(os.getenv("MAX_CONVERSATIONS_PER_CACHE", "2000"))
+
+
+def _enforce_cap(cache: dict, now: float) -> None:
+    """Expulsa las entradas más viejas (por ts) si el dict supera el tope."""
+    if len(cache) <= _MAX_CONVERSATIONS_PER_CACHE:
+        return
+    excedente = len(cache) - _MAX_CONVERSATIONS_PER_CACHE
+    for cid, _ in sorted(cache.items(), key=lambda kv: kv[1].get("ts", 0))[:excedente]:
+        cache.pop(cid, None)
+
+
 def _purge_expired() -> None:
     now = _now_ts()
     for cid, entry in list(_CART_CACHE.items()):
         if now - entry["ts"] > _CART_CACHE_TTL:
             _CART_CACHE.pop(cid, None)
+    _enforce_cap(_CART_CACHE, now)
     for cid, entry in list(_SLOT_CACHE.items()):
         if now - entry.get("ts", 0) > _SLOT_CACHE_TTL:
             _SLOT_CACHE.pop(cid, None)
+    _enforce_cap(_SLOT_CACHE, now)
     for cid, entry in list(_CHECKOUT_STATE_CACHE.items()):
         if now - entry.get("ts", 0) > _CHECKOUT_STATE_TTL:
             _CHECKOUT_STATE_CACHE.pop(cid, None)
+    _enforce_cap(_CHECKOUT_STATE_CACHE, now)
     for cid, entry in list(_SERVICES_CACHE.items()):
         if now - entry.get("ts", 0) > _SERVICES_CACHE_TTL:
             _SERVICES_CACHE.pop(cid, None)
+    _enforce_cap(_SERVICES_CACHE, now)
     for cid, entry in list(_LAST_ORDER_CACHE.items()):
         if now - entry.get("ts", 0) > _LAST_ORDER_TTL:
             _LAST_ORDER_CACHE.pop(cid, None)
+    _enforce_cap(_LAST_ORDER_CACHE, now)
     for cid, entry in list(_PENDING_PRODUCT_CACHE.items()):
         if now - entry.get("ts", 0) > _PENDING_PRODUCT_TTL:
             _PENDING_PRODUCT_CACHE.pop(cid, None)
+    _enforce_cap(_PENDING_PRODUCT_CACHE, now)
     for cid, entry in list(_RESCHEDULE_CACHE.items()):
         if now - entry.get("ts", 0) > _RESCHEDULE_TTL:
             _RESCHEDULE_CACHE.pop(cid, None)
+    _enforce_cap(_RESCHEDULE_CACHE, now)
 
 
 def _as_int(value: Any, default: int) -> int:
