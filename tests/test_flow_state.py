@@ -313,7 +313,7 @@ def test_checkout_trigger_passes_all_data_from_message():
     # El turno siguiente con la direccion completa el checkout con el texto real.
     result = asyncio.run(
         _try_checkout_confirmation(
-            message="av principal 123, sector centro",
+            message="av principal 123, sector centro, Barquisimeto",
             tenant_id="t-1",
             customer_phone=None,
             customer_id="c-1",
@@ -328,7 +328,7 @@ def test_checkout_trigger_passes_all_data_from_message():
     assert result["order_completed"] is True
     submitted = _checkout_payload(client)
     assert submitted["payment_method"] == "ZELLE"
-    assert submitted["delivery_address"] == "av principal 123, sector centro"
+    assert submitted["delivery_address"] == "av principal 123, sector centro, Barquisimeto"
     assert submitted["customer_name"] == "Carlos Zapata"
 
 
@@ -517,7 +517,7 @@ def test_checkout_auto_fires_when_all_three_fields_known():
     _with_cart(conv)
     store_checkout_state(
         conv, "t-1", name="Pedro López", payment="PAGO_MOVIL", delivery="HOME",
-        address="Calle 5, Casa 12",
+        address="Calle 5, Casa 12, Barquisimeto",
     )
     client = _client()
     r = asyncio.run(
@@ -538,7 +538,7 @@ def test_checkout_auto_fires_when_all_three_fields_known():
     submitted = _checkout_payload(client)
     assert submitted["customer_name"] == "Pedro López"
     assert submitted["payment_method"] == "PAGO_MOVIL"
-    assert submitted["delivery_address"] == "Calle 5, Casa 12"
+    assert submitted["delivery_address"] == "Calle 5, Casa 12, Barquisimeto"
     clear_checkout_state(conv)
 
 
@@ -759,3 +759,130 @@ def test_checkout_efectivo_en_tienda_no_muestra_cuentas():
 
     assert result is not None and result["order_completed"] is True
     assert "04241110000" not in result["reply"]
+
+
+# ---------------------------------------------------------------------------
+# Validación de CIUDAD en delivery a domicilio (FASE plan 17-dic, cz-shop):
+# el negocio entrega SOLO en Barquisimeto; una dirección sin ciudad se
+# rechaza y se pide retiro o dirección en Barquisimeto.
+# ---------------------------------------------------------------------------
+
+def _home_setup(conv: str):
+    add_to_cart_cache(
+        conv,
+        "t-1",
+        {"product_id": "p-bolso", "product_name": "Bolso Táctico", "quantity": 1, "price": 13.0},
+    )
+    store_checkout_state(conv, "t-1", name="Carlos Zapata", payment="PAGO_MOVIL", delivery="HOME")
+
+
+def test_domicilio_sin_ciudad_bloquea_y_pide_retiro_o_barquisimeto():
+    conv = "conv-ciudad-1"
+    _home_setup(conv)
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="Puble nuevo calle 20 casa 45",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=None,
+            conversation_id=conv,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=_client(),
+        )
+    )
+    assert result is not None
+    assert "Barquisimeto" in result["reply"]
+    assert result["order_completed"] is False
+    # La forma de entrega se limpia para que el cliente re-elija
+    from app.tools import get_checkout_state
+    st = get_checkout_state(conv)
+    assert not st.get("delivery"), "la entrega debe quedar limpia para re-elegir"
+
+
+def test_domicilio_con_barquisimeto_procede():
+    conv = "conv-ciudad-2"
+    _home_setup(conv)
+    client = _client()
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="Av Venezuela calle 8, Barquisimeto",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=None,
+            conversation_id=conv,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=client,
+        )
+    )
+    assert result is not None
+    assert result["order_completed"] is True
+    submitted = _checkout_payload(client)
+    assert "Barquisimeto" in submitted["delivery_address"]
+
+
+def test_domicilio_acepta_lara_y_bqto_como_ciudad():
+    conv = "conv-ciudad-3"
+    _home_setup(conv)
+    client = _client()
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="Carrera 19 con calle 23, zona centro, Lara",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=None,
+            conversation_id=conv,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=client,
+        )
+    )
+    assert result["order_completed"] is True
+
+    conv2 = "conv-ciudad-4"
+    _home_setup(conv2)
+    client2 = _client()
+    result2 = asyncio.run(
+        _try_checkout_confirmation(
+            message="Calle 9 entre 13 y 15, Bqto",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=None,
+            conversation_id=conv2,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=client2,
+        )
+    )
+    assert result2["order_completed"] is True
+
+
+def test_retiro_en_tienda_no_pide_ciudad():
+    conv = "conv-ciudad-5"
+    add_to_cart_cache(
+        conv,
+        "t-1",
+        {"product_id": "p-bolso", "product_name": "Bolso Táctico", "quantity": 1, "price": 13.0},
+    )
+    store_checkout_state(conv, "t-1", name="Carlos", payment="EFECTIVO", delivery="PICKUP")
+    result = asyncio.run(
+        _try_checkout_confirmation(
+            message="procedo",
+            tenant_id="t-1",
+            customer_phone="+584241234567",
+            customer_id="c-1",
+            context=None,
+            conversation_id=conv,
+            business_model="retail",
+            tenant_tz="America/Caracas",
+            http_client=_client(),
+        )
+    )
+    assert result is not None
+    assert result["order_completed"] is True
+    assert "Barquisimeto" not in result["reply"]

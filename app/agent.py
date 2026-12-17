@@ -628,6 +628,11 @@ _CHECKOUT_ACK_RE = re.compile(
 )
 # Entrega: 'retiro'/'pickup' → PICKUP; 'envío/domicilio' → entrega.
 _PICKUP_RE = re.compile(r"\b(?:retir\w*|pickup|local|tienda)\b", re.IGNORECASE)
+# Ciudad de entrega LOCAL (17-dic): el negocio entrega SOLO en Barquisimeto.
+# La dirección de un pedido a domicilio debe mencionar la ciudad (o su estado
+# Lara / abreviatura Bqto) para considerarse entregable; si no, se pide de
+# nuevo (ver _try_checkout_confirmation).
+_DELIVERY_LOCAL_RE = re.compile(r"\b(?:barquisimeto|bqto|lara)\b", re.IGNORECASE)
 _DELIVERY_RE = re.compile(r"\b(?:env[ií]o\w*|domicilio|entrega\w*|delivery)\b", re.IGNORECASE)
 # "N de la opción M" / "N unidades de la opción M" — frase de CANTIDAD ×
 # producto que pertenece al carrito, NUNCA a la selección de un slot de agenda.
@@ -2559,9 +2564,11 @@ async def _try_checkout_confirmation(
     if not delivery:
         missing.append("la forma de entrega (retiro en tienda o envío a domicilio)")
     # Envío a domicilio SIN dirección: no se crea la orden (antes se guardaba
-    # el código 'HOME' y el negocio no sabía a dónde llevar el pedido).
+    # el código 'HOME' y el negocio no sabía a dónde llevar el pedido). Se pide
+    # TAMBIÉN la ciudad: direcciones sin ciudad llegaban a municipios
+    # equivocados (bug de negocio reportado 17-dic, cz-shop ORD-0028).
     if delivery == "HOME" and not address:
-        missing.append("la dirección de entrega")
+        missing.append("la dirección de entrega y tu ciudad")
         st = get_checkout_state(conversation_id)
         if st is not None:
             st["address_pending"] = True
@@ -2572,6 +2579,27 @@ async def _try_checkout_confirmation(
             f"¿Me los confirmas para crear la orden?"
         )
         return _response(reply)
+
+    # --- Validación de CIUDAD (FASE plan 17-dic): el negocio entrega SOLO en
+    # Barquisimeto por ahora. Una dirección sin ciudad (ej. "Puble nuevo calle
+    # 20 casa 45") puede ser de cualquier municipio y el envío sale mal. Si la
+    # dirección capturada NO menciona Barquisimeto/Lara/Bqto, NO se crea la
+    # orden: se limpia la forma de entrega para que el cliente re-elija
+    # (retiro en tienda) o confirme una dirección en Barquisimeto.
+    if delivery == "HOME" and address and not _DELIVERY_LOCAL_RE.search(_norm_text(address)):
+        reset_checkout_field(conversation_id, "delivery")
+        st = get_checkout_state(conversation_id)
+        if st is not None:
+            st["address_pending"] = False
+        logger.info(
+            "Checkout bloqueado: dirección sin ciudad Barquisimeto (conv=%s) dir=%r",
+            conversation_id, address[:60],
+        )
+        return _response(
+            "Por ahora solo hacemos entregas a domicilio en Barquisimeto.\n\n"
+            "¿Lo retiras en tienda, o me confirmas una dirección dentro de "
+            "Barquisimeto (con la ciudad) para continuar?"
+        )
 
     # --- Los tres campos están completos → disparamos checkout_order
     logger.info(
@@ -2616,6 +2644,13 @@ async def _try_checkout_confirmation(
                 "¿Con cuál prefieres finalizar?"
             ),
             "missing_customer_name": "Necesito tu nombre para crear la orden.",
+            # Cap anti-spam (hallazgo 1.3): máx 5 órdenes PENDING por cliente
+            # en 24h. Mensaje amable con salida clara (pagar o cancelar).
+            "order_limit": (
+                "Ya tienes varias órdenes pendientes de pago. Puedo ayudarte a "
+                "cancelar una: dime \"cancela la orden ORD-XXXX\" y seguimos "
+                "con la nueva."
+            ),
         }
         if code == "invalid_payment_method":
             # El pago intentado no era válido: se olvida para que el cliente
