@@ -795,10 +795,13 @@ def test_domicilio_sin_ciudad_bloquea_y_pide_retiro_o_barquisimeto():
     assert result is not None
     assert "Barquisimeto" in result["reply"]
     assert result["order_completed"] is False
-    # La forma de entrega se limpia para que el cliente re-elija
+    # La entrega (HOME) se conserva; la direccion se descarta y se re-arma la
+    # captura para que el mensaje siguiente (con la ciudad) entre directo.
     from app.tools import get_checkout_state
     st = get_checkout_state(conv)
-    assert not st.get("delivery"), "la entrega debe quedar limpia para re-elegir"
+    assert st.get("delivery") == "HOME", "la entrega se conserva"
+    assert not st.get("address"), "la direccion sin ciudad se descarta"
+    assert st.get("address_pending") is True, "re-arma la captura de direccion"
 
 
 def test_domicilio_con_barquisimeto_procede():

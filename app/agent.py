@@ -2584,21 +2584,22 @@ async def _try_checkout_confirmation(
     # Barquisimeto por ahora. Una dirección sin ciudad (ej. "Puble nuevo calle
     # 20 casa 45") puede ser de cualquier municipio y el envío sale mal. Si la
     # dirección capturada NO menciona Barquisimeto/Lara/Bqto, NO se crea la
-    # orden: se limpia la forma de entrega para que el cliente re-elija
-    # (retiro en tienda) o confirme una dirección en Barquisimeto.
+    # orden: se descarta la dirección (se conserva la entrega=domicilio que el
+    # cliente ya eligió) y se re-arma la captura para que el mensaje siguiente
+    # (con la ciudad correcta) entre directo como dirección.
     if delivery == "HOME" and address and not _DELIVERY_LOCAL_RE.search(_norm_text(address)):
-        reset_checkout_field(conversation_id, "delivery")
         st = get_checkout_state(conversation_id)
         if st is not None:
-            st["address_pending"] = False
+            st["address"] = None
+            st["address_pending"] = True
         logger.info(
             "Checkout bloqueado: dirección sin ciudad Barquisimeto (conv=%s) dir=%r",
             conversation_id, address[:60],
         )
         return _response(
             "Por ahora solo hacemos entregas a domicilio en Barquisimeto.\n\n"
-            "¿Lo retiras en tienda, o me confirmas una dirección dentro de "
-            "Barquisimeto (con la ciudad) para continuar?"
+            "Envíame una dirección dentro de Barquisimeto (con la ciudad), o "
+            "dime 'retiro en tienda' si prefieres retirar."
         )
 
     # --- Los tres campos están completos → disparamos checkout_order
