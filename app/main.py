@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -47,6 +48,7 @@ from .embeddings import generate_embedding
 from .health import check_health
 from .memory import insert_message, retrieve_top_k
 from .provider_keys import (
+    encrypt_secret,
     invalidate_key_cache,
     mask_secret,
     resolve_provider_key,
@@ -331,6 +333,28 @@ async def health(settings: Settings = Depends(get_settings)):
     return await check_health(settings)
 
 
+class LlmProviderPayload(BaseModel):
+    """Proveedor LLM del host para replicar en el catálogo propio del agente."""
+
+    id: int
+    name: str = Field(max_length=50)
+    is_active: bool = True
+    base_url: str | None = None
+    # Llave en claro por el canal interno (HTTPS + Bearer AGENT_API_TOKEN);
+    # el agente la re-cifra con AGENT_ENCRYPTION_KEY (agent:v1:) antes de
+    # guardar. Si no viene, se conserva la ya almacenada.
+    api_key_plain: str | None = None
+
+
+class LlmModelPayload(BaseModel):
+    """Modelo LLM del host para replicar en el catálogo propio del agente."""
+
+    id: int
+    name: str = Field(max_length=100)
+    provider_id: int
+    is_whitelisted: bool = True
+
+
 class AgentConfigPayload(BaseModel):
     """Config del agente que el panel del host empuja (solo lo que el admin edita)."""
 
@@ -339,6 +363,13 @@ class AgentConfigPayload(BaseModel):
     model_name: str | None = Field(default=None, max_length=100)
     embedding_model: str | None = Field(default=None, max_length=100)
     system_prompt_override: str | None = None
+    # Catálogo (ids compartidos con el host): sin esto, un modelo creado nuevo
+    # en el panel no existe en la BD del agente, el JOIN de /chat devuelve NULL
+    # y el tenant cae al fallback Gemini sin key ("GeminiProvider requires
+    # api_key" — bug de sync detectado con cz-studio, 19-dic).
+    llm_model_id: int | None = None
+    llm_model_name: str | None = Field(default=None, max_length=100)
+    llm_provider: LlmProviderPayload | None = None
 
 
 @app.put("/internal/agent-config/{tenant_id}", tags=["Internal"])
@@ -358,6 +389,56 @@ async def upsert_agent_config(
             "SELECT tenant_id FROM ai_agent_configs WHERE tenant_id = %s", (tenant_id,)
         )
         exists = await cur.fetchone()
+
+        # Réplica del CATÁLOGO de proveedores/modelos (hallazgo 19-dic: el sync
+        # solo escribía ai_agent_configs; un modelo creado nuevo en el panel no
+        # existía en la BD del agente, el JOIN de /chat devolvía NULL y el
+        # tenant caía al fallback Gemini sin key).
+        if payload.llm_provider is not None:
+            prov = payload.llm_provider
+            await conn.execute(
+                """
+                INSERT INTO llm_providers (id, name, display_name, is_active, config, api_key_encrypted)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    is_active = EXCLUDED.is_active,
+                    config = EXCLUDED.config,
+                    api_key_encrypted = COALESCE(EXCLUDED.api_key_encrypted, llm_providers.api_key_encrypted)
+                """,
+                (
+                    prov.id,
+                    prov.name,
+                    prov.name,
+                    prov.is_active,
+                    json.dumps({"base_url": prov.base_url} if prov.base_url else {}),
+                    (
+                        encrypt_secret(prov.api_key_plain, settings)
+                        if prov.api_key_plain
+                        else None
+                    ),
+                ),
+            )
+            # Invalida el cache de keys (TTL 5 min): la nueva key debe valer YA.
+            invalidate_key_cache(prov.id)
+
+        if payload.llm_model_id is not None and payload.llm_model_name:
+            await conn.execute(
+                """
+                INSERT INTO llm_models (id, provider_id, name, is_whitelisted)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    provider_id = EXCLUDED.provider_id,
+                    is_whitelisted = EXCLUDED.is_whitelisted
+                """,
+                (
+                    payload.llm_model_id,
+                    payload.llm_provider.id if payload.llm_provider else None,
+                    payload.llm_model_name,
+                    True,
+                ),
+            )
 
         if exists:
             await conn.execute(
