@@ -394,51 +394,71 @@ async def upsert_agent_config(
         # solo escribía ai_agent_configs; un modelo creado nuevo en el panel no
         # existía en la BD del agente, el JOIN de /chat devolvía NULL y el
         # tenant caía al fallback Gemini sin key).
+        #
+        # El upsert va POR NAME (clave natural, unique en ambas tablas): los
+        # ids del host NO se replican (chocarían con los propios del agente y
+        # no se usan para la resolución local).
+        prov_id: int | None = None
         if payload.llm_provider is not None:
             prov = payload.llm_provider
-            await conn.execute(
-                """
-                INSERT INTO llm_providers (id, name, display_name, is_active, config, api_key_encrypted)
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s)
-                ON CONFLICT (id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    is_active = EXCLUDED.is_active,
-                    config = EXCLUDED.config,
-                    api_key_encrypted = COALESCE(EXCLUDED.api_key_encrypted, llm_providers.api_key_encrypted)
-                """,
-                (
-                    prov.id,
-                    prov.name,
-                    prov.name,
-                    prov.is_active,
-                    json.dumps({"base_url": prov.base_url} if prov.base_url else {}),
-                    (
-                        encrypt_secret(prov.api_key_plain, settings)
-                        if prov.api_key_plain
-                        else None
-                    ),
-                ),
-            )
-            # Invalida el cache de keys (TTL 5 min): la nueva key debe valer YA.
-            invalidate_key_cache(prov.id)
+            enc_key = encrypt_secret(prov.api_key_plain, settings) if prov.api_key_plain else None
+            cfg_json = json.dumps({"base_url": prov.base_url} if prov.base_url else {})
 
-        if payload.llm_model_id is not None and payload.llm_model_name:
-            await conn.execute(
-                """
-                INSERT INTO llm_models (id, provider_id, name, is_whitelisted)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    provider_id = EXCLUDED.provider_id,
-                    is_whitelisted = EXCLUDED.is_whitelisted
-                """,
-                (
-                    payload.llm_model_id,
-                    payload.llm_provider.id if payload.llm_provider else None,
-                    payload.llm_model_name,
-                    True,
-                ),
+            cur = await conn.execute(
+                "SELECT id FROM llm_providers WHERE name = %s", (prov.name,)
             )
+            prow = await cur.fetchone()
+
+            if prow:
+                await conn.execute(
+                    """
+                    UPDATE llm_providers
+                       SET is_active = %s,
+                           config = %s::jsonb,
+                           api_key_encrypted = COALESCE(%s, api_key_encrypted)
+                     WHERE id = %s
+                    """,
+                    (prov.is_active, cfg_json, enc_key, prow["id"]),
+                )
+                prov_id = prow["id"]
+            else:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO llm_providers (name, display_name, is_active, config, api_key_encrypted)
+                    VALUES (%s, %s, %s, %s::jsonb, %s)
+                    RETURNING id
+                    """,
+                    (prov.name, prov.name, prov.is_active, cfg_json, enc_key),
+                )
+                prov_id = (await cur.fetchone())["id"]
+
+            # Invalida el cache de keys (TTL 5 min): la nueva key debe valer YA.
+            invalidate_key_cache(prov_id)
+
+        model_id: int | None = None
+        if payload.llm_model_name and prov_id is not None:
+            cur = await conn.execute(
+                "SELECT id FROM llm_models WHERE name = %s AND provider_id = %s",
+                (payload.llm_model_name, prov_id),
+            )
+            mrow = await cur.fetchone()
+
+            if mrow:
+                model_id = mrow["id"]
+                await conn.execute(
+                    "UPDATE llm_models SET is_whitelisted = %s WHERE id = %s",
+                    (True, model_id),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    INSERT INTO llm_models (provider_id, name, is_whitelisted)
+                    VALUES (%s, %s, %s)
+                    RETURNING id
+                    """,
+                    (prov_id, payload.llm_model_name, True),
+                )
+                model_id = (await cur.fetchone())["id"]
 
         if exists:
             await conn.execute(
@@ -449,6 +469,7 @@ async def upsert_agent_config(
                        model_name = COALESCE(%s, model_name),
                        embedding_model = COALESCE(%s, embedding_model),
                        system_prompt_override = COALESCE(%s, system_prompt_override),
+                       llm_model_id = COALESCE(%s, llm_model_id),
                        updated_at = now()
                  WHERE tenant_id = %s
                 """,
@@ -458,6 +479,7 @@ async def upsert_agent_config(
                     payload.model_name,
                     payload.embedding_model,
                     payload.system_prompt_override,
+                    model_id,
                     tenant_id,
                 ),
             )
