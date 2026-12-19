@@ -418,9 +418,9 @@ async def upsert_agent_config(
                            api_key_encrypted = COALESCE(%s, api_key_encrypted)
                      WHERE id = %s
                     """,
-                    (prov.is_active, cfg_json, enc_key, prow["id"]),
+                    (prov.is_active, cfg_json, enc_key, prow[0]),
                 )
-                prov_id = prow["id"]
+                prov_id = prow[0]
             else:
                 cur = await conn.execute(
                     """
@@ -430,7 +430,7 @@ async def upsert_agent_config(
                     """,
                     (prov.name, prov.name, prov.is_active, cfg_json, enc_key),
                 )
-                prov_id = (await cur.fetchone())["id"]
+                prov_id = (await cur.fetchone())[0]
 
             # Invalida el cache de keys (TTL 5 min): la nueva key debe valer YA.
             invalidate_key_cache(prov_id)
@@ -444,7 +444,7 @@ async def upsert_agent_config(
             mrow = await cur.fetchone()
 
             if mrow:
-                model_id = mrow["id"]
+                model_id = mrow[0]
                 await conn.execute(
                     "UPDATE llm_models SET is_whitelisted = %s WHERE id = %s",
                     (True, model_id),
@@ -458,7 +458,7 @@ async def upsert_agent_config(
                     """,
                     (prov_id, payload.llm_model_name, True),
                 )
-                model_id = (await cur.fetchone())["id"]
+                model_id = (await cur.fetchone())[0]
 
         if exists:
             await conn.execute(
