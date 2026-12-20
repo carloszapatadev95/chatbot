@@ -161,6 +161,7 @@ _PLAN_PURCHASE_RE = re.compile(
     r"(?:quiero|dame|damele|deme|me\s+(?:quedo\s+)?(?:con\s+)?|adquiri\w*|arquiri\w*|comprar|compraré|contratar|contrato|tomar|tomo|pagar|pago)\s+(?:el|la|ese|esa|un|una)?\s*plan\b[^.!?]{0,60}|"
     r"me\s+quedo\s+con\s+el\s+plan\b[^.!?]{0,60}"
     r"|"
+    r"(?:avanza\w*|arranca\w*|sigamos|empecemos|arranque\w*)\s+(?:con|por)\s+(?:el\s+)?plan\b[^.!?]{0,60}|"
     r"\b(?:el\s+)?plan\s+(?:starter|negocio|pro)?\s*(?:lo\s+)?(?:quiero|adquiri\w*|arquiri\w*|compro)\b"
     r"|"
     r"\b(?:lo\s+)?(?:quiero|me\s+quedo\s+con\s+el\s+plan|lo\s+adquiri\w*)\b[^.!?]{0,30}\bplan\b"

@@ -363,6 +363,11 @@ class AgentConfigPayload(BaseModel):
     model_name: str | None = Field(default=None, max_length=100)
     embedding_model: str | None = Field(default=None, max_length=100)
     system_prompt_override: str | None = None
+    # Parámetros de generación (sync 20-dic: sin esto los truncados a 1024
+    # tokens persistían aunque el panel los subiera).
+    max_output_tokens: int | None = Field(default=None, ge=256, le=8192)
+    temperature: float | None = Field(default=None, ge=0, le=1)
+    top_p: float | None = Field(default=None, ge=0.1, le=1)
     # Catálogo (ids compartidos con el host): sin esto, un modelo creado nuevo
     # en el panel no existe en la BD del agente, el JOIN de /chat devuelve NULL
     # y el tenant cae al fallback Gemini sin key ("GeminiProvider requires
@@ -470,6 +475,9 @@ async def upsert_agent_config(
                        embedding_model = COALESCE(%s, embedding_model),
                        system_prompt_override = COALESCE(%s, system_prompt_override),
                        llm_model_id = COALESCE(%s, llm_model_id),
+                       max_output_tokens = COALESCE(%s, max_output_tokens),
+                       temperature = COALESCE(%s, temperature),
+                       top_p = COALESCE(%s, top_p),
                        updated_at = now()
                  WHERE tenant_id = %s
                 """,
@@ -480,6 +488,9 @@ async def upsert_agent_config(
                     payload.embedding_model,
                     payload.system_prompt_override,
                     model_id,
+                    payload.max_output_tokens,
+                    payload.temperature,
+                    payload.top_p,
                     tenant_id,
                 ),
             )
