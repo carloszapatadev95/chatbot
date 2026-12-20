@@ -132,12 +132,12 @@ _HUMAN_HANDOFF_RE = re.compile(
     r"hablar\s+(?:con\s+)?(?:un\s+)?(?:humano|persona\s+real|asesor|agente\s+humano)|"
     r"pasar\s+(?:con|a)\s+(?:un\s+)?(?:humano|persona|asesor)|"
     r"comunicarme\s+con\s+(?:alguien|una\s+persona|un\s+humano)|"
-    r"quiero\s+(?:hablar|hablarle)\s+(?:con\s+)?(?:alguien|humano|persona)|"
+    r"(?:quiero|necesito)\s+(?:hablar|hablarle)\s+(?:con\s+)?(?:alguien|humano|persona)|"
     r"atenci[oó]n\s+humana|hablar\s+con\s+alguien\s+de\s+verdad|"
     r"necesito\s+(?:hablar|atenci[oó]n).*(?:humano|persona|asesor)|"
     r"(?:pasame|p[aá]same).*(?:humano|persona|asesor)|"
     r"\bsoporte\b(?!\s+(?:técnico\s+)?online)|"
-    r"\basesor\b"
+    r"\basesor\s+humano\b|\basesora\s+humana\b"
     r")\b",
     re.IGNORECASE,
 )
