@@ -151,6 +151,41 @@ def _detect_human_handoff(message: str | None) -> bool:
         return False
     return bool(_HUMAN_HANDOFF_RE.search(text))
 
+
+# Intención de COMPRA de plan (servicios digitales, cz-studio): el cliente
+# decide contratar un plan → handoff inmediato al dueño (pausa del bot +
+# notificación). Scope: business_model=services y mención explícita de "plan"
+# o planes conocidos, para NO secuestrar el checkout de productos (retail).
+_PLAN_PURCHASE_RE = re.compile(
+    r"(?:"
+    r"(?:quiero|dame|damele|deme|me\s+(?:quedo\s+)?(?:con\s+)?|adquiri\w*|arquiri\w*|comprar|compraré|contratar|contrato|tomar|tomo|pagar|pago)\s+(?:el|la|ese|esa|un|una)?\s*plan\b[^.!?]{0,60}|"
+    r"me\s+quedo\s+con\s+el\s+plan\b[^.!?]{0,60}"
+    r"|"
+    r"\b(?:el\s+)?plan\s+(?:starter|negocio|pro)?\s*(?:lo\s+)?(?:quiero|adquiri\w*|arquiri\w*|compro)\b"
+    r"|"
+    r"\b(?:lo\s+)?(?:quiero|me\s+quedo\s+con\s+el\s+plan|lo\s+adquiri\w*)\b[^.!?]{0,30}\bplan\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_PLAN_NAME_RE = re.compile(r"\bplan\s+(starter|negocio|pro)\b", re.IGNORECASE)
+
+
+def _detect_plan_purchase(message: str | None) -> bool:
+    if not message:
+        return False
+    text = message.strip()
+    if not text:
+        return False
+    return bool(_PLAN_PURCHASE_RE.search(text))
+
+
+def _plan_name_of(message: str | None) -> str:
+    if not message:
+        return ""
+    m = _PLAN_NAME_RE.search(message)
+    return m.group(1).lower() if m else ""
+
 # CASO-10 — FAQ RAG multi-tenant (KB por tenant en faq_entries + faq_embeddings).
 # Umbrales de similitud coseno contra el vector de la pregunta: respuesta
 # DIRECTA desde la KB sin LLM (>= _FAQ_SIM_DIRECT), FAQ como CONTEXTO al LLM
@@ -6807,6 +6842,53 @@ async def _process_impl(
             pass
         return {
             "reply": "Entendido. He notificado a nuestro equipo de soporte para que un asesor humano te atienda por este medio a la brevedad. Por favor espera un momento.",
+            "tool_calls": [],
+            "assistant_embedding": None,
+            "conversation_id": conversation_id,
+            "urgency_level": "NORMAL",
+            "empty_response": False,
+            "order_completed": False,
+            "booking_success": False,
+            "reminder_action": None,
+        }
+
+    # Intención de COMPRA de plan (solo servicios digitales): el cliente decide
+    # contratar → handoff inmediato al dueño con el plan en el payload (bug
+    # detectado 19-dic: "quiero comprar el plan starter" no disparaba nada y
+    # la conversación moría sin trazabilidad).
+    if (
+        business_model == "services"
+        and not reminder_pending
+        and _detect_plan_purchase(message)
+    ):
+        plan = _plan_name_of(message) or "no especificado"
+        logger.info(
+            "PLAN_PURCHASE route=handoff tenant=%s conv=%s plan=%s sin_LLM=True",
+            tenant_id, conversation_id, plan,
+        )
+        try:
+            await _notify_adapter_handoff(
+                tenant_id,
+                {
+                    "event_type": "plan_purchase_requested",
+                    "customer_phone": customer_phone,
+                    "customer_id": customer_id,
+                    "conversation_id": conversation_id,
+                    "last_message": message,
+                    "plan": plan,
+                    "business_model": business_model,
+                },
+                http_client,
+            )
+        except Exception:
+            pass
+        return {
+            "reply": (
+                f"¡Excelente elección! He notificado a Carlos para que continúe "
+                f"personalmente la contratación del plan {plan.capitalize()} "
+                f"por este mismo chat. En unos momentos te escribe para "
+                f"confirmar tus datos y coordinar todo."
+            ),
             "tool_calls": [],
             "assistant_embedding": None,
             "conversation_id": conversation_id,
