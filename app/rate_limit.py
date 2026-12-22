@@ -20,13 +20,18 @@ import os
 import time
 from collections import deque
 
-# Límites por minuto (env-configurables; defaults con margen ≥2x sobre el
-# throttle:60,1 del webhook de WhatsApp en Laravel).
+# Límites por minuto (env-configurables). El bucket es POR CLASE DE RUTA
+# compartido entre todos los tenants (el /chat lleva el tenant en el body, no
+# distinguible sin leerlo) — por eso los defaults son generosos: 3-10 tenants
+# con tráfico real de WhatsApp + embeds + reintentos deben caber holgado.
+# El webhook de WhatsApp en Laravel (throttle 60/min) acota el tráfico real.
+# Calibración 21-dic: 120/min compartidos agotaban la ventana con 3 tenants
+# activos y los /chat legítimos recibían 429 ("problemas técnicos").
 _RATE_LIMITS = {
-    "chat": int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "120")),
-    "embed": int(os.getenv("RATE_LIMIT_EMBED_PER_MIN", "120")),
-    "config": int(os.getenv("RATE_LIMIT_CONFIG_PER_MIN", "30")),
-    "default": int(os.getenv("RATE_LIMIT_DEFAULT_PER_MIN", "120")),
+    "chat": int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "600")),
+    "embed": int(os.getenv("RATE_LIMIT_EMBED_PER_MIN", "600")),
+    "config": int(os.getenv("RATE_LIMIT_CONFIG_PER_MIN", "60")),
+    "default": int(os.getenv("RATE_LIMIT_DEFAULT_PER_MIN", "600")),
 }
 _WINDOW_SECONDS = 60.0
 # Anti-DoS del limiter: no rastrear más de 5.000 claves simultáneas.
