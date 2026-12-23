@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any, Optional
 
@@ -14,6 +15,31 @@ import psycopg
 from .config import Settings
 from .embeddings import generate_embedding
 from .faq_text import normalize_faq_text
+from .plan_router import (
+    SalesPlan,
+    _strip_accent_lower,
+    build_plan_state_prompt_section,
+    derive_plan_from_context,
+    detect_assistant_selected_plan,
+    detect_explicit_plan_selection,
+    detect_plan_mentions_in_user_text,
+    detect_product_count,
+    extract_plan_catalog,
+    format_plan_catalog_reply,
+    format_plan_info_reply,
+    is_demo_followup,
+    is_plan_catalog_request,
+    is_plan_change_request,
+    is_plan_information_query,
+    is_plan_rejection,
+    is_selected_plan_purchase,
+    load_selected_plan_key,
+    persist_selected_plan_key,
+    plan_by_key,
+    plan_conversation_key,
+    plan_reply_block,
+    recommend_plan_for_count,
+)
 from .providers import provider_factory, NotImplementedProviderException
 from .tools import (
     TOOLS_SCHEMA,
@@ -76,7 +102,6 @@ async def _notify_adapter_owner(
     http_client: httpx.AsyncClient,
 ) -> None:
     """Dispara una notificación al adaptador anfitrión (Laravel) para que este
-    envíe el WhatsApp y el Correo al dueño/encargado del negocio de forma asíncrona.
 
     No bloqueante: usa timeout corto (3s) y fail-open. Nunca debe retrasar
     la respuesta al usuario final."""
@@ -152,24 +177,27 @@ def _detect_human_handoff(message: str | None) -> bool:
     return bool(_HUMAN_HANDOFF_RE.search(text))
 
 
-# Intención de COMPRA de plan (servicios digitales, cz-studio): el cliente
+# Intención de COMPRA de plan (servicios digitales): el cliente
 # decide contratar un plan → handoff inmediato al dueño (pausa del bot +
-# notificación). Scope: business_model=services y mención explícita de "plan"
-# o planes conocidos, para NO secuestrar el checkout de productos (retail).
+# notificación). Scope: business_model=services y mención explícita de "plan",
+# para NO secuestrar el checkout de productos (retail).
+# Nota: Los nombres específicos de planes se detectan dinámicamente desde el
+# catálogo parseado del tenant via plan_router.detect_explicit_plan_selection().
 _PLAN_PURCHASE_RE = re.compile(
     r"(?:"
     r"(?:quiero|dame|damele|deme|me\s+(?:quedo\s+)?(?:con\s+)?|adquiri\w*|arquiri\w*|comprar|compraré|contratar|contrato|tomar|tomo|pagar|pago)\s+(?:el|la|ese|esa|un|una)?\s*plan\b[^.!?]{0,60}|"
     r"me\s+quedo\s+con\s+el\s+plan\b[^.!?]{0,60}"
     r"|"
     r"(?:avanza\w*|arranca\w*|sigamos|empecemos|arranque\w*)\s+(?:con|por)\s+(?:el\s+)?plan\b[^.!?]{0,60}|"
-    r"\b(?:el\s+)?plan\s+(?:starter|negocio|pro)?\s*(?:lo\s+)?(?:quiero|adquiri\w*|arquiri\w*|compro)\b"
+    r"\b(?:el\s+)?plan\s+\w+\s*(?:lo\s+)?(?:quiero|adquiri\w*|arquiri\w*|compro)\b"
     r"|"
     r"\b(?:lo\s+)?(?:quiero|me\s+quedo\s+con\s+el\s+plan|lo\s+adquiri\w*)\b[^.!?]{0,30}\bplan\b"
     r")",
     re.IGNORECASE,
 )
 
-_PLAN_NAME_RE = re.compile(r"\bplan\s+(starter|negocio|pro)\b", re.IGNORECASE)
+# Extrae cualquier nombre de plan mencionado con "plan" (dinámico por catálogo)
+_PLAN_NAME_RE = re.compile(r"\bplan\s+(.+?)\b", re.IGNORECASE)
 
 
 def _detect_plan_purchase(message: str | None) -> bool:
@@ -178,14 +206,44 @@ def _detect_plan_purchase(message: str | None) -> bool:
     text = message.strip()
     if not text:
         return False
-    return bool(_PLAN_PURCHASE_RE.search(text))
+    # Las consultas ("quiero VER el plan Negocio", "¿cuánto cuesta Pro?"), los
+    # cambios explícitos de plan ("quiero cambiar al plan Negocio" → router) y
+    # las negaciones NO son una compra: no deben disparar el handoff.
+    if (
+        is_plan_information_query(text)
+        or is_plan_change_request(text)
+        or is_plan_rejection(text)
+    ):
+        return False
+    return bool(_PLAN_PURCHASE_RE.search(_strip_accent(text)))
 
 
-def _plan_name_of(message: str | None) -> str:
+def _plan_name_of(message: str | None, catalog: list[Any] | None = None) -> str:
+    """Extrae el nombre de plan mencionado en el mensaje.
+
+    Si se proporciona un catálogo, valida que el nombre coincida con un plan
+    del mismo; de lo contrario, devuelve el token extraído tal cual.
+    """
     if not message:
         return ""
     m = _PLAN_NAME_RE.search(message)
-    return m.group(1).lower() if m else ""
+    if not m:
+        return ""
+    name_token = m.group(1).strip().lower()
+    if catalog:
+        # Validar contra catálogo: el token debe coincidir con un plan válido
+        normalized = _strip_accent_lower(name_token)
+        for plan in catalog:
+            if plan.name.lower() == name_token or plan.key == name_token or plan.code == name_token:
+                return plan.name.lower()
+            # Coincidencia flexible sin acentos
+            plan_normalized = _strip_accent_lower(plan.name)
+            if normalized == plan_normalized:
+                return plan.name.lower()
+            # Código/slug
+            if plan.key == name_token or plan.code.lower() == name_token:
+                return plan.name.lower()
+    return name_token
 
 # CASO-10 — FAQ RAG multi-tenant (KB por tenant en faq_entries + faq_embeddings).
 # Umbrales de similitud coseno contra el vector de la pregunta: respuesta
@@ -6095,6 +6153,217 @@ def _shortcut_response(reply: str, conversation_id: str | None) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Router determinista de PLANES (tenants services con catálogo en el override)
+# ---------------------------------------------------------------------------
+# Bug cz-studio 23-dic-2026: T2 recomendó Plan Starter (15 productos) y en T3
+# ("bolsos y accesorios puedes coordinar demo") el LLM volvió a listar la tabla
+# y recomendó Plan Negocio. Causa: no existía estado estructurado del plan
+# acordado; cada turno se resolvía solo con el historial textual. El router
+# parsea el catálogo del override (fuente única), persiste selected_plan por
+# (tenant_id, conversation_id) y evita que rubro/demo reabran la comparación.
+# Scope estricto: business_model == "services" + override con planes parseables.
+@dataclass
+class _PlanTurnState:
+    catalog: list[SalesPlan]
+    conversation_key: str | None
+    selected: SalesPlan | None = None
+    explicit: SalesPlan | None = None
+    count: int | None = None
+    count_action: str | None = None  # recommended | upgraded | kept
+
+
+async def _prepare_plan_turn_state(
+    *,
+    message: str,
+    tenant_id: str,
+    business_model: str,
+    conversation_id: str | None,
+    customer_phone: str | None,
+    context: list[dict] | None,
+    config: dict,
+    settings: Settings,
+    reminder_pending: bool,
+) -> _PlanTurnState | None:
+    """Hidrata/resuelve el plan acordado ANTES de cualquier atajo o LLM.
+
+    Precedencia: BD/RAM (estado persistido) → historial (auto-sanación) →
+    elección explícita del mensaje → conteo de productos (recomendación/upgrade).
+    Nunca lee rubro ni "demo": esas palabras no pueden cambiar el plan.
+    """
+    if business_model != "services" or reminder_pending:
+        return None
+    catalog = extract_plan_catalog(config.get("system_prompt_override"))
+    if not catalog:
+        return None
+
+    key = plan_conversation_key(conversation_id, customer_phone)
+    stored_key = (
+        await load_selected_plan_key(tenant_id, key, settings) if key else None
+    )
+    selected = plan_by_key(catalog, stored_key)
+    previous = selected
+
+    if selected is None:
+        derived = derive_plan_from_context(context, catalog)
+        if derived is not None:
+            selected = derived
+
+    explicit = detect_explicit_plan_selection(message, catalog)
+    if explicit is not None:
+        selected = explicit
+
+    count = detect_product_count(message)
+    count_action: str | None = None
+    if count is not None:
+        recommended = recommend_plan_for_count(catalog, count)
+        if recommended is not None:
+            if selected is None:
+                selected = recommended
+                count_action = "recommended"
+            elif count > selected.capacity:
+                selected = recommended
+                count_action = "upgraded"
+            else:
+                count_action = "kept"
+
+    final_key = selected.key if selected is not None else None
+    stored_plan_key = previous.key if previous is not None else None
+    if final_key and final_key != stored_plan_key:
+        await persist_selected_plan_key(tenant_id, key, final_key, settings)
+
+    return _PlanTurnState(
+        catalog=catalog,
+        conversation_key=key,
+        selected=selected,
+        explicit=explicit,
+        count=count,
+        count_action=count_action,
+    )
+
+
+async def _try_plan_shortcut(
+    *,
+    message: str,
+    plan_state: _PlanTurnState | None,
+    tenant_id: str,
+    business_model: str,
+    conversation_id: str | None,
+    customer_id: str | None,
+    customer_phone: str | None,
+    http_client: httpx.AsyncClient,
+) -> tuple[dict | None, str | None]:
+    """Atajos deterministas del funnel de planes (sin LLM).
+
+    Orden: demo con plan acordado → conteo de productos → elección/cambio
+    explícito → catálogo/CONSULTA de planes (informativa, NO modifica el plan).
+    Las menciones de rubro sin demo/consulta no se secuestran: siguen al LLM,
+    que recibe el bloque PLAN_STATE vinculante con el plan seleccionado.
+    """
+    if plan_state is None:
+        return None, None
+    catalog = plan_state.catalog
+    plan = plan_state.selected
+
+    # 1) Demo pedida con un plan ya acordado: se MANTIENE el plan y se avanza a
+    # coordinar la demo (handoff al dueño, fail-open). Rubro/"demo" jamás
+    # reabren la tabla de planes ni cambian a Negocio/Pro.
+    if plan is not None and is_demo_followup(message):
+        logger.info(
+            "PLAN_DEMO route=plan_demo tenant=%s conv=%s plan=%s",
+            tenant_id, conversation_id, plan.key,
+        )
+        try:
+            await _notify_adapter_handoff(
+                tenant_id,
+                {
+                    "event_type": "demo_requested",
+                    "customer_phone": customer_phone,
+                    "customer_id": customer_id,
+                    "conversation_id": conversation_id,
+                    "last_message": message,
+                    "plan": plan.name.lower(),
+                    "plan_key": plan.key,
+                    "business_model": business_model,
+                    "reason": f"demo_requested:{plan.key}",
+                    "source": "keyword",
+                },
+                http_client,
+            )
+        except Exception:
+            logger.warning("Fallo al notificar handoff de demo (fail-open)", exc_info=True)
+        reply = (
+            f"¡Perfecto! Mantenemos tu *Plan {plan.name}* y avanzamos a coordinar "
+            "tu demo.\n\n"
+            + plan_reply_block(plan)
+            + "\n\nYa avisé a nuestro equipo para coordinar tu demo por este "
+            "mismo chat. En breve te contactan para agendar la revisión."
+        )
+        return _shortcut_response(reply, conversation_id), "plan_demo"
+
+    # 2) Conteo de productos declarado por el cliente: recomendación canónica
+    # (o upgrade si supera la capacidad del plan vigente). Mismo formato
+    # precio/capacidad/inclusiones en todos los turnos.
+    if (
+        plan is not None
+        and plan_state.count is not None
+        and plan_state.count_action is not None
+    ):
+        if plan_state.count_action == "kept":
+            heading = (
+                f"Con *{plan_state.count} productos* sigues dentro de tu "
+                f"*Plan {plan.name}*:"
+            )
+        elif plan_state.count_action == "upgraded":
+            heading = (
+                f"Para *{plan_state.count} productos*, actualizamos tu plan a "
+                f"*Plan {plan.name}*:"
+            )
+        else:
+            heading = (
+                f"Para *{plan_state.count} productos*, el plan ideal es "
+                f"*Plan {plan.name}*:"
+            )
+        reply = (
+            plan_reply_block(plan, heading)
+            + f"\n\n¿Coordinamos tu demo o avanzamos con el Plan {plan.name}?"
+        )
+        return _shortcut_response(reply, conversation_id), "plan_recommend"
+
+    # 3) Elección/cambio explícito de plan ("quiero el plan negocio", "quiero
+    # cambiar al plan Pro", "me quedo con Starter"): confirma con la ficha
+    # canónica. Las consultas ("quiero VER el plan Negocio") NO entran aquí:
+    # detect_explicit_plan_selection devuelve None y no pisan el estado.
+    if plan is not None and plan_state.explicit is not None:
+        heading = f"¡Perfecto! Quedamos con el *Plan {plan.name}*:"
+        reply = (
+            plan_reply_block(plan, heading)
+            + f"\n\n¿Coordinamos tu demo o avanzamos con el Plan {plan.name}?"
+        )
+        return _shortcut_response(reply, conversation_id), "plan_select"
+
+    # 4) Consulta informativa sobre uno o varios planes ("¿cuánto cuesta el
+    # plan Negocio?", "diferencia entre Starter y Negocio", "y el plan Pro?",
+    # "quiero ver el plan Negocio"): responde con datos canónicos reales y
+    # aclara que el plan acordado NO cambia. Va ANTES que el catálogo genérico
+    # para que "muéstrame el plan Negocio" muestre solo ese plan. Una negación
+    # no se intercepta.
+    if not is_plan_rejection(message):
+        mentioned = detect_plan_mentions_in_user_text(message, catalog)
+        if mentioned:
+            reply = format_plan_info_reply(mentioned, selected=plan)
+            return _shortcut_response(reply, conversation_id), "plan_info"
+
+    # 5) Catálogo completo ("muéstrame los otros planes", "qué planes
+    # tienen", "¿manejan otros planes?"): se muestran todos con el MISMO
+    # formato canónico, marcando el plan actual si existe, SIN cambiarlo.
+    if is_plan_catalog_request(message):
+        reply = format_plan_catalog_reply(catalog, selected=plan)
+        return _shortcut_response(reply, conversation_id), "plan_catalog"
+
+    return None, None
+
+
 def _try_catalog_price_info(
     message: str,
     conversation_id: str | None,
@@ -6853,6 +7122,29 @@ async def _process_impl(
             "reminder_action": None,
         }
 
+    # Router determinista de PLANES (solo business_model=services con catálogo
+    # de planes parseable en el override, p.ej. cz-studio). Hidrata el plan
+    # acordado y lo actualiza solo ante elección explícita o conteo de productos;
+    # rubro/"demo" nunca lo pisan. El bloque vinculante se inyecta en la cola
+    # volátil más abajo (si el turno no lo resuelve un atajo).
+    plan_state = await _prepare_plan_turn_state(
+        message=message,
+        tenant_id=tenant_id,
+        business_model=business_model,
+        conversation_id=conversation_id,
+        customer_phone=customer_phone,
+        context=context,
+        config=config,
+        settings=settings,
+        reminder_pending=reminder_pending,
+    )
+    selected_plan = plan_state.selected if plan_state is not None else None
+    plan_prompt_section = (
+        build_plan_state_prompt_section(selected_plan)
+        if selected_plan is not None
+        else ""
+    )
+
     # Intención de COMPRA de plan (solo servicios digitales): el cliente decide
     # contratar → handoff inmediato al dueño con el plan en el payload (bug
     # detectado 19-dic: "quiero comprar el plan starter" no disparaba nada y
@@ -6860,9 +7152,17 @@ async def _process_impl(
     if (
         business_model == "services"
         and not reminder_pending
-        and _detect_plan_purchase(message)
+        and (
+            _detect_plan_purchase(message)
+            or is_selected_plan_purchase(message, selected_plan)
+        )
     ):
-        plan = _plan_name_of(message) or "no especificado"
+        catalog = plan_state.catalog if plan_state else None
+        plan = (
+            _plan_name_of(message, catalog)
+            or (selected_plan.name.lower() if selected_plan is not None else "")
+            or "no especificado"
+        )
         logger.info(
             "PLAN_PURCHASE route=handoff tenant=%s conv=%s plan=%s sin_LLM=True",
             tenant_id, conversation_id, plan,
@@ -6877,6 +7177,7 @@ async def _process_impl(
                     "conversation_id": conversation_id,
                     "last_message": message,
                     "plan": plan,
+                    "plan_key": selected_plan.key if selected_plan is not None else plan,
                     "business_model": business_model,
                 },
                 http_client,
@@ -6885,8 +7186,8 @@ async def _process_impl(
             pass
         return {
             "reply": (
-                f"¡Excelente elección! He notificado a Carlos para que continúe "
-                f"personalmente la contratación del plan {plan.capitalize()} "
+                f"¡Excelente elección! He notificado a nuestro equipo para que "
+                f"continúe personalmente la contratación del plan {plan.capitalize()} "
                 f"por este mismo chat. En unos momentos te escribe para "
                 f"confirmar tus datos y coordinar todo."
             ),
@@ -6899,6 +7200,30 @@ async def _process_impl(
             "booking_success": False,
             "reminder_action": None,
         }
+
+    # Atajos deterministas del funnel de planes: demo con plan acordado,
+    # conteo de productos (recomendación/upgrade) y elección explícita. Van
+    # ANTES de los shortcuts generales/FAQ/LLM para que una FAQ de "demo" o el
+    # modelo no reabran la comparación de planes.
+    plan_reply, plan_route = await _try_plan_shortcut(
+        message=message,
+        plan_state=plan_state,
+        tenant_id=tenant_id,
+        business_model=business_model,
+        conversation_id=conversation_id,
+        customer_id=customer_id,
+        customer_phone=customer_phone,
+        http_client=http_client,
+    )
+    if plan_reply is not None:
+        logger.info(
+            "AHORRO_TOKEN route=%s tenant=%s conv=%s plan=%s sin_LLM=True",
+            plan_route or "plan_router",
+            tenant_id,
+            conversation_id,
+            selected_plan.key if selected_plan is not None else "none",
+        )
+        return plan_reply
 
     # Fresh Start: las tools expuestas al LLM las decide SOLO el business_model
     # del tenant (columna de BD), nunca el contenido del mensaje del cliente.
@@ -7544,6 +7869,13 @@ async def _process_impl(
                 tenant_id, conversation_id, faq_rag["sim"], faq_rag["faq_id"],
             )
 
+    # El estado del plan va al FINAL de la cola volátil (después de FAQ) para
+    # que sea la instrucción más reciente: si el cliente menciona su rubro o
+    # pide una demo, el LLM debe mantener el plan acordado y no re-listar la
+    # tabla ni recomendar Negocio/Pro.
+    if plan_prompt_section:
+        system_prompt += plan_prompt_section
+
     provider_name = (config.get("provider_name") or "gemini").lower()
     model_name = config.get("llm_model_name") or config.get("model_name") or settings.gemini_model
     temperature = float(config.get("temperature", 0.7))
@@ -8066,6 +8398,32 @@ async def _process_impl(
     if _has_uuid_leak(final_text):
         logger.warning("UUID-GUARD: barrera final redactó UUIDs que el modelo insistió en filtrar.")
         final_text = _redact_uuids(final_text)
+
+    # Auto-sanación del plan acordado: si el LLM recomendó UN único plan en su
+    # respuesta (p.ej. "el plan ideal es Plan Starter"), se persiste para el
+    # siguiente turno. Una tabla con varios planes no selecciona nada.
+    if (
+        plan_state is not None
+        and plan_state.selected is None
+        and plan_state.conversation_key
+        and not reminder_pending
+        and final_text
+    ):
+        assistant_plan = detect_assistant_selected_plan(
+            final_text, plan_state.catalog
+        )
+        if assistant_plan is not None:
+            await persist_selected_plan_key(
+                tenant_id,
+                plan_state.conversation_key,
+                assistant_plan.key,
+                settings,
+            )
+            logger.info(
+                "PLAN_STATE persistido desde respuesta del asistente tenant=%s "
+                "conv=%s plan=%s",
+                tenant_id, conversation_id, assistant_plan.key,
+            )
 
     assistant_embedding = None
     empty_response = not bool((final_text or "").strip())
