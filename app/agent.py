@@ -6296,8 +6296,9 @@ async def _try_plan_shortcut(
             f"¡Perfecto! Mantenemos tu *Plan {plan.name}* y avanzamos a coordinar "
             "tu demo.\n\n"
             + plan_reply_block(plan)
-            + "\n\nYa avisé a nuestro equipo para coordinar tu demo por este "
-            "mismo chat. En breve te contactan para agendar la revisión."
+            + "\n\nTe notifiqué a nuestro asesor especializado en demos para que "
+            "te contacte directamente por este mismo WhatsApp en las próximas "
+            "horas. Mientras tanto, si necesitas algo más, ¡avísame!"
         )
         return _shortcut_response(reply, conversation_id), "plan_demo"
 
